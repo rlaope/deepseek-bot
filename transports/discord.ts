@@ -147,6 +147,7 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
    * repetition stops, rather than failing every eight seconds for the length of the turn.
    */
   function startTyping(target: Target, onUnavailable?: () => void): () => void {
+    if (stopped) return () => {}
     const intervalMs = Number(cfg.typingIntervalMs) > 0 ? Number(cfg.typingIntervalMs) : 8000
     let timer: ReturnType<typeof setInterval> | null = null
     let failed = false
@@ -475,7 +476,12 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
           if (stopped || gen !== connGen || socket !== ws) return
           if (!heartbeatAcked) {
             log('discord heartbeat ACK missed — closing zombie socket')
+            if (heartbeatTimer !== null) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+            socket = null
+            connected = false
+            onHealth({ connected: false, disconnectedAt: Date.now(), lastError: 'discord heartbeat ACK missed' })
             try { ws.close() } catch { /* ignore */ }
+            scheduleReconnect()
             return
           }
           heartbeatAcked = false

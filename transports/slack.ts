@@ -36,12 +36,12 @@ export function createSlackApi({ cfg, log, sessionCwd, signal }: { cfg: any; log
     return signal !== undefined ? AbortSignal.any([t, signal]) : t
   }
   // ── Slack Web API (built-in fetch) ────────────────────────────────────────
-  async function slackPost<T extends SlackResponse = SlackResponse>(token: string, method: string, body: Record<string, unknown>): Promise<T> {
+  async function slackPost<T extends SlackResponse = SlackResponse>(token: string, method: string, body: Record<string, unknown>, overrideSignal?: AbortSignal): Promise<T> {
     const res = await fetch(`https://slack.com/api/${method}`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify(body ?? {}),
-      signal: reqSignal(HTTP_TIMEOUT_MS),
+      signal: overrideSignal ?? reqSignal(HTTP_TIMEOUT_MS),
     })
     return (await res.json()) as T
   }
@@ -515,7 +515,6 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       reconnectTimer = null
       if (stopped) return
       connectInternal().catch((e) => {
-        connecting = false
         if (stopped) return
         failures++
         attempts++
@@ -564,24 +563,29 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     }
     const prev = ws
     if (openTimer !== null) { clearTimeout(openTimer); openTimer = null }
-    const socket = new WebSocketImpl(url as string)
+    let socket: WebSocket
+    try {
+      socket = new WebSocketImpl(url as string)
+    } catch (e) {
+      if (gen === connGen) connecting = false
+      throw e
+    }
     ws = socket
     if (prev !== null && prev !== socket) {
       try { prev.close() } catch { /* ignore */ }
     }
+    const handshakeTimeoutMs = Number(cfg.handshakeTimeoutMs) > 0 ? Number(cfg.handshakeTimeoutMs) : HANDSHAKE_TIMEOUT_MS
     openTimer = setTimeout(() => {
       openTimer = null
       if (stopped || ws !== socket || connected) return
       connecting = false
+      ws = null
+      connected = false
       log('Socket Mode handshake timed out — reconnecting')
       try { socket.close() } catch { /* ignore */ }
-      if (ws === socket) {
-        ws = null
-        connected = false
-        onHealth({ connected: false, disconnectedAt: Date.now(), lastError: 'Socket Mode handshake timed out' })
-        scheduleReconnect()
-      }
-    }, HANDSHAKE_TIMEOUT_MS)
+      onHealth({ connected: false, disconnectedAt: Date.now(), lastError: 'Socket Mode handshake timed out' })
+      scheduleReconnect()
+    }, handshakeTimeoutMs)
 
     socket.addEventListener('open', () => {
       if (stopped || ws !== socket) {
@@ -1028,7 +1032,8 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
           }
           s.ts = r.ts ?? null
         } else {
-          const r = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.appendStream', { channel, ts: s.ts, markdown_text: text }))
+          const sig = stopped ? AbortSignal.timeout(2500) : undefined
+          const r = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.appendStream', { channel, ts: s.ts, markdown_text: text }, sig))
           if (!r.ok) {
             log(`stream: chat.appendStream failed (${r.error})`)
             if (r.error === 'message_not_in_streaming_state' || r.error === 'stopped_by_user') { s.dead = true; return }
@@ -1059,15 +1064,17 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       // spread over a minute, since three tries in one rate window would all be refused together.
       if (!s.stopped && !s.dead) {
         for (let tries = 0; ; tries++) {
-          const r = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.stopStream', { channel, ts: s.ts }))
+          const sig = stopped ? AbortSignal.timeout(2500) : undefined
+          const r = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.stopStream', { channel, ts: s.ts }, sig))
           if (r.ok || r.error === 'message_not_in_streaming_state') break
-          if (tries >= STOP_PAUSES.length) { log(`stream: chat.stopStream failed (${r.error}) — its message is left`); return }
+          if (stopped || tries >= STOP_PAUSES.length) { log(`stream: chat.stopStream failed (${r.error}) — its message is left`); return }
           await new Promise((resolve) => setTimeout(resolve, stopRetryMs * STOP_PAUSES[tries]).unref?.())
         }
         s.stopped = true
       }
       if (how.remove) {
-        const d = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.delete', { channel, ts: s.ts }))
+        const sig = stopped ? AbortSignal.timeout(2500) : undefined
+        const d = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.delete', { channel, ts: s.ts }, sig))
         if (!d.ok) log(`stream: the streamed message could not be deleted (${d.error})`)
       }
     }).catch((e) => log(`stream: ${String((e as Error)?.message ?? e)}`))

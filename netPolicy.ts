@@ -231,6 +231,8 @@ export async function startPolicyProxy(allowPrivate: boolean, resolve = createRe
     delete headers['proxy-authorization']
     const outbound = httpRequest({ agent, host: to.address, family: to.family, port: Number(url.port || 80), method: req.method, path: url.pathname + url.search, headers, setHost: false }, (up) => {
       res.writeHead(up.statusCode ?? 502, up.statusMessage, up.rawHeaders)
+      up.on('error', () => res.destroy())
+      up.on('aborted', () => res.destroy())
       up.pipe(res)
     })
     outbound.setTimeout(idleMs, () => outbound.destroy())

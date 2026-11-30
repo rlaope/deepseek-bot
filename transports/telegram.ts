@@ -213,6 +213,7 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
    * re-sent every four while a turn runs. A refusal is logged once and the repetition stops.
    */
   function startTyping(target: Target, onUnavailable?: () => void): () => void {
+    if (stopped) return () => {}
     const intervalMs = Number(cfg.typingIntervalMs) > 0 ? Number(cfg.typingIntervalMs) : 4000
     let timer: ReturnType<typeof setInterval> | null = null
     let failed = false
@@ -557,6 +558,7 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
       onAction = handlers.onAction ?? null
       await authenticate()
       await identity()
+      if (stopped || polling) return
       polling = true
       onHealth({ connected: true, connectedAt: Date.now(), disconnectedAt: null, lastError: null })
       log('telegram polling started')

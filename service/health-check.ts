@@ -279,12 +279,12 @@ if (inRestartCooldown) {
   restartResult = 'restart skipped (cooldown — gateway process alive and retrying)'
   console.log(`  ${restartResult}`)
 } else {
-  if (!dryRun) {
+  restartResult = restartService()
+  console.log(`  ${restartResult}`)
+  if (!dryRun && restartResult === 'restart requested') {
     probeState.lastRestartAttemptAt = Date.now()
     saveProbeState(probeState)
   }
-  restartResult = restartService()
-  console.log(`  ${restartResult}`)
   recovered = await waitForRecovery(RECOVERY_WAIT_MS)
   console.log(recovered ? '  recovered after restart' : '  did NOT recover within the wait window')
 }

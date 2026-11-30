@@ -1152,6 +1152,7 @@ export function apply(ctx, config) {
   }
   /** A message's mark has ended: a restart has nothing more to end on it. */
   function unmarkInflight(key: string, ts: string): void {
+    if (stopped) return
     const held = state.inflight?.[key]
     if (held?.marked === undefined) return
     held.marked = held.marked.filter((m: string) => m !== ts)
@@ -1183,32 +1184,36 @@ export function apply(ctx, config) {
       reporting.delete(key)
       if (state.restartLost?.[key] !== undefined) { delete state.restartLost[key]; saveStateNow() }
     }
-    for (const [key, record] of lost) {
-      if (Date.now() - Number(record.since ?? 0) > 24 * 3600_000) { log(`inflight ${key}: older than a day, dropped without a notice`); forget(key); continue }
-      if (record.quiet === true) { log(`inflight ${key}: only messages that did not mention it, dropped without a notice`); forget(key); continue }
-      const target = { channel: record.channel, threadTs: record.threadTs }
-      // Their marks end with a cross: a digit left on a message would say it is still being worked on.
-      for (const ts of record.marked ?? []) markOf(target, ts, { kind: 'failed' })
-      // Told to stay out of it: nothing is said there, and a working message left behind comes down —
-      // unless this lost turn began *after* the mute (a mention that woke the conversation back up).
-      const mutedAt = state.muted?.[key]
-      if (mutedAt !== undefined && Number(record.since ?? 0) <= Number(mutedAt)) {
-        if (typeof record.placeholder === 'string') await takeDown(target, record.placeholder)
-        log(`inflight ${key}: muted, dropped without a notice`)
-        forget(key)
-        continue
+    try {
+      for (const [key, record] of lost) {
+        if (Date.now() - Number(record.since ?? 0) > 24 * 3600_000) { log(`inflight ${key}: older than a day, dropped without a notice`); forget(key); continue }
+        if (record.quiet === true) { log(`inflight ${key}: only messages that did not mention it, dropped without a notice`); forget(key); continue }
+        const target = { channel: record.channel, threadTs: record.threadTs }
+        // Their marks end with a cross: a digit left on a message would say it is still being worked on.
+        for (const ts of record.marked ?? []) markOf(target, ts, { kind: 'failed' })
+        // Told to stay out of it: nothing is said there, and a working message left behind comes down —
+        // unless this lost turn began *after* the mute (a mention that woke the conversation back up).
+        const mutedAt = state.muted?.[key]
+        if (mutedAt !== undefined && Number(record.since ?? 0) <= Number(mutedAt)) {
+          if (typeof record.placeholder === 'string') await takeDown(target, record.placeholder)
+          log(`inflight ${key}: muted, dropped without a notice`)
+          forget(key)
+          continue
+        }
+        // The platform's status may still say "작업 중" from the process that died: raise and lower it.
+        try { via(target).startTyping?.(target, () => {})?.() } catch { /* best effort */ }
+        const posted = await replyInPlaceOf(target, say.restartLost, record.placeholder ?? null)
+          .catch((e) => { log(`inflight ${key}: notice failed: ${String((e as Error)?.message ?? e)}`); return false })
+        if (posted === true) {
+          log(`inflight ${key}: told the conversation its turn was lost in a restart`)
+          forget(key)
+        } else {
+          reporting.delete(key)
+          log(`inflight ${key}: notice not delivered — keeping record for retry on reconnect`)
+        }
       }
-      // The platform's status may still say "작업 중" from the process that died: raise and lower it.
-      try { via(target).startTyping?.(target, () => {})?.() } catch { /* best effort */ }
-      const posted = await replyInPlaceOf(target, say.restartLost, record.placeholder ?? null)
-        .catch((e) => { log(`inflight ${key}: notice failed: ${String((e as Error)?.message ?? e)}`); return false })
-      if (posted === true) {
-        log(`inflight ${key}: told the conversation its turn was lost in a restart`)
-        forget(key)
-      } else {
-        reporting.delete(key)
-        log(`inflight ${key}: notice not delivered — keeping record for retry on reconnect`)
-      }
+    } finally {
+      for (const [key] of lost) reporting.delete(key)
     }
     // Report background jobs that were running when the previous process exited.
     type LostJob = { key: string; target: { channel: string; threadTs: string | null }; labels: string[]; since: number }
@@ -1649,13 +1654,13 @@ export function apply(ctx, config) {
           ] }
         : undefined)
       if (asked === null) return 'unavailable'
-      if (request?.signal?.aborted === true) return 'cancelled'
+      if (stopped || request?.signal?.aborted === true) return 'cancelled'
       log(`approval requested in ${key}: ${reason.slice(0, 120)}`)
       return await new Promise<string>((resolve) => {
         let settled = false
         const signal: AbortSignal | undefined = request?.signal
         const onAbort = () => {
-          pendingApprovals.delete(key)
+          if (pendingApprovals.get(key)?.nonce === nonce) pendingApprovals.delete(key)
           finish('cancelled')
         }
         const finish = (outcome: string) => {
@@ -1666,7 +1671,7 @@ export function apply(ctx, config) {
           resolve(outcome)
         }
         const timer = setTimeout(() => {
-          pendingApprovals.delete(key)
+          if (pendingApprovals.get(key)?.nonce === nonce) pendingApprovals.delete(key)
           log(`approval in ${key} timed out — cancelling`)
           finish('cancelled')
         }, cfg.approvalTimeoutMs)
@@ -2271,10 +2276,14 @@ export function apply(ctx, config) {
       // Release the agent after every turn. The log is persisted, so the next
       // turn can resume; keeping it alive would pile one agent per thread into
       // memory.
-      activeTurns.delete(sessionId)
-      liveOrigins.delete(sessionId)
-      // Whatever the turn was still waiting on in the conversation (an unanswered question) ends with it.
-      if (origin !== null) { try { via(origin).turnEnded?.(origin) } catch { /* nothing waiting */ } }
+      // Only clear conversation-scoped active state if this turn is still the active owner
+      // (a detached hung turn unwinding late must not clobber a subsequent turn on the same session).
+      if (runningTurns.get(turnKey) === turnState) {
+        activeTurns.delete(sessionId)
+        liveOrigins.delete(sessionId)
+        // Whatever the turn was still waiting on in the conversation (an unanswered question) ends with it.
+        if (origin !== null) { try { via(origin).turnEnded?.(origin) } catch { /* nothing waiting */ } }
+      }
       if (handle?.agent !== undefined) { pinnedRoutes.delete(handle.agent); borrowedAgents.delete(handle.agent) }
       // Unless it owns a background job that is still running: then it is kept until the job is done. A stop the
       // person asked for stops that too.
@@ -3380,7 +3389,7 @@ export function apply(ctx, config) {
         markOf(replyTarget, ts, { kind })
         unmarkInflight(key, ts)
       }
-      if (ticket.withdrawn) { stopWorking(); log(`withdrawn before it started in ${key}`); settleInflight(key); return }
+      if (stopped || ticket.withdrawn) { stopWorking(); leaveWaiting(key, ticket); log(`withdrawn before it started in ${key}`); settleInflight(key); return }
       // Muted while it waited (the turn ahead answered "[quiet]"): what the gate at intake would have refused does not
       // run. A message only the mode gave it ends as a quiet word's withdrawal ends it; one that did not mention it has
       // no mark to end.
@@ -3452,8 +3461,8 @@ export function apply(ctx, config) {
         } catch (e) { log(`attachment fetch threw: ${String(e?.message ?? e)}`) }
         if (attachmentText !== '') log(`attachments: ${message.files.length} file(s) for ts=${ts}`)
 
-        // Checked again here, after the fetches: a stop can arrive while they run, before the turn exists.
-        if (!leaveWaiting(key, ticket)) { stopWorking(); log(`withdrawn before it started in ${key}`); settleInflight(key); return }
+        // Checked again here, after the fetches: a stop or unload can arrive while they run, before the turn exists.
+        if (stopped || !leaveWaiting(key, ticket)) { stopWorking(); leaveWaiting(key, ticket); log(`withdrawn before it started in ${key}`); settleInflight(key); return }
         if (wordless && attachmentText === '' && attachmentImages.length === 0) {
           stopWorking()
           if (!quiet) {
@@ -3506,6 +3515,8 @@ export function apply(ctx, config) {
           ran = ticking.ran()
         }
         if (r.sessionId && r.sessionId !== state.sessions[key]) { state.sessions[key] = r.sessionId; saveStateNow() }
+        // If the plugin is unloading, leave state.inflight intact for the next process instead of posting to a closing transport.
+        if (stopped) return
         // Advance the thread & watch-alert pointers only after the turn succeeds AND its answer is delivered
         // (or intentionally silent/quiet/reacted), so a failed delivery does not swallow unread context.
         const advancePointers = () => {
@@ -3624,8 +3635,9 @@ export function apply(ctx, config) {
         cancelRunning(key, 'timed out')
         detachTurn(key)
         stopWorking()
-        ended('failed')
         leaveWaiting(key, ticket)   // a ticket left behind would be "withdrawn" by a later stop
+        if (stopped) return
+        ended('failed')
         if (!quiet) await progress.settle(key)
         const leftover = quiet ? null : progress.take(key)?.ts ?? null
         if (!quiet) {
@@ -4134,7 +4146,6 @@ export function apply(ctx, config) {
     const me = await transport.identity()
 
     if (!bootInitialized) {
-      bootInitialized = true
       checkHarnessContract(ctx, log)
       const cwd = await sessionCwd()
       if (Number(cfg.memoryRetentionDays) > 0) {
@@ -4158,6 +4169,7 @@ export function apply(ctx, config) {
       } else {
         log('context injection: disabled')
       }
+      bootInitialized = true
     }
 
     const recover = () => recoverInflight().catch((e) => log(`inflight recovery failed: ${String((e as Error)?.message ?? e)}`))
@@ -4250,7 +4262,7 @@ export function apply(ctx, config) {
       // ensures `settleInflight` preserves `state.inflight` so the next process notifies users.
       for (const key of [...pendingApprovals.keys()]) cancelPendingApproval(key)
       for (const key of [...runningTurns.keys()]) cancelRunning(key, 'shutdown')
-      for (const set of waiting.values()) for (const t of set) t.stopWorking()
+      for (const set of waiting.values()) for (const t of set) { t.withdrawn = true; t.stopWorking() }
       saveStateNow()                     // a debounced write must not be lost on unload
       stopCommandNetwork()
       // Its jobs go with it.

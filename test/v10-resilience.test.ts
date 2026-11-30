@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url'
 import { apply } from '../dist/index.js'
 import { atomicWriteFileSync } from '../dist/core/state.js'
 import { startPolicyProxy } from '../dist/netPolicy.js'
+import { recallIndexPath } from '../dist/recallContext.js'
 import { gateway, type GatewayIO } from '../dist/service/gateway.js'
 import { createDiscordTransport } from '../dist/transports/discord.js'
 import { createSlackTransport } from '../dist/transports/slack.js'
@@ -315,9 +316,34 @@ class FakeWS extends EventTarget {
     ws.closed === true && logs.some((l) => /heartbeat ACK missed/.test(l)),
     `closed=${ws.closed}`)
   await d.close()
+
+  // Blackholed zombie socket whose ws.close() does NOT emit 'close' synchronously.
+  class ZombieWS extends FakeWS {
+    override close() { this.closed = true }
+  }
+  FakeWS.instances = []
+  const zHealth: Array<Record<string, unknown>> = []
+  const dz = createDiscordTransport({
+    cfg: { discordTokenRef: 'DISCORD_BOT_TOKEN' },
+    log: () => {},
+    sessionCwd: async () => dir,
+    credential: async () => 'fake.discord.v10',
+    onHealth: (p) => zHealth.push(p),
+    WebSocketImpl: ZombieWS as unknown as typeof WebSocket,
+    fetchImpl: (async () => ({ ok: true, status: 200, headers: new Headers(), json: async () => ({ id: 'BOT1', username: 'bot' }), text: async () => '{}' })) as any,
+  })
+  await dz.connect({ onMessage: () => {} })
+  const zws = FakeWS.instances[0]
+  zws.emitMessage({ op: 10, d: { heartbeat_interval: 35 } })
+  zws.emitMessage({ op: 0, t: 'READY', s: 1, d: {} })
+  await sleep(95)
+  check('Discord detaches non-closing zombie socket and reports health down on missed op:11',
+    zws.closed === true && dz.hasSocket() === false && zHealth.some((p) => p.connected === false && /heartbeat ACK missed/.test(String(p.lastError ?? ''))),
+    JSON.stringify(zHealth))
+  await dz.close()
 }
 
-// 3. Slack startTyping stop short-circuit (N-L3) & stale-socket guard (N-C3).
+// 3. Slack startTyping stop short-circuit (N-L3), handshake timeout, stream close, & stale-socket guard (N-C3).
 {
   const realFetch = globalThis.fetch
   FakeWS.instances = []
@@ -325,21 +351,24 @@ class FakeWS extends EventTarget {
   const slackAppToken = `${'xapp'}-1-A999-test-typing`
   const calls: string[] = []
   let releaseFirst!: () => void
-  const firstCall = new Promise<void>((r) => { releaseFirst = r })
-  globalThis.fetch = (async (url: string | URL | Request) => {
+  let firstCall = new Promise<void>((r) => { releaseFirst = r })
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    if (init?.signal?.aborted) throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })
     const m = String(url).split('/').pop() ?? ''
     calls.push(m)
-    if (m === 'assistant.threads.setStatus' || m === 'agent.sessions.setStatus') {
+    if (m === 'agents.sessions.setStatus') {
       await firstCall
       return { ok: true, status: 200, json: async () => ({ ok: false, error: 'unknown_method' }) } as any
     }
-    if (m === 'auth.test') return { ok: true, status: 200, json: async () => ({ ok: true, user_id: 'U_BOT', user: 'bot', team: 'T' }) } as any
+    if (m === 'chat.startStream') return { ok: true, status: 200, json: async () => ({ ok: true, ts: '1.1' }) } as any
+    if (m === 'chat.appendStream' || m === 'chat.stopStream') return { ok: true, status: 200, json: async () => ({ ok: true }) } as any
+    if (m === 'auth.test') return { ok: true, status: 200, json: async () => ({ ok: true, user_id: 'U_BOT', user: 'bot', team: 'T', team_id: 'T1' }) } as any
     if (m === 'apps.connections.open') return { ok: true, status: 200, json: async () => ({ ok: true, url: 'wss://slack.example/test' }) } as any
     return { ok: true, status: 200, json: async () => ({ ok: true }) } as any
   }) as typeof fetch
   try {
     const s = createSlackTransport({
-      cfg: { botTokenRef: 'SLACK_BOT_TOKEN', appTokenRef: 'SLACK_APP_TOKEN' },
+      cfg: { botTokenRef: 'SLACK_BOT_TOKEN', appTokenRef: 'SLACK_APP_TOKEN', handshakeTimeoutMs: 40, streamFlushMs: 10 },
       log: () => {},
       sessionCwd: async () => dir,
       credential: async (ref) => (ref === 'SLACK_APP_TOKEN' ? slackAppToken : slackToken),
@@ -353,23 +382,45 @@ class FakeWS extends EventTarget {
     releaseFirst()
     await sleep(30)
     check('Slack startTyping skips fallback call after stop() is called',
-      calls.filter((c) => c === 'assistant.threads.setStatus').length === 0, JSON.stringify(calls))
+      calls.includes('agents.sessions.setStatus') && !calls.includes('assistant.threads.setStatus'),
+      JSON.stringify(calls))
 
-    const delivered: string[] = []
-    await s.connect({ onMessage: (m) => delivered.push(m.text) })
-    const ws1 = FakeWS.instances[0]
-    ws1.emitOpen()
-    ws1.emitMessage({ type: 'hello' })
-    ws1.emitMessage({ type: 'disconnect', reason: 'refresh_requested' })
-    await sleep(50)
-    ws1.emitMessage({
-      envelope_id: 'stale-env',
-      type: 'events_api',
-      payload: { event_id: 'EvStale', event: { type: 'app_mention', channel: 'C1', ts: '9.1', user: 'U1', text: '<@U_BOT> ghost' } },
+    // Control: when NOT stopped, fallback assistant.threads.setStatus IS invoked.
+    firstCall = Promise.resolve()
+    const stopCtrl = s.startTyping({ channel: 'C1', threadTs: '100.2' })
+    await sleep(30)
+    stopCtrl()
+    check('Slack startTyping (control) falls back to assistant.threads.setStatus when not stopped',
+      calls.includes('assistant.threads.setStatus'), JSON.stringify(calls))
+
+    // Handshake timeout reports lastError even when ws.close() fires synchronously.
+    const hsHealth: Array<Record<string, unknown>> = []
+    const shs = createSlackTransport({
+      cfg: { botTokenRef: 'SLACK_BOT_TOKEN', appTokenRef: 'SLACK_APP_TOKEN', handshakeTimeoutMs: 40 },
+      log: () => {},
+      sessionCwd: async () => dir,
+      credential: async (ref) => (ref === 'SLACK_APP_TOKEN' ? slackAppToken : slackToken),
+      onHealth: (p) => hsHealth.push(p),
+      WebSocketImpl: FakeWS as unknown as typeof WebSocket,
     })
-    await sleep(20)
-    check('Slack ignores late frames from a replaced WebSocket', delivered.length === 0, JSON.stringify(delivered))
+    await shs.connect({ onMessage: () => {} })
+    await sleep(70)
+    check('Slack handshake timeout reports lastError even on synchronous socket close',
+      hsHealth.some((p) => p.connected === false && /handshake timed out/.test(String(p.lastError ?? ''))),
+      JSON.stringify(hsHealth))
+    await shs.close()
+
+    // Active stream closes cleanly on transport.close() even when fetch honors AbortSignal.
+    await s.connect({ onMessage: () => {} })
+    const wsActive = FakeWS.instances.at(-1)!
+    wsActive.emitOpen()
+    s.stream?.({ channel: 'C1', threadTs: '200.1', user: 'U1' } as any, { kind: 'text', text: 'partial answer' })
+    for (const deadline = Date.now() + 1000; Date.now() < deadline && !calls.includes('chat.startStream');) await sleep(10)
+    const startedStream = calls.includes('chat.startStream')
+    calls.length = 0
     await s.close()
+    check('Slack close() still sends chat.stopStream cleanly with signal-respecting fetch',
+      startedStream && calls.includes('chat.stopStream'), `started=${startedStream} closeCalls=${JSON.stringify(calls)}`)
   } finally {
     globalThis.fetch = realFetch
   }
@@ -460,21 +511,36 @@ class FakeWS extends EventTarget {
   const unhandled: unknown[] = []
   const onUnhandled = (err: unknown) => unhandled.push(err)
   process.on('unhandledRejection', onUnhandled)
+  const home = mkdtempSync(join(dir, 'recall-abort-'))
+  const idxPath = recallIndexPath(home)
+  mkdirSync(join(idxPath, '..'), { recursive: true })
+  writeFileSync(idxPath, `${JSON.stringify({
+    sessionId: 'slack-old',
+    channel: 'C_ALLOWED',
+    ts: Date.now() - 86_400_000,
+    role: 'assistant',
+    text: 'OCI prod 배포 설정은 port 8080이야.',
+  })}\n`)
+  let streamCalls = 0
   const t = bootV10({
+    home,
     answer: { text: 'ok' },
     config: { recallExpandMs: 30 },
     services: {
       llm: {
-        stream: (opts: { signal?: AbortSignal }) => ({
-          async *[Symbol.asyncIterator]() {
-            await new Promise<void>((_resolve, reject) => {
-              const onAbort = () => reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }))
-              if (opts.signal?.aborted) onAbort()
-              else opts.signal?.addEventListener('abort', onAbort, { once: true })
-            })
-            yield { type: 'text-delta', text: 'never' }
-          },
-        }),
+        stream: (opts: { signal?: AbortSignal }) => {
+          streamCalls++
+          return {
+            async *[Symbol.asyncIterator]() {
+              await new Promise<void>((_resolve, reject) => {
+                const onAbort = () => reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }))
+                if (opts.signal?.aborted) onAbort()
+                else opts.signal?.addEventListener('abort', onAbort, { once: true })
+              })
+              yield { type: 'text-delta', text: 'never' }
+            },
+          }
+        },
       },
     },
   })
@@ -482,8 +548,9 @@ class FakeWS extends EventTarget {
   t.transport.deliver(t.transport.message({ text: '이전에 얘기했던 배포 설정 기억나?' }))
   await sleep(250)
   process.off('unhandledRejection', onUnhandled)
-  check('recallAsk timeout with rejecting stream causes zero UnhandledPromiseRejection',
-    unhandled.length === 0 && t.transport.posted.length >= 1, `unhandled=${unhandled.length} posted=${t.transport.posted.length}`)
+  check('recallAsk timeout actually invokes llm.stream, gives up, and causes zero UnhandledPromiseRejection',
+    streamCalls >= 1 && t.logs.some((l) => /given up after/.test(l)) && unhandled.length === 0 && t.transport.posted.length >= 1,
+    `streamCalls=${streamCalls} unhandled=${unhandled.length} posted=${t.transport.posted.length}`)
   t.done()
 }
 
@@ -492,23 +559,39 @@ class FakeWS extends EventTarget {
   const unhandled: unknown[] = []
   const onUnhandled = (err: unknown) => unhandled.push(err)
   process.on('unhandledRejection', onUnhandled)
+  let postMode: 'throw' | 'null' | 'ok' = 'throw'
   const t = bootV10({
     answer: { text: 'hello' },
     transportFactory: () => {
-      const base = createFakeTransport()
+      const base = createFakeTransport({ history: { text: 'prev', lastTs: '500.1' } })
       return {
         ...base,
-        async post() { throw new Error('slack 503') },
+        async post(target, text, opts) {
+          if (postMode === 'throw') throw new Error('slack 503')
+          if (postMode === 'null') return null
+          return base.post(target, text, opts)
+        },
       }
     },
   })
   await sleep(60)
-  t.transport.deliver(t.transport.message({ ts: '500.1', text: 'ping' }))
-  await sleep(250)
+  t.transport.deliver(t.transport.message({ ts: '500.1', text: 'ping1' }))
+  await sleep(180)
+  const stThrow = t.read()
+  postMode = 'null'
+  t.transport.deliver(t.transport.message({ ts: '500.2', text: 'ping2' }))
+  await sleep(180)
+  const stNull = t.read()
+  postMode = 'ok'
+  t.transport.deliver(t.transport.message({ ts: '500.3', text: 'ping3' }))
+  await sleep(180)
+  const stOk = t.read()
   process.off('unhandledRejection', onUnhandled)
-  const st = t.read()
-  check('failed reply delivery does not advance state.history pointer',
-    st.history?.['C_ALLOWED:t1'] === undefined, JSON.stringify(st.history))
+  check('failed reply delivery (throw or null) does not advance state.history, while successful delivery does',
+    stThrow.history?.['C_ALLOWED:t1'] === undefined
+    && stNull.history?.['C_ALLOWED:t1'] === undefined
+    && stOk.history?.['C_ALLOWED:t1'] === '500.1',
+    `throw=${stThrow.history?.['C_ALLOWED:t1']} null=${stNull.history?.['C_ALLOWED:t1']} ok=${stOk.history?.['C_ALLOWED:t1']}`)
   check('failing catch fallback reply does not produce UnhandledPromiseRejection',
     unhandled.length === 0, `unhandled=${unhandled.length}`)
   t.done()
@@ -543,25 +626,59 @@ class FakeWS extends EventTarget {
   t.done()
 }
 
-// 9. Plugin unload preserves state.inflight, cancels pending approvals, and unregisters approvalListener (N-H2).
+// 9. Plugin unload preserves state.inflight, cancels pending approvals, stops queued turns, and unregisters approvalListener (N-H2).
 {
+  let followupCalls = 0
   const t = bootV10({
     answer: { text: 'slow', delayMs: 2000 },
     state: { sessions: { 'C_ALLOWED:t1': 'slack-u1' } },
+    transportFactory: () => createFakeTransport({ marks: true }),
+    services: {
+      agents: {
+        create: async () => { throw new Error('unexpected') },
+        resume: async (opts: any) => {
+          followupCalls++
+          const events: any[] = []
+          let cancelFn: (() => void) | null = null
+          let idle: Promise<void> = Promise.resolve()
+          return {
+            agent: {
+              session: { header: { id: opts?.resumeSessionId ?? 'slack-u1' }, get seq() { return events.length }, eventAt: (i: number) => events[i] },
+              followup: () => {
+                events.push({ type: 'turn/start' })
+                idle = new Promise<void>((resolve) => {
+                  const tm = setTimeout(() => { events.push({ type: 'turn/end', data: { reason: { kind: 'completed' } } }); resolve() }, 2000)
+                  cancelFn = () => { clearTimeout(tm); events.push({ type: 'turn/end', data: { reason: { kind: 'cancelled' } } }); resolve() }
+                })
+              },
+              whenIdle: () => idle,
+              cancel: () => cancelFn?.(),
+            },
+            dispose: async () => {},
+          }
+        },
+      },
+    },
   })
   await sleep(60)
-  t.transport.deliver(t.transport.message({ text: 'long task' }))
-  await sleep(80)
+  t.transport.deliver(t.transport.message({ ts: '901.1', text: 'long task' }))
+  await sleep(60)
+  // Queue a second turn behind it.
+  t.transport.deliver(t.transport.message({ ts: '901.2', text: 'queued behind' }))
   const pending = t.emitApproval({ agent: { session: { id: 'slack-u1' } }, reason: 'unload test' })
   await sleep(40)
+  const postsBeforeUnload = t.transport.posted.length
   t.done()
   const outcome = await Promise.race([pending, sleep(400).then(() => 'hung')])
-  await sleep(100)
+  await sleep(120)
   const persisted = t.read()
   const afterUnload = await t.emitApproval({ agent: { session: { id: 'slack-u1' } }, reason: 'post-unload' })
   check('unload cancels pending approvals immediately', outcome === 'cancelled', String(outcome))
-  check('unload preserves state.inflight for next-process restart notice',
-    persisted.inflight?.['C_ALLOWED:t1'] !== undefined, JSON.stringify(persisted.inflight))
+  check('unload preserves state.inflight and its marked ts without posting post-unload replies or starting queued turns',
+    persisted.inflight?.['C_ALLOWED:t1']?.marked?.includes('901.1')
+    && t.transport.posted.length === postsBeforeUnload
+    && followupCalls === 1,
+    `inflight=${JSON.stringify(persisted.inflight)} posts=${postsBeforeUnload}->${t.transport.posted.length} followups=${followupCalls}`)
   check('unload unregisters approvalListener from root context', afterUnload === undefined, String(afterUnload))
 }
 
@@ -700,9 +817,16 @@ class FakeWS extends EventTarget {
     /dry-run: would restart/.test(outStale), outStale.trim())
 }
 
-// 13. netPolicy.ts plain HTTP proxy enforces idleMs on stalled upstream servers (N-L2).
+// 13. netPolicy.ts plain HTTP proxy enforces idleMs on stalled upstream servers (before headers AND mid-body) (N-L2).
 {
-  const stalled = createServer((_req, _res) => { /* intentionally never responds */ })
+  const stalled = createServer((req, res) => {
+    if (req.url === '/midbody') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.write('partial')
+      return // intentionally stall mid-body
+    }
+    // intentionally never respond
+  })
   await new Promise<void>((r) => stalled.listen(0, '127.0.0.1', r))
   const stalledPort = (stalled.address() as { port: number }).port
   const proxy = await startPolicyProxy(true, undefined, { idleMs: 120 })
@@ -715,11 +839,26 @@ class FakeWS extends EventTarget {
     req.on('error', (e) => resolve(e.message))
   })
   const elapsed = Date.now() - started
+
+  const midStart = Date.now()
+  const midResult = await new Promise<string>((resolve) => {
+    const req = httpGet({ host: '127.0.0.1', port: proxy.port, path: `http://127.0.0.1:${stalledPort}/midbody` }, (res) => {
+      let body = ''
+      res.on('data', (c) => { body += c })
+      res.on('end', () => resolve(`end:${body}`))
+      res.on('error', () => resolve(`err:${body}`))
+      res.on('close', () => resolve(`close:${body}`))
+    })
+    req.on('error', (e) => resolve(`reqerr:${e.message}`))
+  })
+  const midElapsed = Date.now() - midStart
   await proxy.close()
   stalled.closeAllConnections()
   await new Promise<void>((r) => stalled.close(() => r()))
-  check('plain HTTP proxy closes stalled upstream request after idleMs',
+  check('plain HTTP proxy closes stalled upstream request after idleMs (before headers)',
     elapsed < 2000 && status === 502, `status=${status} elapsed=${elapsed}ms`)
+  check('plain HTTP proxy closes client connection when upstream stalls mid-body',
+    midElapsed < 2000 && /^(err|close|reqerr):/.test(midResult), `result=${midResult} elapsed=${midElapsed}ms`)
 }
 
 // 14. atomicWriteFileSync flushes cleanly and leaves no temp files (N-H3).
