@@ -110,6 +110,24 @@ function main(): void {
         try { rmSync(editDir, { recursive: true, force: true }) } catch { /* ignore */ }
       }
     },
+    openFile: (filePath) => {
+      const cmdRaw = (process.env.VISUAL || process.env.EDITOR || (process.platform === 'win32' ? 'notepad' : 'vi')).trim()
+      const parts = parseEditorCommand(cmdRaw)
+      if (parts.length === 0) return { error: 'no $VISUAL or $EDITOR configured' }
+      try {
+        app.terminal.restore()
+        const run = spawnSync(parts[0], [...parts.slice(1), filePath], { stdio: 'inherit' })
+        app.terminal.invalidate()
+        app.terminal.start()
+        if (run.error) return { error: run.error.message }
+        if (run.status !== null && run.status !== 0) return { error: `${parts[0]} exited with status ${run.status}` }
+        return { ok: true }
+      } catch (e: any) {
+        app.terminal.invalidate()
+        app.terminal.start()
+        return { error: String(e?.message ?? e) }
+      }
+    },
     stepEffort: () => commands?.stepEffort(),
     branchOf: gitBranch,
     // ctrl+z: stopped as a shell stops a job, and drawn again when it continues. The whole process group, as vim

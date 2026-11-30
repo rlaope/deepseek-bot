@@ -14,6 +14,9 @@
  * opens just above the box.
  */
 import { answerBlock, infoCardBlock, interruptedBlock, welcomeBlock, noticeBlock, outputBlock, spacerBlock, thinkingBlock, toolBlock, toolCallBlock, userBlock, type AnswerBlock, type Detail, type NoticeKind, type ThinkingBlock, type ToolCallBlock, type ToolStep } from './blocks.js'
+import { existsSync, lstatSync } from 'node:fs'
+import { join } from 'node:path'
+import { resolvesInside, writeInside } from '../safeWrite.js'
 import { complete, type CommandInfo, type Completion } from './complete.js'
 import { readGitDiff } from './files.js'
 import { extractCodeBlocks } from './transcript-tools.js'
@@ -130,6 +133,8 @@ export interface AppOptions {
   onPrefsChange?: (prefs: { theme: ThemeName; compact: boolean; bell: boolean }) => void
   /** External `$EDITOR` hook (`/edit`, `Ctrl+G`): returns edited text, `{ error }`, or null if cancelled. */
   openEditor?: (initial: string) => string | { error: string } | null
+  /** Open an existing workspace file directly in `$EDITOR` (`/memory edit [file]`). */
+  openFile?: (filePath: string) => { ok: true } | { error: string } | null
   /** Load an unsent draft for a conversation id (restored when opening/reconnecting with an empty box). */
   loadDraft?: (session: string) => string
   /** Persist (or clear when empty) an unsent draft for a conversation id. */
@@ -642,6 +647,44 @@ export class App {
       this.refreshCompletion()
     }
     this.terminal.requestRender(true)
+  }
+
+  /** Open a core memory file (`MEMORY.md`, `SOUL.md`, `USER.md`, `AGENTS.md`) inside `$EDITOR` safely. */
+  openWorkspaceFile(relName: string, defaultHeader: string): boolean {
+    if (this.status.workspace === '') {
+      this.notice(t().notConnected, 'error')
+      return false
+    }
+    if (this.o.openFile === undefined) {
+      this.notice(t().noExternalEditor, 'info')
+      return false
+    }
+    const full = join(this.status.workspace, relName)
+    if (lstatSync(full, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+      this.notice(t().editorFailed(`refusing symlink ${relName}`), 'error')
+      return false
+    }
+    if (!existsSync(full)) {
+      try { writeInside(this.status.workspace, full, `${defaultHeader}\n`) } catch (e: any) {
+        this.notice(t().editorFailed(String(e?.message ?? e)), 'error')
+        return false
+      }
+    } else if (!resolvesInside(this.status.workspace, full)) {
+      this.notice(t().editorFailed(`${relName} resolves outside workspace`), 'error')
+      return false
+    }
+    const res = this.o.openFile(full)
+    this.lastTitle = ''
+    this.terminal.invalidate()
+    this.syncTitle()
+    if (res !== null && 'error' in res) {
+      this.notice(t().editorFailed(res.error), 'error')
+      this.terminal.requestRender(true)
+      return false
+    }
+    this.showToast(t().editedFile(relName))
+    this.terminal.requestRender(true)
+    return true
   }
 
   /** Copy the last committed assistant answer in this conversation to the clipboard. */

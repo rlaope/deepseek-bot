@@ -164,7 +164,7 @@ export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
 }
 
 /** The /commands the terminal handles itself. Anything else — "/Users/me/x" included — is sent as text. */
-export const COMMANDS = ['new', 'sessions', 'resume', 'rename', 'tenant', 'interview', 'prompts', 'memory', 'remember', 'recall', 'forget', 'watches', 'status', 'export', 'attach', 'edit', 'theme', 'compact', 'bell', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
+export const COMMANDS = ['new', 'sessions', 'resume', 'rename', 'tenant', 'interview', 'prompts', 'memory', 'remember', 'recall', 'forget', 'watches', 'status', 'stats', 'export', 'attach', 'edit', 'theme', 'compact', 'bell', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
 export type CommandName = (typeof COMMANDS)[number]
 
 export function parseCommand(text: string): { name: CommandName; args: string } | null {
@@ -176,7 +176,7 @@ export function parseCommand(text: string): { name: CommandName; args: string } 
 /** Which commands need an argument. /tenant, /model and /theme take one they can do without: chosen from the list, they run. */
 const TAKES_ARGS: Record<CommandName, boolean> = {
   new: false, sessions: false, resume: true, rename: true, tenant: false, interview: true, prompts: false,
-  memory: false, remember: true, recall: true, forget: true, watches: false, status: false, export: false, attach: true, edit: false,
+  memory: false, remember: true, recall: true, forget: true, watches: false, status: false, stats: false, export: false, attach: true, edit: false,
   theme: false, compact: false, bell: false, copy: false,
   usage: false, clear: false, help: false, quit: false, exit: false, model: false,
 }
@@ -390,9 +390,29 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           })
           break
         }
-        case 'memory':
-          send(args.toLowerCase() === 'compact' ? { type: 'memory', action: 'compact' } : { type: 'memory' })
+        case 'memory': {
+          const parts = args.toLowerCase().split(/\s+/).filter(Boolean)
+          if (parts[0] === 'compact') {
+            send({ type: 'memory', action: 'compact' })
+          } else if (parts[0] === 'edit') {
+            const targetMap: Record<string, [string, string]> = {
+              memory: ['MEMORY.md', '# Memory'],
+              soul: ['SOUL.md', '# Soul'],
+              user: ['USER.md', '# User'],
+              agents: ['AGENTS.md', '# Agents'],
+            }
+            const key = parts[1] ?? 'memory'
+            const entry = targetMap[key]
+            if (entry === undefined) {
+              app.notice(t().memoryEditUsage, 'error')
+            } else if (app.openWorkspaceFile(entry[0], entry[1])) {
+              send({ type: 'memory' })
+            }
+          } else {
+            send({ type: 'memory' })
+          }
           break
+        }
         case 'remember':
           if (args.length < 2) { app.notice(t().rememberUsage, 'error'); break }
           send({ type: 'remember', fact: args })
@@ -410,6 +430,9 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           break
         case 'status':
           send({ type: 'status' })
+          break
+        case 'stats':
+          send({ type: 'stats' })
           break
         case 'export': {
           const exported = exportTranscriptMarkdown(app.exportMarkdown(), app.status.workspace, link.conversation ?? app.status.session, args)

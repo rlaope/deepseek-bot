@@ -98,6 +98,8 @@ interface LocalHost {
   listWatches?: (key: string) => Promise<string>
   /** TUI `/status`: formatted gateway health and platform summary. */
   gatewayStatus?: () => string
+  /** TUI `/stats`: visual token & cache-efficiency dashboard. */
+  usageDashboard?: (key: string) => string
 }
 
 export interface LocalTransport extends Transport {
@@ -532,6 +534,13 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
       case 'status': {
         const body = host.gatewayStatus?.() ?? 'gateway status unavailable'
         send(client, { type: 'info', title: 'gateway status', body, kind: 'info' })
+        return
+      }
+      case 'stats': {
+        if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
+        const key = `${LOCAL_CHANNEL}:${client.conversation}`
+        const body = host.usageDashboard?.(key) ?? 'usage stats unavailable'
+        send(client, { type: 'info', title: 'stats', body, kind: 'info' })
         return
       }
       case 'action': {

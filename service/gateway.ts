@@ -37,10 +37,11 @@ import {
 } from './profile-yaml.js'
 import { createServiceController } from './os-service.js'
 import { readGatewayLogs, runDoctor } from './ops.js'
+import { approvePairing, listPairing, pairingFile, rejectPairing } from '../core/pairing.js'
 
 export { envSet, envValue, mergeIds, parseIds, readProfile, storeRefs, writeProfile, type DeepbotLists }
 
-export const GATEWAY_COMMANDS = new Set(['setup', 'remove', 'start', 'stop', 'restart', 'status', 'manifest', 'mcp', 'doctor', 'logs'])
+export const GATEWAY_COMMANDS = new Set(['setup', 'remove', 'start', 'stop', 'restart', 'status', 'manifest', 'mcp', 'doctor', 'logs', 'pair'])
 const GATEWAY_LABEL = 'ai.deepbot.gateway'
 const HEALTH_LABEL = 'ai.deepbot.health'
 const PLUTIL = '/usr/bin/plutil'
@@ -386,6 +387,7 @@ const ALLOWED: Record<string, string[]> = {
   status: ['--profile', '--json'],
   doctor: ['--profile', '--fix', '--json'],
   logs: ['--errors', '--watch', '--recall', '--health', '-n', '--lines'],
+  pair: ['--profile', '--no-restart'],
   manifest: [],
   mcp: ['--profile', '--no-restart', '--env', '--url', '--bearer', '--ask', '--no-ask'],
 }
@@ -430,6 +432,7 @@ const GATEWAY_USAGE = `dsh gateway — connect the bot to a messenger, and run i
   dsh gateway status [--json] [--profile <name>]
   dsh gateway doctor [--fix] [--json] [--profile <name>]
   dsh gateway logs [--errors] [--watch|--recall|--health] [-n <lines>]
+  dsh gateway pair [list | approve <CODE> | reject <CODE>] [--profile <name>] [--no-restart]
   dsh gateway manifest slack
   dsh gateway mcp add <name> [--env NAME[=value]]... [--ask <tool>]... [--no-ask] [--profile <name>] [--no-restart] -- <command> [args...]
   dsh gateway mcp add <name> --url <url> [--bearer NAME] [--ask <tool>]... [--no-ask] [--profile <name>] [--no-restart]
@@ -999,6 +1002,48 @@ async function mcpRemove(io: GatewayIO, p: Paths, o: Options, profile: Loaded, r
   return applyChange(io, p, o, profile.lists.platform)
 }
 
+async function pair(io: GatewayIO, p: Paths, o: Options): Promise<number> {
+  const file = pairingFile(join(p.dsh, 'slack-state'))
+  const sub = o.positional[0] ?? 'list'
+  const now = typeof io.now === 'function' ? io.now() : Date.now()
+  if (sub === 'list') {
+    const entries = listPairing(file, now)
+    if (entries.length === 0) { io.out('no pending pairing requests'); return 0 }
+    for (const e of entries) {
+      const mins = Math.max(1, Math.ceil((e.expiresAt - now) / 60_000))
+      io.out(`  ${e.code}  ${e.platform.padEnd(10)} user=${e.user}  channel=${e.channel}  (expires in ${mins}m)`)
+    }
+    return 0
+  }
+  if (sub === 'reject') {
+    const code = o.positional[1]
+    if (!code) { io.err('pair reject: give the 6-character code'); return 2 }
+    const res = rejectPairing(file, code, now)
+    if ('reason' in res) { io.err(`pair reject: ${res.reason}`); return 1 }
+    io.out(`rejected pairing code ${res.entry.code} (${res.entry.platform} user ${res.entry.user})`)
+    return 0
+  }
+  if (sub === 'approve') {
+    const code = o.positional[1]
+    if (!code) { io.err('pair approve: give the 6-character code'); return 2 }
+    const profile = loadProfile(io, p, o.profile)
+    if ('error' in profile) { io.err(profile.error); return profile.code }
+    // Peek first so a profile write error never consumes a valid code.
+    const match = listPairing(file, now).find((e) => e.code === code.trim().toUpperCase())
+    if (match === undefined) { io.err(`pair approve: pairing code ${code.trim().toUpperCase()} not found or expired`); return 1 }
+    const nextUsers = mergeIds(profile.lists.allowedUsers, [match.user])
+    const text = writeProfile(profile.text, { allowedUsers: nextUsers })
+    if (typeof text !== 'string') { io.err(`${tilde(io, profile.path)}: ${text.error}. Nothing was written.`); return 1 }
+    writeFile(profile.path, text, 0o644)
+    const consumed = approvePairing(file, code, now)
+    if ('reason' in consumed) { io.err(`pair approve: ${consumed.reason}`); return 1 }
+    io.out(`profile ${profile.name}: approved ${match.user} (${match.platform}, code ${match.code})`)
+    return applyChange(io, p, o, profile.lists.platform)
+  }
+  io.err(`pair: unknown subcommand ${sub} (use list, approve <CODE>, or reject <CODE>)`)
+  return 2
+}
+
 /** `dsh gateway <argv>`: the exit status. */
 export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
   const [command, ...rest] = argv
@@ -1013,7 +1058,7 @@ export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
     io.out(JSON.stringify(slackManifest(), null, 2))
     return 0
   }
-  if (o.positional.length > (command === 'mcp' ? 2 : command === 'setup' || command === 'remove' ? 1 : 0)) { io.err(`${command}: unexpected ${o.positional.join(' ')}\n\n${GATEWAY_USAGE}`); return 2 }
+  if (o.positional.length > (command === 'mcp' || command === 'pair' ? 2 : command === 'setup' || command === 'remove' ? 1 : 0)) { io.err(`${command}: unexpected ${o.positional.join(' ')}\n\n${GATEWAY_USAGE}`); return 2 }
   // The services, the probe and the runner read ~/.dsh; tokens and profiles anywhere else would not be read.
   if (io.env.DSH_HOME && resolve(io.env.DSH_HOME) !== join(io.home, '.dsh')) {
     io.err(`DSH_HOME=${io.env.DSH_HOME} is not supported: the services read ${join(io.home, '.dsh')}`)
@@ -1033,6 +1078,7 @@ export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
       const lines = o.lines !== undefined ? Number(o.lines) : 60
       return readGatewayLogs(io, { source, lines, errorsOnly: o.errors })
     }
+    case 'pair': return pair(io, p, o)
     case 'mcp': return mcp(io, p, o)
     case 'stop': return stop(io, p)
   }

@@ -60,6 +60,11 @@ import { safeFileName } from './transports/attachments.js'
 import { classifyAnswer, MARKS_MODES, NOT_ADDRESSED, OWN_MARKER, REACTIONS, saysNothing } from './shared/markers.js'
 import { atomicWriteFileSync, createStateStore } from './core/state.js'
 import { compactMemory, forgetMemory, inspectMemory, pruneExpiredNotes, rememberMemory, searchNotes } from './core/memory.js'
+import { PAIRING_TTL_MS, pairingFile, requestPairing } from './core/pairing.js'
+import {
+  classifyApprovalReply, isChannelAllowed, isMutedForMessage, isUserAllowed, isWordlessText,
+  matchForgetCommand, matchRememberCommand, shouldHearQuiet,
+} from './core/gates.js'
 import {
   allowlistHost, CREDENTIAL_FILES, evaluateAskTool, evaluateDestructiveCommand, evaluateEnvFileWrite,
   evaluateFetch, evaluateReadScope, readRootsFor,
@@ -131,6 +136,8 @@ const DEFAULTS = {
   // in an allowed channel — on Telegram and Discord that is anyone who finds it, since a direct
   // message always reaches it. The terminal's user is always allowed: it is whoever can open the socket.
   allowedUsers: [],
+  /** Opt-in DM pairing codes for unlisted users (`dsh gateway pair approve <CODE>`). */
+  pairing: false,
   maxConcurrency: 2,
   runTimeoutMs: 15 * 60 * 1000,
   // A command the agent runs in the background outlives its turn: the agent that owns it is kept, not released, until
@@ -446,7 +453,7 @@ export function apply(ctx, config) {
   const allChannels = targetChannels.includes('*')
   const allowedUsers = new Set<string>(cfg.allowedUsers.map((u) => u.trim()).filter(Boolean))
   // The terminal's user may always: it is whoever can open the socket. Only in the terminal's own channel.
-  const mayTalk = (user: string, channel: string) => allowedUsers.size === 0 || (user === 'local' && channel === LOCAL_CHANNEL) || allowedUsers.has(user)
+  const mayTalk = (user: string, channel: string) => isUserAllowed(user, channel, LOCAL_CHANNEL, allowedUsers)
   // Channel ID prefixes: C=public, G=legacy private, D=DM, U=MPDM member.
 
   const stateDir = cfg.stateDir ?? join(process.cwd(), 'slack-state')
@@ -2652,6 +2659,13 @@ export function apply(ctx, config) {
       const healthNotes: string[] = []
       if (report.duplicateFacts > 0) healthNotes.push(`${report.duplicateFacts} duplicate line(s) in ${cfg.factsFile}`)
       if (report.undatedFacts > 0) healthNotes.push(`${report.undatedFacts} undated line(s)`)
+      const nearBudget = report.core.filter((f) => f.exists && f.budget !== null && f.budget > 0 && f.chars / f.budget >= 0.85)
+      const tips: string[] = []
+      if (report.duplicateFacts > 0) tips.push('tip: run /memory compact to deduplicate')
+      if (nearBudget.length > 0) {
+        const names = nearBudget.map((f) => `${f.name} (${Math.round((f.chars / f.budget!) * 100)}%)`).join(', ')
+        tips.push(`tip: nearing budget (${names}) — run /memory compact or /memory edit`)
+      }
       const lines = [
         ...header,
         `workspace: ${report.home}`,
@@ -2665,7 +2679,7 @@ export function apply(ctx, config) {
           : report.notes.map((f) => `  ${f.name.padEnd(14)} ${f.chars} chars · ${f.lines} lines`)),
         `recall index: ${rStats.rows} passage(s)${rStats.tombstones > 0 ? ` · ${rStats.tombstones} forgotten` : ''}`,
         ...(healthNotes.length > 0 ? [`hygiene: ${healthNotes.join(' · ')}`] : []),
-        ...(report.duplicateFacts > 0 ? ['tip: run /memory compact to deduplicate'] : []),
+        ...tips,
       ]
       return lines.join('\n')
     },
@@ -2764,6 +2778,7 @@ export function apply(ctx, config) {
         return `- ${w.id} (${w.source}, ${w.mode}, every ${w.interval}s → ${w.channel}) · ${last}${alertTag}${err}`
       }).join('\n')
     },
+    usageDashboard: (key: string) => usageTracker.dashboard(key, state.titles ?? {}),
     gatewayStatus: () => {
       const pEntries = Object.entries(health.platforms ?? {}) as Array<[string, { connected: boolean; lastError: string | null }]>
       const pText = pEntries.length > 0
@@ -3012,7 +3027,7 @@ export function apply(ctx, config) {
     const { target, ts } = message
     const channel = target.channel
     // Outside the allowlist, do nothing. '*' means every invited channel; a channel covers the threads in it.
-    if (!allChannels && !targetChannels.includes(channel) && !(message.parent !== undefined && targetChannels.includes(message.parent))) return
+    if (!isChannelAllowed(channel, message.parent, allChannels, targetChannels)) return
     // Not addressed: in mode 'thread', a message in a thread it takes part in — one with its session, or its first turn
     // still running or waiting — within a day of its last mention or reply there, is a turn it may keep quiet in.
     // Anything else unaddressed is not for it.
@@ -3020,13 +3035,35 @@ export function apply(ctx, config) {
     if (quiet) {
       const at = `${channel}:${target.threadTs}`
       const takesPart = state.sessions?.[at] !== undefined || runningTurns.has(at) || waiting.has(at)
-      if (!(cfg.replyMode === 'thread' && target.threadTs !== null && takesPart && Date.now() - Number(state.touched?.[at] ?? 0) < THREAD_LISTEN_MS)) return
+      if (!shouldHearQuiet({
+        replyMode: cfg.replyMode,
+        threadTs: target.threadTs,
+        takesPart,
+        lastTouchedAt: Number(state.touched?.[at] ?? 0),
+        now: Date.now(),
+        listenMs: THREAD_LISTEN_MS,
+      })) return
     }
     // Told to stay out (a quiet word, or the model's "[quiet]"): nothing it would join without being named — a message
     // without a mention, or one only the mode gives it (replyMode 'all'). Each still reaches the next turn as history.
-    if ((quiet || message.byMode === true) && state.muted?.[keyOf(target)] !== undefined) return
-    // Nor for anyone outside allowedUsers — and no reply, which would be a way to make it post.
-    if (!mayTalk(message.user, channel)) { log(`ignored: ${message.user} is not in allowedUsers (channel=${channel})`); return }
+    if (isMutedForMessage(quiet, message.byMode, state.muted?.[keyOf(target)])) return
+    // Nor for anyone outside allowedUsers — silently ignored unless opt-in DM pairing is enabled.
+    if (!mayTalk(message.user, channel)) {
+      if (cfg.pairing === true && channel !== LOCAL_CHANNEL && message.user.trim() !== '' && message.addressed) {
+        if (alreadySeen(message.eventId)) return
+        const plat = state.platformOf?.[channel] ?? (Array.isArray(cfg.platform) ? String(cfg.platform[0] ?? 'chat') : String(cfg.platform ?? 'chat'))
+        const res = requestPairing(pairingFile(stateDir), { user: message.user, platform: plat, channel })
+        if (res.ok && !res.existing) {
+          log(`pairing code issued for ${message.user} on ${plat} (channel=${channel})`)
+          await transport.post(target, say.pairingCode(res.entry.code, Math.round(PAIRING_TTL_MS / 60_000))).catch(() => {})
+        } else {
+          log(`ignored: ${message.user} is not in allowedUsers (channel=${channel}; pairing=${'reason' in res ? res.reason : 'existing'})`)
+        }
+        return
+      }
+      log(`ignored: ${message.user} is not in allowedUsers (channel=${channel})`)
+      return
+    }
     if (alreadySeen(message.eventId)) { log(`duplicate event ignored event_id=${message.eventId}`); return }
 
     // Platforms with threads get a session per thread; platforms without one (a
@@ -3038,7 +3075,7 @@ export function apply(ctx, config) {
       // an empty string was refused, but "   " and a run of zero-width spaces each started
       // a turn — an expensive way to answer nothing, and a question the model can only guess at.
       // Files are something to say, though: sent without words, the model is told so, by the names the manifest uses.
-      const wordless = message.text.replace(/[\s\u200b-\u200f\u2060\ufeff]+/gu, '') === ''
+      const wordless = isWordlessText(message.text)
       if (wordless && message.files.length === 0) return
     // With tenant isolation a thread is its channel's tenant (configuredTenant). Its parent is recorded, as only its
     // messages carry it (not for an empty message, whose entry nothing would prune); one the platform could not tell,
@@ -3064,21 +3101,31 @@ export function apply(ctx, config) {
     // The words below are commands only to the bot: "그만" or "응" said to someone else in the thread is not one. Only
     // an approval's answer may come without a mention: from the person it asks, in the buttons' own words.
     const pending = pendingApprovals.get(key)
-    const [yes, no] = quiet ? [BUTTON_ALLOW, BUTTON_DENY] : [cfg.approveWords, cfg.denyWords]
-    if (pending !== undefined && (!quiet || (pending.user !== undefined && pending.user === message.user)) && (wordIn(prompt, yes) || wordIn(prompt, no))) {
-        // A thread is shared: the person typing 허용 is not necessarily the person who asked,
-        // and approving somebody else's destructive command is not theirs to make.
-        if (pending.user !== undefined && cfg.approvalRequireSameUser === true && message.user !== pending.user) {
-          log(`approval in ${key} refused: ${message.user} is not the requester (${pending.user})`)
-          await transport.post({ channel, threadTs }, say.notYours)
-          return
-        }
-      const allowed = wordIn(prompt, yes)
-      pendingApprovals.delete(key)
-      log(`approval in ${key} answered: ${allowed ? 'allowed-once' : 'rejected'} after ${Math.round((Date.now() - pending.askedAt) / 1000)}s`)
-      pending.resolve(allowed ? 'allowed-once' : 'rejected')
-      await transport.post({ channel, threadTs }, allowed ? say.approved : say.denied)
-      return
+    if (pending !== undefined) {
+      const decision = classifyApprovalReply({
+        prompt,
+        quiet,
+        senderUser: message.user,
+        requesterUser: pending.user,
+        requireSameUser: cfg.approvalRequireSameUser === true,
+        approveWords: cfg.approveWords,
+        denyWords: cfg.denyWords,
+        buttonAllowWords: BUTTON_ALLOW,
+        buttonDenyWords: BUTTON_DENY,
+      })
+      if (decision === 'wrong-user') {
+        log(`approval in ${key} refused: ${message.user} is not the requester (${pending.user})`)
+        await transport.post({ channel, threadTs }, say.notYours)
+        return
+      }
+      if (decision === 'allow' || decision === 'deny') {
+        const allowed = decision === 'allow'
+        pendingApprovals.delete(key)
+        log(`approval in ${key} answered: ${allowed ? 'allowed-once' : 'rejected'} after ${Math.round((Date.now() - pending.askedAt) / 1000)}s`)
+        pending.resolve(allowed ? 'allowed-once' : 'rejected')
+        await transport.post({ channel, threadTs }, allowed ? say.approved : say.denied)
+        return
+      }
     }
 
     // Asking what this has cost is not a turn either: it is answered from the durable
@@ -3092,16 +3139,14 @@ export function apply(ctx, config) {
     // Remember command (explicit colon syntax only so ordinary messages are never hijacked):
     // pins a dated fact directly into MEMORY.md without spending a model turn.
     if (!quiet) {
-      const trimmed = prompt.trim()
-      const rem = /^(?:remember|기억해줘|기억해|메모해줘|记住)\s*[:：]\s*(.*)$/is.exec(trimmed)
-      if (rem !== null) {
-        const fact = rem[1].trim()
-        if (fact.length < 2) {
+      const rem = matchRememberCommand(prompt)
+      if (rem.matched) {
+        if (rem.fact.length < 2) {
           await transport.post({ channel, threadTs }, say.nothingToRemember)
           return
         }
         const home = await cwdFor(key)
-        const outcome = rememberMemory(home, fact, { factsFile: cfg.factsFile, maxFactsChars: cfg.maxFactsChars })
+        const outcome = rememberMemory(home, rem.fact, { factsFile: cfg.factsFile, maxFactsChars: cfg.maxFactsChars })
         log(`remember in ${key}: ok=${outcome.ok} dup=${outcome.duplicate} file=${outcome.file}`)
         if (!outcome.ok) {
           await transport.post({ channel, threadTs }, say.runFailed(withoutHome(outcome.error ?? 'write failed').slice(0, 300)))
@@ -3117,31 +3162,15 @@ export function apply(ctx, config) {
     // only matches short single-line commands without sentence punctuation or conversational continuations,
     // so ordinary messages ("Forget what I said earlier, deploy v2", "잊어 버렸는데 ...") are not hijacked.
     if (!quiet && Array.isArray(cfg.forgetWords) && cfg.forgetWords.length > 0) {
-      const trimmed = prompt.trim()
-      const lower = trimmed.toLowerCase()
-      const matchedForget = (cfg.forgetWords as string[])
-        .slice()
-        .sort((a, b) => b.length - a.length)
-        .find((w) => {
-          const wl = w.toLowerCase()
-          if (lower === wl) return true
-          if (lower.startsWith(`${wl}:`) || lower.startsWith(`${wl}：`)) return true
-          if (!lower.startsWith(`${wl} `)) return false
-          const rest = trimmed.slice(wl.length).trim()
-          if (rest.includes('\n') || rest.length > 80 || /[,.;!?]/.test(rest)) return false
-          if (/^(?:what|about|that|it|me|to|if|whether|how|why|when)\b/i.test(rest)) return false
-          if (/^(?:버렸|버림|버리|먹었|먹음|먹고|고\s|는데|지만)/.test(rest)) return false
-          return true
-        })
-      if (matchedForget !== undefined) {
-        const query = trimmed.slice(matchedForget.length).replace(/^[\s:：]+/, '').trim()
-        if (query.length < 2) {
+      const fg = matchForgetCommand(prompt, cfg.forgetWords as string[])
+      if (fg.matched) {
+        if (fg.query.length < 2) {
           await transport.post({ channel, threadTs }, say.nothingToForget)
           return
         }
         const home = await cwdFor(key)
-        const outcome = forgetMemory(home, recallIndexPath(home), query, { channel, userFile: cfg.userFile, factsFile: cfg.factsFile })
-        log(`forget in ${key}: query=${JSON.stringify(query)} removed=${outcome.linesRemoved} files=${outcome.filesTouched.join(',') || 'none'} recallMasked=${outcome.recallMasked}`)
+        const outcome = forgetMemory(home, recallIndexPath(home), fg.query, { channel, userFile: cfg.userFile, factsFile: cfg.factsFile })
+        log(`forget in ${key}: query=${JSON.stringify(fg.query)} removed=${outcome.linesRemoved} files=${outcome.filesTouched.join(',') || 'none'} recallMasked=${outcome.recallMasked}`)
         await transport.post({ channel, threadTs }, say.forgotSummary(outcome.linesRemoved, outcome.recallMasked))
         return
       }

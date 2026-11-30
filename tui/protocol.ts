@@ -37,6 +37,7 @@ export type ClientFrame =
   /** Take back the messages waiting behind the running turn, which goes on. */
   | { type: 'withdraw'; ids: string[] }
   | { type: 'usage' }
+  | { type: 'stats' }
   | { type: 'sessions' }
   | { type: 'rename'; title: string }
   | { type: 'history' }

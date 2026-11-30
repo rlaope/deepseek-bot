@@ -121,5 +121,42 @@ export function createUsageTracker(options: UsageOptions) {
       lines.push(say.usageNoPrice)
       return lines.join('\n')
     },
+
+    /** Structured visual token & cache-efficiency dashboard for TUI `/stats`. */
+    dashboard(currentKey: string, titles: Record<string, string> = {}): string {
+      const bar = (pct: number) => {
+        const filled = Math.round(Math.max(0, Math.min(100, pct)) / 20)
+        return `${'▰'.repeat(filled)}${'▱'.repeat(5 - filled)}`
+      }
+      const all = this.overall()
+      const allInput = all.uncached + all.cached
+      const allShare = allInput > 0 ? Math.round((all.cached / allInput) * 100) : 0
+      const mine = this.totalsFor(currentKey) ?? { turns: 0, uncached: 0, cached: 0, output: 0, written: 0, lastAt: 0 }
+      const myInput = mine.uncached + mine.cached
+      const myShare = myInput > 0 ? Math.round((mine.cached / myInput) * 100) : 0
+      const lines: string[] = [
+        '[overall]',
+        `turns: ${all.turns} across ${all.conversations} conversation(s)`,
+        `input: ${allInput.toLocaleString('en-US')} tokens · cache hit ${allShare}% ${bar(allShare)}`,
+        `output: ${all.output.toLocaleString('en-US')} tokens${all.written > 0 ? ` · cache write ${all.written.toLocaleString('en-US')}` : ''}`,
+        '[this conversation]',
+        `turns: ${mine.turns} · input ${myInput.toLocaleString('en-US')} (cache ${myShare}%) · output ${mine.output.toLocaleString('en-US')}`,
+      ]
+      const ranked = Object.entries(store.conversations)
+        .map(([k, t]) => ({ key: k, turns: t.turns, total: t.uncached + t.cached + t.output }))
+        .filter((r) => r.total > 0 || r.turns > 0)
+        .sort((a, b) => b.total - a.total || b.turns - a.turns)
+        .slice(0, 5)
+      if (ranked.length > 0) {
+        const peak = Math.max(1, ranked[0].total)
+        lines.push('[top conversations]')
+        ranked.forEach((r, i) => {
+          const pct = Math.round((r.total / peak) * 100)
+          const label = (titles[r.key] ?? r.key).slice(0, 28)
+          lines.push(`${i + 1}. [${label}] ${bar(pct)} ${r.turns} turn(s) · ${r.total.toLocaleString('en-US')} tok`)
+        })
+      }
+      return lines.join('\n')
+    },
   }
 }
