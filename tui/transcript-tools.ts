@@ -53,13 +53,14 @@ export function exportTranscriptMarkdown(text: string, workspace: string, conver
     const body = `${header}${text}`
     const resolvedBase = resolve(base)
     const insideWorkspace = workspace !== '' && (!isAbsolute(rel) || full === resolvedBase || full.startsWith(resolvedBase + sep))
+    const isSymlink = lstatSync(full, { throwIfNoEntry: false })?.isSymbolicLink() === true
     if (insideWorkspace) {
-      if (existsSync(full) && lstatSync(full).isSymbolicLink()) {
+      if (isSymlink) {
         return { ok: false, error: `refusing to overwrite symlink in workspace: ${rel}` }
       }
       writeInside(workspace, full, body)
     } else {
-      if (existsSync(full) && lstatSync(full).isSymbolicLink()) {
+      if (isSymlink) {
         return { ok: false, error: `refusing to overwrite symlink: ${rel}` }
       }
       mkdirSync(dirname(full), { recursive: true })

@@ -121,6 +121,11 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     symlinkSync(outsideTarget, join(ws, 'evil-export.md'))
     const symRes = exportTranscriptMarkdown('pwned', ws, 'conv-1', 'evil-export.md')
     check('exportTranscriptMarkdown refuses workspace symlink overwrite', 'error' in symRes && readFileSync(outsideTarget, 'utf8') === 'untouched')
+    const danglingTarget = join(dir, 'dangling-target.md')
+    const danglingLink = join(dir, 'dangling-link.md')
+    symlinkSync(danglingTarget, danglingLink)
+    const danglingRes = exportTranscriptMarkdown('pwned', ws, 'conv-1', danglingLink)
+    check('exportTranscriptMarkdown refuses dangling symlink outside workspace', 'error' in danglingRes && !existsSync(danglingTarget))
   }
   app.stop(0)
 }
@@ -210,28 +215,40 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
 // 4. service/confined-runner.sh Linux bwrap profile generation.
 if (process.platform !== 'win32') {
   const RUNNER = fileURLToPath(new URL('../service/confined-runner.sh', import.meta.url))
-  const ws = join(dir, 'bwrap-ws')
-  const secretFile = join(dir, 'deny-secret.txt')
-  mkdirSync(ws, { recursive: true })
-  writeFileSync(secretFile, 'nope')
-  const out = execFileSync('/bin/bash', [RUNNER, '--print-profile', '--ro-bind', '/', '/', '--bind', ws, ws, '--', 'echo', 'ok'], {
+  const mainHome = join(dir, 'bwrap-main')
+  const tenantWs = join(mainHome, 'tenants', 't1')
+  const insideDeny = join(tenantWs, 'secret.txt')
+  const dshMock = join(dir, 'dsh-bwrap')
+  mkdirSync(tenantWs, { recursive: true })
+  mkdirSync(join(dshMock, 'dsh-runtimes'), { recursive: true })
+  writeFileSync(insideDeny, 'nope')
+  const out = execFileSync('/bin/bash', [RUNNER, '--print-profile', '--ro-bind', '/', '/', '--bind', tenantWs, tenantWs, '--', 'echo', 'ok'], {
     encoding: 'utf8',
-    env: { ...process.env, DEEPBOT_SANDBOX_BACKEND: 'bwrap', DEEPBOT_DENY_READ: secretFile, DSH_HOME: join(dir, 'dsh-home') },
+    env: { ...process.env, DEEPBOT_SANDBOX_BACKEND: 'bwrap', DEEPBOT_HOME: mainHome, DEEPBOT_DENY_READ: insideDeny, DSH_HOME: dshMock },
   })
-  check('confined-runner bwrap backend emits ro-bind root, workspace bind, and deny-read mask',
-    out.includes('--ro-bind') && out.includes(ws) && out.includes(secretFile),
-    out.split('\n').slice(0, 8).join(' '))
+  const lines = out.trim().split('\n')
+  const bindWsIdx = lines.indexOf('--bind')
+  const denyIdx = lines.lastIndexOf(insideDeny)
+  const runtimesIdx = lines.indexOf(join(dshMock, 'dsh-runtimes'))
+  const dshRemountIdx = lines.findIndex((l, i) => l === '--remount-ro' && lines[i + 1] === dshMock)
+  const mainTmpfsIdx = lines.findIndex((l, i) => l === '--tmpfs' && lines[i + 1] === mainHome)
+  const mainRemountIdx = lines.findIndex((l, i) => l === '--remount-ro' && lines[i + 1] === mainHome)
+  check('confined-runner bwrap emits dsh-runtimes before remount-ro, masks parent agent home for tenants, and masks deny-read after workspace bind',
+    runtimesIdx !== -1 && dshRemountIdx > runtimesIdx
+      && mainTmpfsIdx !== -1 && mainTmpfsIdx < bindWsIdx && mainRemountIdx > bindWsIdx
+      && denyIdx > bindWsIdx,
+    `runtimes=${runtimesIdx} dshRo=${dshRemountIdx} mainTmp=${mainTmpfsIdx} bindWs=${bindWsIdx} mainRo=${mainRemountIdx} deny=${denyIdx}`)
 
   // bwrap must fail closed if commandNetwork file exists for the agent home.
   const netDir = join(dir, 'dsh-net')
-  const netKey = createHash('sha256').update(realpathSync(ws)).digest('hex').slice(0, 16)
+  const netKey = createHash('sha256').update(realpathSync(tenantWs)).digest('hex').slice(0, 16)
   mkdirSync(join(netDir, 'deepbot', 'command-network'), { recursive: true })
   writeFileSync(join(netDir, 'deepbot', 'command-network', `${netKey}.json`), JSON.stringify({ port: 9999, pid: process.pid }))
   let failedClosed = false
   try {
-    execFileSync('/bin/bash', [RUNNER, '--print-profile', '--ro-bind', '/', '/', '--bind', ws, ws, '--', 'echo', 'ok'], {
+    execFileSync('/bin/bash', [RUNNER, '--print-profile', '--ro-bind', '/', '/', '--bind', tenantWs, tenantWs, '--', 'echo', 'ok'], {
       encoding: 'utf8',
-      env: { ...process.env, DEEPBOT_SANDBOX_BACKEND: 'bwrap', DEEPBOT_HOME: ws, DSH_HOME: netDir },
+      env: { ...process.env, DEEPBOT_SANDBOX_BACKEND: 'bwrap', DEEPBOT_HOME: tenantWs, DSH_HOME: netDir },
       stdio: 'pipe',
     })
   } catch (e: any) {

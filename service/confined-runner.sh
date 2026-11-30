@@ -423,6 +423,7 @@ if [ "${DEEPBOT_SANDBOX_BACKEND:-}" = "bwrap" ] || { [ "$(uname -s)" = "Linux" ]
   fi
 
   bwrap_args=(--ro-bind / / --dev /dev --proc /proc --die-with-parent --unshare-pid)
+  ro_remounts=()
   # Mask read-only helper: mount empty read-only tmpfs for directories, /dev/null for files.
   bwrap_mask() {
     local target="$1"
@@ -436,21 +437,38 @@ if [ "${DEEPBOT_SANDBOX_BACKEND:-}" = "bwrap" ] || { [ "$(uname -s)" = "Linux" ]
     fi
   }
 
-  # 1. Mask both $HOME/.dsh and custom $DSH_HOME BEFORE binding workspace, keeping dsh-runtimes readable.
+  # 1. Mask $HOME/.dsh and custom $DSH_HOME (deduplicated) BEFORE binding workspace,
+  # keeping dsh-runtimes readable; defer --remount-ro until after child mounts so bwrap
+  # does not hit EROFS creating the dsh-runtimes mountpoint.
+  seen_dsh_reals=":"
   for dsh_dir in "$HOME/.dsh" "${DSH_HOME:-}"; do
     [ -n "$dsh_dir" ] && [ -d "$dsh_dir" ] || continue
-    bwrap_args+=(--tmpfs "$dsh_dir" --remount-ro "$dsh_dir")
+    dsh_real="$("$REALPATH_BIN" "$dsh_dir" 2>/dev/null || echo "$dsh_dir")"
+    if [[ "$seen_dsh_reals" == *":$dsh_real:"* ]]; then continue; fi
+    seen_dsh_reals+="$dsh_real:"
+    bwrap_args+=(--tmpfs "$dsh_dir")
     if [ -d "$dsh_dir/dsh-runtimes" ]; then
       bwrap_args+=(--ro-bind "$dsh_dir/dsh-runtimes" "$dsh_dir/dsh-runtimes")
     fi
+    ro_remounts+=("$dsh_dir")
   done
 
-  # 2. Mask other agent homes and sibling tenant directories.
+  # 2. Mask other agent homes, parent agent home (when running inside a tenant), and sibling tenants.
   ws_real_cmp="$("$REALPATH_BIN" "${workspace_root:-$HOME_DIR}" 2>/dev/null || echo "${workspace_root:-$HOME_DIR}")"
-  for other in "$HOME"/dsh-agent*; do
+  seen_agent_reals=":"
+  for other in "$HOME"/dsh-agent* "$HOME_DIR"; do
     [ -d "$other" ] || continue
     other_real="$("$REALPATH_BIN" "$other" 2>/dev/null || echo "$other")"
-    if [ "$other_real" != "$ws_real_cmp" ] && [[ "$ws_real_cmp" != "$other_real"/* ]]; then
+    if [[ "$seen_agent_reals" == *":$other_real:"* ]]; then continue; fi
+    seen_agent_reals+="$other_real:"
+    if [ "$other_real" = "$ws_real_cmp" ]; then
+      continue
+    elif [[ "$ws_real_cmp" == "$other_real"/* ]]; then
+      # Tenant workspace inside parent agent home: mask the parent with rw tmpfs now, bind the
+      # tenant workspace inside it in step 4, then remount the parent read-only in step 6.
+      bwrap_args+=(--tmpfs "$other")
+      ro_remounts+=("$other")
+    else
       bwrap_mask "$other"
     fi
   done
@@ -462,22 +480,29 @@ if [ "${DEEPBOT_SANDBOX_BACKEND:-}" = "bwrap" ] || { [ "$(uname -s)" = "Linux" ]
     done
   fi
 
-  # 3. Mask credential files and DEEPBOT_DENY_READ entries.
+  # 3. Mask credential files.
   for rel in "${credential_files[@]}"; do
     bwrap_mask "$HOME/$rel"
   done
-  if [ -n "${DEEPBOT_DENY_READ:-}" ]; then
-    IFS=':' read -r -a extra_deny <<< "$DEEPBOT_DENY_READ"
-    for deny_p in "${extra_deny[@]}"; do bwrap_mask "$deny_p"; done
-  fi
 
-  # 4. In workspace-write mode, bind workspace AFTER masks, then lock .env files read-only.
+  # 4. In workspace-write mode, bind workspace AFTER base masks, then lock existing .env files read-only.
   if [ "$mode" = "workspace-write" ] && [ -n "$workspace_root" ]; then
     bwrap_args+=(--tmpfs /tmp --bind "$workspace_root" "$workspace_root")
     for envf in "$workspace_root"/.env "$workspace_root"/.env.*; do
       [ -e "$envf" ] && bwrap_args+=(--ro-bind /dev/null "$envf")
     done
   fi
+
+  # 5. Apply DEEPBOT_DENY_READ AFTER workspace bind so denied paths inside workspace stay masked.
+  if [ -n "${DEEPBOT_DENY_READ:-}" ]; then
+    IFS=':' read -r -a extra_deny <<< "$DEEPBOT_DENY_READ"
+    for deny_p in "${extra_deny[@]}"; do bwrap_mask "$deny_p"; done
+  fi
+
+  # 6. Remount parent tmpfs masks read-only after all child binds are in place.
+  for ro_dir in ${ro_remounts[@]+"${ro_remounts[@]}"}; do
+    bwrap_args+=(--remount-ro "$ro_dir")
+  done
 
   if [ "${print_bwrap_args:-0}" -eq 1 ]; then
     printf '%s\n' "${bwrap_args[@]}"
