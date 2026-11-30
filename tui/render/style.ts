@@ -90,6 +90,10 @@ const DARK = {
    * survive a terminal without true colour. */
   added: [0, 95, 0] as Rgb,
   removed: [95, 0, 0] as Rgb,
+  /** Ctrl+F in-transcript match highlight backgrounds (other matches vs active match). */
+  matchBg: [0x4a, 0x3f, 0x16] as Rgb,
+  matchCurrentBg: [0xd9, 0x9b, 0x26] as Rgb,
+  matchCurrentFg: [0x11, 0x13, 0x18] as Rgb,
 }
 
 /** The same roles on a light background: darker colours for text and marks, light ones behind. */
@@ -109,47 +113,140 @@ const LIGHT: typeof DARK = {
   band: [0xe9, 0xee, 0xf5],
   added: [0xd2, 0xf4, 0xd8],
   removed: [0xfb, 0xd9, 0xd9],
+  matchBg: [0xfd, 0xf0, 0xb2],
+  matchCurrentBg: [0xd9, 0x77, 0x06],
+  matchCurrentFg: [0xff, 0xff, 0xff],
 }
 
-/** The colours in use: the dark palette unless the terminal's background is light (useBackground). */
+/** Obsidian & indigo/violet — high-contrast dark palette with crisp cyan reasoning accents. */
+const MIDNIGHT: typeof DARK = {
+  primary: [0x81, 0x8c, 0xf8],
+  deep: [0x43, 0x38, 0xca],
+  accent: [0x7c, 0x6c, 0xff],
+  light: [0xa5, 0xb4, 0xfc],
+  muted: [0x8f, 0x94, 0xae],
+  text: [0xea, 0xec, 0xf7],
+  warn: [0xfb, 0xbf, 0x24],
+  danger: [0xf8, 0x71, 0x71],
+  ok: [0x34, 0xd3, 0x99],
+  sky: [0x67, 0xe8, 0xf9],
+  skyDim: [0x4d, 0xb5, 0xc9],
+  glint: [0xff, 0xff, 0xff],
+  band: [0x23, 0x25, 0x38],
+  added: [0, 95, 0],
+  removed: [95, 0, 0],
+  matchBg: [0x3d, 0x32, 0x66],
+  matchCurrentBg: [0xc0, 0x84, 0xfc],
+  matchCurrentFg: [0x12, 0x10, 0x22],
+}
+
+/** Forest slate & emerald/teal — calm low-glare coding palette. */
+const EMERALD: typeof DARK = {
+  primary: [0x10, 0xb9, 0x81],
+  deep: [0x06, 0x5f, 0x46],
+  accent: [0x14, 0xb8, 0xa6],
+  light: [0x6e, 0xe7, 0xb7],
+  muted: [0x86, 0x9c, 0x96],
+  text: [0xe6, 0xf2, 0xee],
+  warn: [0xfa, 0xcc, 0x15],
+  danger: [0xfb, 0x71, 0x85],
+  ok: [0x4a, 0xde, 0x80],
+  sky: [0x5e, 0xea, 0xd4],
+  skyDim: [0x44, 0xa8, 0x9c],
+  glint: [0xff, 0xff, 0xff],
+  band: [0x1c, 0x2c, 0x28],
+  added: [0, 95, 0],
+  removed: [95, 0, 0],
+  matchBg: [0x1d, 0x47, 0x3a],
+  matchCurrentBg: [0x34, 0xd3, 0x99],
+  matchCurrentFg: [0x0b, 0x1c, 0x17],
+}
+
+/** Warm charcoal & copper/amber — low-blue-light late-night palette. */
+const AMBER: typeof DARK = {
+  primary: [0xf5, 0x9e, 0x0b],
+  deep: [0x92, 0x40, 0x0e],
+  accent: [0xf9, 0x73, 0x16],
+  light: [0xfc, 0xd3, 0x4d],
+  muted: [0xa3, 0x97, 0x89],
+  text: [0xf3, 0xec, 0xe2],
+  warn: [0xfb, 0x92, 0x3c],
+  danger: [0xf8, 0x71, 0x71],
+  ok: [0x86, 0xef, 0xac],
+  sky: [0xfd, 0xba, 0x74],
+  skyDim: [0xc9, 0x90, 0x57],
+  glint: [0xff, 0xf7, 0xed],
+  band: [0x2d, 0x26, 0x1f],
+  added: [0, 95, 0],
+  removed: [95, 0, 0],
+  matchBg: [0x54, 0x39, 0x16],
+  matchCurrentBg: [0xf5, 0x9e, 0x0b],
+  matchCurrentFg: [0x1a, 0x14, 0x0d],
+}
+
+export const THEME_NAMES = ['deepseek', 'midnight', 'emerald', 'amber', 'light'] as const
+export type ThemeName = (typeof THEME_NAMES)[number]
+
+export const THEME_LIST: ReadonlyArray<{ id: ThemeName; label: string; description: string }> = [
+  { id: 'deepseek', label: 'deepseek', description: 'Cobalt blue (auto dark/light)' },
+  { id: 'midnight', label: 'midnight', description: 'Obsidian & electric indigo' },
+  { id: 'emerald', label: 'emerald', description: 'Forest slate & mint teal' },
+  { id: 'amber', label: 'amber', description: 'Warm charcoal & copper amber' },
+  { id: 'light', label: 'light', description: 'Crisp daylight high-contrast' },
+]
+
+export function isThemeName(name: string): name is ThemeName {
+  return (THEME_NAMES as readonly string[]).includes(name)
+}
+
+/** The colours in use: the dark palette unless the terminal's background is light (useBackground) or a preset is active. */
 export const palette = { ...DARK }
 
-function themeOf(palette: typeof DARK) {
+function themeOf(p: typeof DARK) {
   return {
     text: {} as Style,
-    muted: { fg: palette.muted } as Style,
+    muted: { fg: p.muted } as Style,
     dim: { dim: true } as Style,
-    user: { fg: palette.light, bold: true } as Style,
-    userBand: { fg: palette.text, bg: palette.band } as Style,
-    userMark: { fg: palette.light, bg: palette.band, bold: true } as Style,
-    answerMark: { fg: palette.text } as Style,
-    thinking: { fg: palette.sky } as Style,
-    thinkingBody: { fg: palette.skyDim, italic: true } as Style,
+    user: { fg: p.light, bold: true } as Style,
+    userBand: { fg: p.text, bg: p.band } as Style,
+    userMark: { fg: p.light, bg: p.band, bold: true } as Style,
+    answerMark: { fg: p.text } as Style,
+    thinking: { fg: p.sky } as Style,
+    thinkingBody: { fg: p.skyDim, italic: true } as Style,
     assistant: {} as Style,
-    tool: { fg: palette.muted } as Style,
-    toolMark: { fg: palette.primary } as Style,
-    brand: { fg: palette.primary, bold: true } as Style,
-    border: { fg: palette.deep } as Style,
-    status: { fg: palette.muted } as Style,
-    accent: { fg: palette.primary } as Style,
-    warn: { fg: palette.warn } as Style,
-    danger: { fg: palette.danger } as Style,
+    tool: { fg: p.muted } as Style,
+    toolMark: { fg: p.primary } as Style,
+    brand: { fg: p.primary, bold: true } as Style,
+    border: { fg: p.deep } as Style,
+    borderFocus: { fg: p.primary } as Style,
+    status: { fg: p.muted } as Style,
+    accent: { fg: p.primary } as Style,
+    warn: { fg: p.warn } as Style,
+    danger: { fg: p.danger } as Style,
     // An edit's lines, the colour behind the text as Claude Code and pi draw them.
-    diffAdded: { fg: palette.text, bg: palette.added } as Style,
-    diffRemoved: { fg: palette.text, bg: palette.removed } as Style,
-    ok: { fg: palette.ok } as Style,
+    diffAdded: { fg: p.text, bg: p.added } as Style,
+    diffRemoved: { fg: p.text, bg: p.removed } as Style,
+    ok: { fg: p.ok } as Style,
     selected: { inverse: true } as Style,
+    match: { fg: p.text, bg: p.matchBg } as Style,
+    matchCurrent: { fg: p.matchCurrentFg, bg: p.matchCurrentBg, bold: true } as Style,
     bold: { bold: true } as Style,
     italic: { italic: true } as Style,
-    code: { fg: palette.light } as Style,
-    heading: { fg: palette.primary, bold: true } as Style,
-    quote: { fg: palette.muted, italic: true } as Style,
-    codeBlock: { fg: palette.text } as Style,
-    link: { fg: palette.light, underline: true } as Style,
-    codeKeyword: { fg: palette.primary, bold: true } as Style,
-    codeString: { fg: palette.ok } as Style,
-    codeComment: { fg: palette.muted, italic: true } as Style,
-    codeNumber: { fg: palette.warn } as Style,
+    code: { fg: p.light } as Style,
+    heading: { fg: p.primary, bold: true } as Style,
+    heading2: { fg: p.light, bold: true } as Style,
+    heading3: { fg: p.sky, bold: true } as Style,
+    quote: { fg: p.muted, italic: true } as Style,
+    quoteBar: { fg: p.primary } as Style,
+    codeBlock: { fg: p.text } as Style,
+    codeBar: { fg: p.deep } as Style,
+    cardBorder: { fg: p.deep } as Style,
+    cardTitle: { fg: p.light, bold: true } as Style,
+    link: { fg: p.light, underline: true } as Style,
+    codeKeyword: { fg: p.primary, bold: true } as Style,
+    codeString: { fg: p.ok } as Style,
+    codeComment: { fg: p.muted, italic: true } as Style,
+    codeNumber: { fg: p.warn } as Style,
   }
 }
 
@@ -174,12 +271,45 @@ export function themeGeneration(): number {
   return generation
 }
 
-let current: 'light' | 'dark' = 'dark'
-/** Light or dark colours from now on; what is on screen is drawn again in them, when they changed. */
-export function useBackground(kind: 'light' | 'dark'): void {
-  if (kind === current) return
-  current = kind
-  Object.assign(palette, kind === 'light' ? LIGHT : DARK)
+let currentBg: 'light' | 'dark' = 'dark'
+let activeTheme: ThemeName = 'deepseek'
+
+function applyPalette(next: typeof DARK): void {
+  Object.assign(palette, next)
   Object.assign(theme, themeOf(palette))
   generation++
+}
+
+function paletteFor(name: ThemeName, bg: 'light' | 'dark'): typeof DARK {
+  if (name === 'light') return LIGHT
+  if (name === 'midnight') return MIDNIGHT
+  if (name === 'emerald') return EMERALD
+  if (name === 'amber') return AMBER
+  return bg === 'light' ? LIGHT : DARK
+}
+
+/** Currently active TUI theme preset name. */
+export function currentTheme(): ThemeName {
+  return activeTheme
+}
+
+/** Switch to a named theme preset and bump the layout generation so every block repaints. */
+export function useTheme(name: ThemeName): boolean {
+  if (!isThemeName(name)) return false
+  const prev = activeTheme
+  activeTheme = name
+  const target = paletteFor(name, currentBg)
+  if (prev === name && palette.primary[0] === target.primary[0] && palette.primary[1] === target.primary[1] && palette.primary[2] === target.primary[2] && palette.band[0] === target.band[0]) {
+    return true
+  }
+  applyPalette(target)
+  return true
+}
+
+/** Light or dark colours from now on; what is on screen is drawn again in them, when they changed. */
+export function useBackground(kind: 'light' | 'dark'): void {
+  if (kind === currentBg) return
+  currentBg = kind
+  if (activeTheme !== 'deepseek') return
+  applyPalette(kind === 'light' ? LIGHT : DARK)
 }

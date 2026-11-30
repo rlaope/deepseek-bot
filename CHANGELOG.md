@@ -36,6 +36,18 @@ the caveat about version numbers is at the bottom.
   - `recall/deepbot-recall.ts` filters `[quiet]`, `[SILENT]`, and `NO_REPLY` control messages out of the index.
   - Persisted active background jobs (`state.backgroundJobs` → `state.restartLostJobs`) so restarts (including graceful
     unloads) notify conversations whose background jobs were interrupted; woken-turn token usage is recorded on release.
+- **TUI visual design & UX overhaul**:
+  - Added 5 curated color theme presets (`deepseek`, `midnight`, `emerald`, `amber`, `light`) with interactive `/theme`
+    picker, live screen repaint, `DEEPBOT_TUI_THEME` env override, and persisted preferences (`~/.dsh/tui-prefs.json`
+    via `tui/prefs.ts`).
+  - Upgraded `/memory`, `/recall`, `/watches`, `/status`, and `/help` into rounded structured info cards
+    (`infoCardBlock`) with inline memory budget progress bars (`▰▱`), semantic status coloring, 2-column compact
+    `/help` layout, and `decor: true` borders so drag-to-copy extracts clean text.
+  - Upgraded Markdown rendering with distinct H1/H2/H3 heading styles, GFM task list checkboxes (`☑` / `☐`), and
+    accented blockquote/code rails.
+  - Added `Ctrl+F` in-transcript visual match highlighting (active vs other matches), focus-reactive input box borders
+    (focused primary accent / offline amber warning), welcome card hairline divider, divider scroll-position percentage
+    (`top` / `↑ N%`), `/copy` & `Ctrl+Y` last-answer clipboard copy, and `/compact` density mode.
 - **TUI operational commands & Linux readiness**:
   - Added TUI commands `/memory`, `/recall <query>`, `/forget <query>`, `/watches`, `/status`, `/export [path]`,
     `/attach <image> [prompt]` (inline PNG/JPG/WebP/GIF vision upload), and `Ctrl+F` in-transcript search.

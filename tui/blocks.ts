@@ -19,7 +19,10 @@ function markdownStyles(mode: ColorMode): MarkdownStyles {
   return {
     text: sgr(theme.assistant, mode), bold: sgr(theme.bold, mode), italic: sgr(theme.italic, mode), code: sgr(theme.code, mode),
     boldItalic: sgr({ ...theme.bold, ...theme.italic }, mode), strike: sgr({ ...theme.assistant, strike: true }, mode),
-    heading: sgr(theme.heading, mode), quote: sgr(theme.quote, mode), codeBlock: sgr(theme.codeBlock, mode), dim: sgr(theme.muted, mode), link: sgr(theme.link, mode),
+    heading: sgr(theme.heading, mode), heading2: sgr(theme.heading2, mode), heading3: sgr(theme.heading3, mode),
+    quote: sgr(theme.quote, mode), quoteBar: sgr(theme.quoteBar, mode),
+    codeBlock: sgr(theme.codeBlock, mode), codeBar: sgr(theme.codeBar, mode),
+    dim: sgr(theme.muted, mode), ok: sgr(theme.ok, mode), link: sgr(theme.link, mode),
     keyword: sgr(theme.codeKeyword, mode), string: sgr(theme.codeString, mode), comment: sgr(theme.codeComment, mode), number: sgr(theme.codeNumber, mode),
   }
 }
@@ -388,10 +391,123 @@ export function noticeBlock(text: string, kind: NoticeKind, mode: ColorMode): Bl
 }
 
 /**
+ * A structured rounded-border card for operational panels (`/memory`, `/recall`, `/watches`,
+ * `/status`, `/help`). Border glyphs are marked `decor: true` so drag-to-copy extracts clean text.
+ */
+export function infoCardBlock(title: string, body: string, kind: NoticeKind, mode: ColorMode): Block {
+  const cleanTitle = stripControls(title).replace(/\s+/g, ' ').trim() || 'info'
+  const rawLines = stripControls(body).split('\n')
+  return {
+    id: nextId('card'),
+    version: 0,
+    lines(width) {
+      const borderStyle = sgr(kind === 'error' ? theme.danger : kind === 'warn' ? theme.warn : kind === 'ok' ? theme.ok : theme.cardBorder, mode)
+      const titleStyle = sgr(kind === 'error' ? { ...theme.danger, bold: true } : kind === 'warn' ? { ...theme.warn, bold: true } : kind === 'ok' ? { ...theme.ok, bold: true } : theme.cardTitle, mode)
+      const textStyle = sgr(theme.text, mode)
+      const mutedStyle = sgr(theme.muted, mode)
+      const okStyle = sgr(theme.ok, mode)
+      const warnStyle = sgr(theme.warn, mode)
+      const dangerStyle = sgr(theme.danger, mode)
+      const accentStyle = sgr(theme.accent, mode)
+      const skyStyle = sgr(theme.thinking, mode)
+
+      const styleLine = (raw: string): Span[] => {
+        if (raw.trim() === '') return []
+        // Memory budget row: "  SOUL.md        120/6000 chars (2%)" or "OVER +N"
+        const mem = /^(\s*)(\S+\s+)(\d+\/\d+\s+chars\s+\((.+)\))$/.exec(raw)
+        if (mem !== null) {
+          const isOver = /OVER/i.test(mem[4])
+          const pctMatch = /(\d+)%/.exec(mem[4])
+          const pct = isOver ? 100 : pctMatch ? Math.min(100, Number(pctMatch[1])) : 0
+          const filled = Math.round(pct / 20)
+          const bar = `${'▰'.repeat(filled)}${'▱'.repeat(5 - filled)}`
+          const barStyle = isOver ? dangerStyle : pct >= 75 ? warnStyle : okStyle
+          return [
+            { text: mem[1], style: textStyle },
+            { text: mem[2], style: textStyle },
+            { text: `${bar} `, style: barStyle },
+            { text: mem[3], style: isOver ? dangerStyle : pct >= 75 ? warnStyle : mutedStyle },
+          ]
+        }
+        // Numbered recall hit: "1. [2026-11-30 · user] text"
+        const hit = /^(\d+\.\s+)(\[[^\]]+\])(\s+.*)$/.exec(raw)
+        if (hit !== null) {
+          return [
+            { text: hit[1], style: accentStyle },
+            { text: hit[2], style: skyStyle },
+            { text: hit[3], style: textStyle },
+          ]
+        }
+        // Status / health lines with connected: yes/no or down/err
+        if (/connected:\s*no\b|down\s*\(|·\s*err\b|OVER \+/i.test(raw)) return [{ text: raw, style: dangerStyle }]
+        if (/connected:\s*yes\b|:\s*up\b/.test(raw)) return [{ text: raw, style: okStyle }]
+        // Key-value rows ("workspace: ...", "platforms: ...", "pid: ...")
+        const kv = /^([a-z][a-z ]{1,22}:)(\s+.*)$/i.exec(raw)
+        if (kv !== null) return [{ text: kv[1], style: mutedStyle }, { text: kv[2], style: textStyle }]
+        // Watch list item: "- id (...)"
+        const item = /^(- )(\S+)(.*)$/.exec(raw)
+        if (item !== null) return [{ text: item[1], style: accentStyle }, { text: item[2], style: textStyle }, { text: item[3], style: mutedStyle }]
+        return [{ text: raw, style: textStyle }]
+      }
+
+      if (width < 26) {
+        const mark = kind === 'error' ? '✕ ' : kind === 'warn' ? '⚠ ' : kind === 'ok' ? '✓ ' : '◆ '
+        return [
+          ...layout(cleanTitle, width, titleStyle, { first: pad(mark, titleStyle), rest: pad('  ') }),
+          ...rawLines.flatMap((line) => layout(line, width, textStyle, { first: pad('  '), rest: pad('  ') })),
+        ]
+      }
+
+      const box = Math.min(width - 2, 92)
+      const room = box - 4
+      const label = ` ◆ ${fit(cleanTitle, Math.max(4, box - 8))} `
+      const topFill = Math.max(1, box - 2 - 1 - stringWidth(label))
+      const top: Line = {
+        spans: [
+          pad(' '),
+          pad('╭─', borderStyle),
+          { text: label, style: titleStyle },
+          pad(`${'─'.repeat(topFill)}╮`, borderStyle),
+        ],
+        soft: false,
+      }
+      const rows: Line[] = []
+      for (const raw of rawLines) {
+        const spans = styleLine(raw)
+        if (spans.length === 0) {
+          rows.push({ spans: [pad(' '), pad('│ ', borderStyle), pad(' '.repeat(room)), pad(' │', borderStyle)], soft: false })
+          continue
+        }
+        const plain = spans.map((s) => s.text).join('')
+        if (stringWidth(plain) <= room) {
+          const used = stringWidth(plain)
+          rows.push({
+            spans: [pad(' '), pad('│ ', borderStyle), ...spans, pad(' '.repeat(Math.max(0, room - used))), pad(' │', borderStyle)],
+            soft: false,
+          })
+        } else {
+          // Wrap long lines cleanly inside the card room.
+          const wrapped = layout(plain, room, spans[0].style, { first: pad(''), rest: pad('') })
+          for (const wLine of wrapped) {
+            const used = widthOf(wLine)
+            rows.push({
+              spans: [pad(' '), pad('│ ', borderStyle), ...wLine.spans, pad(' '.repeat(Math.max(0, room - used))), pad(' │', borderStyle)],
+              soft: wLine.soft,
+            })
+          }
+        }
+      }
+      const bottom: Line = { spans: [pad(' '), pad(`╰${'─'.repeat(box - 2)}╯`, borderStyle)], soft: false }
+      return [top, ...rows, bottom]
+    },
+  }
+}
+
+/**
  * What the welcome box says, and `room`: the rows the transcript has on this screen with nothing open over
  * the input box.
  */
-export interface Welcome { version: string; model: string; workspace: string; session: string; room: number }
+export interface Welcome { version: string; model: string; workspace: string; session: string; room: number; compact?: boolean; theme?: string }
 
 /**
  * The top of a conversation: DEEPSEEK BOT in block letters, and under it a box with the name and version, the
@@ -407,24 +523,27 @@ export function welcomeBlock(info: () => Welcome, mode: ColorMode): Block & { re
     lines(width: number): Line[] {
       const border = sgr(theme.border, mode)
       const i = info()
-      const words: Array<{ text: string; style: string }> = [
+      const words: Array<{ text: string; style: string; divider?: boolean }> = [
         { text: `deepseek-bot${i.version !== '' ? ` v${i.version}` : ''}`, style: sgr(theme.brand, mode) },
         // The gateway's words for the model and the workspace, drawn without escapes they may carry.
         { text: stripControls(i.model), style: sgr(theme.text, mode) },
         { text: stripControls([i.workspace, i.session !== '' ? `session ${i.session.slice(0, 8)}…` : ''].filter(Boolean).join(' · ')), style: sgr(theme.muted, mode) },
-        { text: '', style: '' },
+        { text: '', style: '', divider: true },
         { text: t().welcomeKeys, style: sgr(theme.muted, mode) },
       ]
       // Too narrow for a box: the words alone.
       if (width < 22) return [blank(), ...words.filter((w) => w.text !== '').map((w) => ({ spans: [pad(' '), { text: fit(w.text, Math.max(1, width - 2)), style: w.style }], soft: false }))]
       // The letters where they fit across (indent 1 on both sides) and down: a blank row, the letters, a blank
-      // row and the box (the words and two borders) within the transcript's rows.
-      const art = width >= BANNER_WIDTHS.two + 2 ? banner(width, mode, 1) : []
+      // row and the box (the words and two borders) within the transcript's rows. Suppressed in compact mode.
+      const art = i.compact !== true && width >= BANNER_WIDTHS.two + 2 ? banner(width, mode, 1) : []
       const letters = art.length > 0 && 1 + art.length + 1 + words.length + 2 <= i.room ? [...art, blank()] : []
       // Under one line of letters the box is as wide as they are.
       const box = Math.min(width - 2, letters.length > 0 && width >= BANNER_WIDTHS.one + 2 ? BANNER_WIDTHS.one : 84)
       const room = box - 4
       const content: Line[] = words.map((word) => {
+        if (word.divider) {
+          return { spans: [pad(' '), pad(`├${'─'.repeat(box - 2)}┤`, border)], soft: false }
+        }
         const said = fit(word.text, room)
         const spans = [pad(' '), pad('│ ', border)]
         if (said !== '') spans.push({ text: said, style: word.style })

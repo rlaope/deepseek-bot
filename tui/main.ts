@@ -20,6 +20,7 @@ import type { ClientFrame } from './protocol.js'
 import { t } from './strings.js'
 import { fileFinder, gitBranch } from './files.js'
 import { appendHistory, historyFile, loadHistory } from './history.js'
+import { loadTuiPrefs, prefsFile, saveTuiPrefs } from './prefs.js'
 import { processIO, restoreOnExit } from './render/terminal.js'
 import { gateway, processIO as gatewayIO } from '../service/gateway.js'
 import { update, processIO as updateIO } from '../service/update.js'
@@ -69,8 +70,13 @@ function main(): void {
   let commands: Commands | null = null
   const findFiles = fileFinder()
   const history = historyFile(process.env)
+  const prefsPath = prefsFile(process.env)
+  const initialPrefs = loadTuiPrefs(prefsPath, process.env)
   const app = new App({
     version: ownVersion(),
+    initialTheme: initialPrefs.theme,
+    initialCompact: initialPrefs.compact,
+    onPrefsChange: (next) => saveTuiPrefs(prefsPath, next),
     intercept: (text) => commands?.intercept(text) ?? false,
     commands: commandInfo,
     files: (query) => findFiles(app.status.workspace, query),

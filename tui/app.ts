@@ -13,7 +13,7 @@
  * question's options, an approval) takes the box's place while nothing is typed; the completion list
  * opens just above the box.
  */
-import { answerBlock, interruptedBlock, welcomeBlock, noticeBlock, outputBlock, spacerBlock, thinkingBlock, toolBlock, toolCallBlock, userBlock, type AnswerBlock, type Detail, type NoticeKind, type ThinkingBlock, type ToolCallBlock, type ToolStep } from './blocks.js'
+import { answerBlock, infoCardBlock, interruptedBlock, welcomeBlock, noticeBlock, outputBlock, spacerBlock, thinkingBlock, toolBlock, toolCallBlock, userBlock, type AnswerBlock, type Detail, type NoticeKind, type ThinkingBlock, type ToolCallBlock, type ToolStep } from './blocks.js'
 import { complete, type CommandInfo, type Completion } from './complete.js'
 import type { AgentItem, JobItem, ViewLine } from './bridge.js'
 import { formatTokens, panelCounts, panelRows, panelWindow, rowStatus, type PanelRow } from './panel.js'
@@ -27,7 +27,7 @@ import { copy as systemCopy, type CopyMethod } from './render/clipboard.js'
 import { Editor } from './render/editor.js'
 import { QUERY_BACKGROUND, type InputEvent, type KeyEvent, type MouseEvent } from './render/input.js'
 import type { Screen } from './render/screen.js'
-import { backgroundOf, detectColorMode, palette, sgr, theme, useBackground, type ColorMode } from './render/style.js'
+import { backgroundOf, currentTheme, detectColorMode, palette, sgr, theme, useBackground, useTheme, type ColorMode, type ThemeName } from './render/style.js'
 import { currentFrame, setFrame, shimmer } from './render/motion.js'
 import { Terminal, type TerminalIO } from './render/terminal.js'
 import { Transcript, type Block } from './render/transcript.js'
@@ -118,6 +118,12 @@ export interface AppOptions {
    * when it was not stopped. Absent where there is no job control (Windows); ctrl+z then does nothing.
    */
   suspend?: (resumed: () => void) => boolean
+  /** Initial color theme preset (e.g. from `~/.dsh/tui-prefs.json` or `DEEPBOT_TUI_THEME`). */
+  initialTheme?: ThemeName
+  /** Initial compact density mode. */
+  initialCompact?: boolean
+  /** Called whenever the user switches theme or compact mode so the caller can persist it. */
+  onPrefsChange?: (prefs: { theme: ThemeName; compact: boolean }) => void
 }
 
 const EDITOR_MAX_ROWS = 6
@@ -252,6 +258,10 @@ export class App {
   private shortcuts = false
   /** In-transcript incremental find state (Ctrl+F). */
   private find: { query: string; matches: number[]; index: number; cols: number; paneSize: number } | null = null
+  /** Compact density layout: hides welcome art and tightens vertical spacing between steps. */
+  compact = false
+  /** Last committed assistant answer text in this conversation (used by `/copy` and `Ctrl+Y`). */
+  private lastAnswerText = ''
   /** Messages sent while a turn runs: shown above the input until their turn starts. */
   private pending: Array<{ text: string; id: string }> = []
   /** For the ids of the messages this terminal sends: unique among the terminals on a conversation. */
@@ -304,7 +314,9 @@ export class App {
   constructor(options: AppOptions) {
     this.o = options
     this.mode = detectColorMode(options.env)
-    // The palette is the module's: each app sets it, from COLORFGBG at first and the terminal's own answer after.
+    this.compact = options.initialCompact === true
+    // The palette is the module's: each app resets to its own preset/background so separate instances stay isolated.
+    useTheme(options.initialTheme ?? 'deepseek')
     useBackground(backgroundOf(options.env) ?? 'dark')
     this.clock = options.clock ?? {
       now: () => Date.now(),
@@ -317,7 +329,7 @@ export class App {
       onEvent: (event) => this.onEvent(event),
       ...(options.clock ? { now: options.clock.now, setTimer: options.clock.setTimer, clearTimer: options.clock.clearTimer } : {}),
     })
-    this.banner = welcomeBlock(() => ({ version: this.o.version ?? '', model: this.status.model, workspace: this.shownWorkspace(), session: this.status.session ?? '', room: this.welcomeRows - PLAIN_BOTTOM_ROWS }), this.mode)
+    this.banner = welcomeBlock(() => ({ version: this.o.version ?? '', model: this.status.model, workspace: this.shownWorkspace(), session: this.status.session ?? '', room: this.welcomeRows - PLAIN_BOTTOM_ROWS, compact: this.compact }), this.mode)
     this.transcript.push(this.banner)
     // A paste chip is one thing to the cursor and to deleting.
     this.editor.atoms = () => [...this.pastes.keys()]
@@ -458,6 +470,7 @@ export class App {
 
   /** The turn's final text. Replaces the streamed text when there was any. */
   final(text: string): void {
+    if (text.trim() !== '') this.lastAnswerText = text
     if (this.answer !== null) this.answer.finish(text)
     else if (text !== '') { const block = answerBlock(this.mode); block.finish(text); this.step(block) }
     this.answer = null
@@ -507,6 +520,45 @@ export class App {
     this.terminal.requestRender()
   }
 
+  /** Render a structured rounded-border info card (`/memory`, `/recall`, `/watches`, `/status`, `/help`). */
+  card(title: string, body: string, kind: NoticeKind = 'info'): void {
+    if (!this.gapped && !this.compact) this.transcript.push(spacerBlock())
+    this.transcript.push(infoCardBlock(title, body, kind, this.mode))
+    this.gapped = false
+    this.terminal.requestRender()
+  }
+
+  /** Apply a named color theme immediately, repaint the whole screen, and notify persistence hook. */
+  setTheme(name: ThemeName): void {
+    if (!useTheme(name)) return
+    this.banner.refresh()
+    this.transcript.touch()
+    this.side.touch()
+    this.terminal.invalidate()
+    this.o.onPrefsChange?.({ theme: name, compact: this.compact })
+    this.showToast(t().themeSet(name))
+  }
+
+  /** Toggle compact density mode (hides welcome art and tightens vertical spacing). */
+  toggleCompact(): void {
+    this.compact = !this.compact
+    this.banner.refresh()
+    this.transcript.touch()
+    this.terminal.invalidate()
+    this.o.onPrefsChange?.({ theme: currentTheme(), compact: this.compact })
+    this.showToast(t().compactToggled(this.compact))
+  }
+
+  /** Copy the last committed assistant answer in this conversation to the clipboard. */
+  copyLastAnswer(): void {
+    if (this.lastAnswerText === '') {
+      this.notice(t().nothingToCopy, 'info')
+      return
+    }
+    const method = (this.o.copy ?? ((txt: string) => systemCopy(txt, { env: this.o.env, platform: this.o.platform, write: (d) => this.o.io.write(d) })))(this.lastAnswerText)
+    this.showToast(t().copiedAnswer([...this.lastAnswerText].length, method === 'osc52'))
+  }
+
   /**
    * A message the bot posted, by id. An edit (`replace`) rewrites it in place. The turn's reply
    * (`answer`) takes the place of the text this turn streamed, so it is never shown twice — and
@@ -514,6 +566,7 @@ export class App {
    */
   message(ts: string, text: string, replace: string | null, answer = false): void {
     this.noteInterview(text)
+    if (answer && text.trim() !== '') this.lastAnswerText = text
     const known = this.posted.get(replace ?? ts)
     const streamed = this.answer ?? this.turnBlock
     if (known !== undefined) {
@@ -658,9 +711,9 @@ export class App {
     return [said.id, gap.id]
   }
 
-  /** A turn's step — thinking, a tool call, the answer — with one blank line before it. */
+  /** A turn's step — thinking, a tool call, the answer — with one blank line before it (omitted in compact mode). */
   private step(block: Block): void {
-    if (!this.gapped) this.transcript.push(spacerBlock())
+    if (!this.gapped && !this.compact) this.transcript.push(spacerBlock())
     this.transcript.push(block)
     this.gapped = false
   }
@@ -786,6 +839,7 @@ export class App {
       this.pending = []
       this.runningTool = null
       this.choice = null
+      this.lastAnswerText = ''
     }
     this.transcript.clear()
     this.transcript.push(this.banner)
@@ -980,6 +1034,7 @@ export class App {
     if (this.completion !== null && this.completion.text !== this.editor.text) this.refreshCompletion()
     if (key.ctrl && key.name === 'char' && key.ch === 'r' && this.view.kind === 'main' && this.question === null && this.picker === null) { this.startSearch(); return }
     if (key.ctrl && key.name === 'char' && key.ch === 'f' && this.question === null && this.picker === null) { this.startFind(); return }
+    if (key.ctrl && key.name === 'char' && key.ch === 'y' && this.question === null && this.picker === null) { this.copyLastAnswer(); return }
     if (this.completion !== null && this.onCompletionKey(key)) return
     if (key.ctrl && key.name === 'char') {
       switch (key.ch) {
@@ -1713,17 +1768,38 @@ export class App {
       if (right !== '') screen.put(Math.max(hx + 2, cols - 1 - stringWidth(right)), 0, right, s(theme.muted))
     }
 
-    // The pane, with the selection drawn inverted.
+    // The pane, with Ctrl+F matches highlighted and any drag selection drawn inverted.
     const pane = this.pane
     const visible = pane.visible(cols, transcriptHeight)
     const held = transcriptHeight > 2 ? pane.promptAbove() : null
+    const findNeedle = this.find !== null ? this.find.query.trim().toLowerCase() : ''
+    const activeFindLine = this.find !== null && this.find.matches.length > 0 ? this.find.matches[this.find.index] : -1
     visible.forEach((line, r) => {
       const y = transcriptTop + r
+      const lineIndex = pane.top + r
       let x = 0
       for (const span of line.spans) x = screen.put(x, y, span.text, span.style, cols, span.link)
+      if (findNeedle !== '') {
+        const plain = line.spans.map((sp) => sp.text).join('')
+        const lower = plain.toLowerCase()
+        let from = 0
+        let at: number
+        const hlStyle = lineIndex === activeFindLine ? s(theme.matchCurrent) : s(theme.match)
+        while ((at = lower.indexOf(findNeedle, from)) !== -1) {
+          const startCol = stringWidth(plain.slice(0, at))
+          const endCol = Math.min(cols, startCol + stringWidth(plain.slice(at, at + findNeedle.length)))
+          for (let c = startCol; c < endCol; c++) {
+            if (this.mode === 'none') invertCell(screen, c, y)
+            else {
+              const i = y * cols + c
+              screen.cells[i] = { ...screen.cells[i], style: hlStyle }
+            }
+          }
+          from = at + findNeedle.length
+        }
+      }
       if (pane.selection !== null) {
-        const index = pane.top + r
-        for (let c = 0; c < cols; c++) if (pane.isSelected(index, c)) invertCell(screen, c, y)
+        for (let c = 0; c < cols; c++) if (pane.isSelected(lineIndex, c)) invertCell(screen, c, y)
       }
     })
 
@@ -1750,11 +1826,21 @@ export class App {
       if (waiting.length > 3) screen.put(2, pendingTop + 3, t().queuedCount(waiting.length), s(theme.muted))
     }
 
-    // Divider, with the "new lines below" marker when scrolled away.
+    // Divider, with scroll position and the "new lines below" marker when scrolled away.
     screen.put(0, dividerRow, '─'.repeat(cols), s(theme.border))
+    let dividerRight = cols - 2
     if (pane.unseen > 0) {
       const tag = t().newLines(pane.unseen)
-      screen.put(Math.max(0, cols - stringWidth(tag) - 2), dividerRow, tag, s(theme.accent))
+      const x = Math.max(0, dividerRight - stringWidth(tag))
+      screen.put(x, dividerRow, tag, s(theme.accent))
+      dividerRight = x - 1
+    }
+    if (!pane.follow && pane.size > transcriptHeight) {
+      const maxTop = Math.max(1, pane.size - transcriptHeight)
+      const pct = Math.max(0, Math.min(100, Math.round((pane.top / maxTop) * 100)))
+      const posTag = t().scrollPosition(pct)
+      const x = dividerRight - stringWidth(posTag)
+      if (x >= 2) screen.put(x, dividerRow, posTag, s(theme.muted))
     }
 
     // Status line.
@@ -1764,7 +1850,8 @@ export class App {
     if (boxHidden) screen.cursor = null
     else {
       const inner = cols - 4
-      screen.put(0, editorTop, `╭${'─'.repeat(Math.max(0, cols - 2))}╮`, s(theme.border))
+      const boxBorder = !this.status.connected ? s(theme.warn) : this.focus === 'editor' ? s(theme.borderFocus) : s(theme.border)
+      screen.put(0, editorTop, `╭${'─'.repeat(Math.max(0, cols - 2))}╮`, boxBorder)
       const first = editorFirst
       // The rows the box cannot show, counted in its border, as pi does.
       const above = first, below = Math.max(0, editor.rows.length - first - editorRows)
@@ -1772,8 +1859,8 @@ export class App {
       if (above > 0) { const tag = ` ${t().moreAbove(above)} `; if (cols >= stringWidth(tag) + 6) screen.put(cols - 2 - stringWidth(tag), editorTop, tag, s(theme.muted)) }
       for (let r = 0; r < editorRows; r++) {
         const y = editorTop + 1 + r
-        screen.put(0, y, '│', s(theme.border))
-        screen.put(cols - 1, y, '│', s(theme.border))
+        screen.put(0, y, '│', boxBorder)
+        screen.put(cols - 1, y, '│', boxBorder)
         if (first + r === 0) screen.put(2, y, '› ', s(theme.accent))
         screen.put(4, y, editor.rows[first + r] ?? '', '', 2 + inner)
       }
@@ -1785,7 +1872,7 @@ export class App {
           for (let k = 0; k < cell.w; k++) invertCell(screen, 4 + cell.x + k, editorTop + 1 + cell.y - first)
         }
       }
-      screen.put(0, editorTop + 1 + editorRows, `╰${'─'.repeat(Math.max(0, cols - 2))}╯`, s(theme.border))
+      screen.put(0, editorTop + 1 + editorRows, `╰${'─'.repeat(Math.max(0, cols - 2))}╯`, boxBorder)
       if (below > 0) { const tag = ` ${t().moreBelow(below)} `; if (cols >= stringWidth(tag) + 6) screen.put(cols - 2 - stringWidth(tag), editorTop + 1 + editorRows, tag, s(theme.muted)) }
       // A placeholder in the empty box, when it is for a message: not a search's, not a question's answer.
       if (this.editor.text === '' && this.focus === 'editor' && this.view.kind === 'main' && this.search === null && this.question === null) screen.put(4, editorTop + 1, t().placeholder, s(theme.dim), 2 + inner)

@@ -51,6 +51,7 @@ jobs:
       - run: node test/composite.test.ts
       - run: node test/memory.test.ts
       - run: node test/phase4.test.ts
+      - run: node test/tui-design.test.ts
       - run: node test/secrets.test.ts .
       # The scenario harness (test/run-scenario.ts) boots a real profile and is
       # deliberately NOT run here: it needs a harness installation and a model
@@ -107,4 +108,5 @@ jobs:
       - run: node test/composite.test.ts
       - run: node test/memory.test.ts
       - run: node test/phase4.test.ts
+      - run: node test/tui-design.test.ts
       - run: node test/secrets.test.ts .
