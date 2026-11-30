@@ -11,8 +11,7 @@
  * only the screen, so quitting loses nothing and `--resume` picks the conversation up again.
  */
 import { spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { constants, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { App } from './app.js'
@@ -23,6 +22,7 @@ import { t } from './strings.js'
 import { fileFinder, gitBranch } from './files.js'
 import { appendHistory, draftsFile, historyFile, loadDraft, loadHistory, saveDraft } from './history.js'
 import { loadTuiPrefs, prefsFile, saveTuiPrefs } from './prefs.js'
+import { parseEditorCommand } from './transcript-tools.js'
 import { processIO, restoreOnExit } from './render/terminal.js'
 import { gateway, processIO as gatewayIO } from '../service/gateway.js'
 import { update, processIO as updateIO } from '../service/update.js'
@@ -89,21 +89,25 @@ function main(): void {
     saveDraft: (session, text) => saveDraft(drafts, session, text),
     openEditor: (initial) => {
       const cmdRaw = (process.env.VISUAL || process.env.EDITOR || (process.platform === 'win32' ? 'notepad' : 'vi')).trim()
-      const parts = cmdRaw.split(/\s+/).filter(Boolean)
-      if (parts.length === 0) return null
-      const tmp = join(tmpdir(), `dsh-prompt-${process.pid}-${randomUUID().slice(0, 8)}.md`)
+      const parts = parseEditorCommand(cmdRaw)
+      if (parts.length === 0) return { error: 'no $VISUAL or $EDITOR configured' }
+      const editDir = mkdtempSync(join(tmpdir(), 'dsh-edit-'))
+      const tmp = join(editDir, 'prompt.md')
       try {
-        writeFileSync(tmp, initial, { mode: 0o600 })
+        writeFileSync(tmp, initial, { flag: 'wx', mode: 0o600 })
         app.terminal.restore()
         const run = spawnSync(parts[0], [...parts.slice(1), tmp], { stdio: 'inherit' })
+        app.terminal.invalidate()
         app.terminal.start()
-        if (run.error || (run.status !== null && run.status !== 0)) return null
+        if (run.error) return { error: run.error.message }
+        if (run.status !== null && run.status !== 0) return { error: `${parts[0]} exited with status ${run.status}` }
         return readFileSync(tmp, 'utf8').replace(/\r\n?/g, '\n').replace(/\n$/, '')
-      } catch {
+      } catch (e: any) {
+        app.terminal.invalidate()
         app.terminal.start()
-        return null
+        return { error: String(e?.message ?? e) }
       } finally {
-        try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
+        try { rmSync(editDir, { recursive: true, force: true }) } catch { /* ignore */ }
       }
     },
     stepEffort: () => commands?.stepEffort(),

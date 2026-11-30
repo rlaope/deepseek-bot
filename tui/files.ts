@@ -114,7 +114,8 @@ export function gitBranch(dir: string): string | null {
 
 /**
  * Read the workspace's unstaged (`@diff`) or staged (`@staged`) git diff, bounded to `maxChars`.
- * Returns null outside a git repo, when the diff is empty, or if `git` fails/times out.
+ * Disables external diff drivers, textconv filters, and fsmonitor hooks so a tampered `.git/config`
+ * inside an agent-writable workspace cannot execute commands unconfined outside the sandbox.
  */
 export function readGitDiff(
   workspace: string,
@@ -122,16 +123,21 @@ export function readGitDiff(
   maxChars = 16_000,
 ): { diff: string; lines: number; truncated: boolean } | null {
   if (!workspace || gitBranch(workspace) === null) return null
-  const run = spawnSync('git', ['diff', '--no-color', ...(staged ? ['--cached'] : []), '--stat', '-p'], {
-    cwd: workspace,
-    encoding: 'utf8',
-    timeout: 2_000,
-    maxBuffer: 2 * 1024 * 1024,
-  })
-  if (run.status !== 0 || typeof run.stdout !== 'string') return null
+  const run = spawnSync(
+    'git',
+    ['-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', ...(staged ? ['--cached'] : []), '--stat', '-p'],
+    {
+      cwd: workspace,
+      encoding: 'utf8',
+      timeout: 2_000,
+      maxBuffer: 2 * 1024 * 1024,
+    },
+  )
+  const overflow = (run.error as NodeJS.ErrnoException | undefined)?.code === 'ENOBUFS'
+  if ((!overflow && run.status !== 0) || typeof run.stdout !== 'string') return null
   const raw = run.stdout.trimEnd()
   if (raw === '') return null
-  const truncated = raw.length > maxChars
-  const diff = truncated ? `${raw.slice(0, maxChars)}\n… (truncated)` : raw
+  const truncated = overflow || raw.length > maxChars
+  const diff = raw.length > maxChars ? `${raw.slice(0, maxChars)}\n… (truncated)` : overflow ? `${raw}\n… (truncated)` : raw
   return { diff, lines: raw.split('\n').length, truncated }
 }

@@ -128,8 +128,8 @@ export interface AppOptions {
   initialBell?: boolean
   /** Called whenever the user switches theme, compact mode, or bell so the caller can persist it. */
   onPrefsChange?: (prefs: { theme: ThemeName; compact: boolean; bell: boolean }) => void
-  /** External `$EDITOR` hook (`/edit`, `Ctrl+G`): returns edited text or null if cancelled/unavailable. */
-  openEditor?: (initial: string) => string | null
+  /** External `$EDITOR` hook (`/edit`, `Ctrl+G`): returns edited text, `{ error }`, or null if cancelled. */
+  openEditor?: (initial: string) => string | { error: string } | null
   /** Load an unsent draft for a conversation id (restored when opening/reconnecting with an empty box). */
   loadDraft?: (session: string) => string
   /** Persist (or clear when empty) an unsent draft for a conversation id. */
@@ -360,7 +360,7 @@ export class App {
   }
 
   stop(code = 0): void {
-    if (this.status.session) this.o.saveDraft?.(this.status.session, this.editor.text)
+    if (this.status.session) this.o.saveDraft?.(this.status.session, this.unchipped(this.editor.text))
     if (this.lastTitle !== '' && this.mode !== 'none') {
       this.o.io.write('\x1b]0;\x07')
       this.lastTitle = ''
@@ -377,8 +377,11 @@ export class App {
     const prevSession = this.status.session
     Object.assign(this.status, patch)
     if ('session' in patch && this.status.session !== prevSession) {
-      if (prevSession) this.o.saveDraft?.(prevSession, this.editor.text)
-      if (this.status.session && this.editor.text === '') {
+      if (prevSession) {
+        this.o.saveDraft?.(prevSession, this.unchipped(this.editor.text))
+        const restored = this.status.session ? (this.o.loadDraft?.(this.status.session) ?? '') : ''
+        this.editor.set(restored)
+      } else if (this.status.session && this.editor.text === '') {
         const restored = this.o.loadDraft?.(this.status.session) ?? ''
         if (restored !== '') this.editor.set(restored)
       }
@@ -419,7 +422,7 @@ export class App {
     // before the link dropped are in the count or gone: none is still to be told apart.
     this.withdrawing = 0
     const n = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0
-    if (n === 0) { if (this.busy > 0) { this.busy = 1; this.turnEnded() } return }
+    if (n === 0) { if (this.busy > 0) { this.busy = 1; this.turnEnded(true) } return }
     if (this.busy === 0) this.turnStarted()
     this.busy = n
   }
@@ -511,7 +514,7 @@ export class App {
     this.terminal.requestRender()
   }
 
-  turnEnded(): void {
+  turnEnded(silent = false): void {
     this.closeThinking()
     this.attemptThought = null
     this.closeAnswer()
@@ -525,7 +528,7 @@ export class App {
       const elapsed = this.status.startedAt > 0 ? this.clock.now() - this.status.startedAt : 0
       this.status.running = false
       this.stopSpinner()
-      if (elapsed >= 5_000) this.ringBell()
+      if (!silent && !this.interrupted && elapsed >= 5_000) this.ringBell()
       this.syncTitle()
       // Nothing runs: what is still shown above the input goes into the transcript, as started. One may still be
       // waiting for its typing to begin (the turn that runs it), and a stop name it; the first is that turn's.
@@ -626,11 +629,14 @@ export class App {
       return
     }
     const prev = this.editor.text
-    const edited = this.o.openEditor(prev)
+    const unchipped = this.unchipped(prev)
+    const edited = this.o.openEditor(unchipped)
     this.lastTitle = ''
     this.terminal.invalidate()
     this.syncTitle()
-    if (edited !== null && edited !== prev) {
+    if (edited !== null && typeof edited === 'object' && 'error' in edited) {
+      this.notice(t().editorFailed(edited.error), 'error')
+    } else if (typeof edited === 'string' && edited !== unchipped) {
       this.editor.recordUndo(prev)
       this.editor.set(edited)
       this.refreshCompletion()
@@ -970,6 +976,7 @@ export class App {
     }
     this.transcript.clear()
     this.transcript.push(this.banner)
+    this.syncTitle()
     this.terminal.requestRender(true)
   }
 
@@ -1286,7 +1293,8 @@ export class App {
     if (this.dismissed !== null && this.dismissed !== this.editor.text) this.dismissed = null
     // Not for an earlier entry being walked through: its list would take the arrows that walk on.
     const usable = this.view.kind === 'main' && this.question === null && this.picker === null && this.search === null && this.dismissed === null && !this.editor.browsingHistory
-    const found = usable ? complete(this.editor.text, this.editor.cursor, typeof this.o.commands === 'function' ? this.o.commands() : this.o.commands ?? [], this.o.files) : null
+    const cmds = usable && this.editor.text.startsWith('/') ? (typeof this.o.commands === 'function' ? this.o.commands() : this.o.commands ?? []) : []
+    const found = usable ? complete(this.editor.text, this.editor.cursor, cmds, this.o.files) : null
     if (found === null) { this.completion = null; return }
     const same = this.completion !== null && this.completion.items.map((i) => i.label).join('\n') === found.items.map((i) => i.label).join('\n')
     this.completion = { ...found, index: same ? this.completion!.index : 0, text: this.editor.text }
@@ -1486,6 +1494,7 @@ export class App {
         const cmd = list[i]
         if (cmd === undefined) return
         if (cmd.args) {
+          if (this.editor.text !== '') this.editor.recordUndo(this.editor.text)
           this.editor.set(`/${cmd.name} `)
           this.focus = 'editor'
           this.refreshCompletion()
@@ -1571,8 +1580,10 @@ export class App {
     if (this.view.kind === 'job') { this.showToast(t().shellNoInput); return }
     const id = this.messageId()
     let payload = text
-    // Expand virtual @diff / @staged git context mentions into fenced diff blocks attached to the sent prompt.
-    const diffRefs = [...new Set([...text.matchAll(/(?:^|\s)@(diff|staged)(?=$|\s|[.,!?;:])/gi)].map((m) => m[1].toLowerCase()))]
+    // Expand virtual @diff / @staged git context mentions outside fenced code blocks into safe fenced diff blocks.
+    const outsideCode = text.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, ' ')
+    const diffRefs = [...new Set([...outsideCode.matchAll(/(?:^|\s)@(diff|staged)(?=$|\s|[.,!?;:](?:$|\s))/gi)].map((m) => m[1].toLowerCase()))]
+    const diffToasts: string[] = []
     if (diffRefs.length > 0 && this.status.workspace !== '') {
       const reader = this.o.readDiff ?? readGitDiff
       const sections: string[] = []
@@ -1580,16 +1591,20 @@ export class App {
         const staged = kind === 'staged'
         const got = reader(this.status.workspace, staged)
         if (got === null) {
-          this.showToast(t().noGitDiff(staged))
+          diffToasts.push(t().noGitDiff(staged))
         } else {
-          sections.push(`[${staged ? 'staged git diff' : 'git diff'}]\n\`\`\`diff\n${got.diff}\n\`\`\``)
-          this.showToast(t().attachedGitDiff(staged, got.lines, got.truncated))
+          // Use a fence longer than any backtick run inside the diff so diffs of Markdown files never escape.
+          const longestRun = ((got.diff.match(/`+/g) ?? []) as string[]).reduce<number>((m, s) => Math.max(m, s.length), 2)
+          const fence = '`'.repeat(longestRun + 1)
+          sections.push(`[${staged ? 'staged git diff' : 'git diff'}]\n${fence}diff\n${got.diff}\n${fence}`)
+          diffToasts.push(t().attachedGitDiff(staged, got.lines, got.truncated))
         }
       }
       if (sections.length > 0) payload = `${text}\n\n${sections.join('\n\n')}`
     }
     // Not sent (no link): it stays in the box, never shown as asked or queued, nor kept as sent.
     if (this.o.backend.send(payload, id) === false) { this.editor.set(raw); return }
+    if (diffToasts.length > 0) this.showToast(diffToasts.join(' · '))
     if (this.status.session) this.o.saveDraft?.(this.status.session, '')
     this.o.remember?.(text)
     this.said(text, id)
@@ -1638,10 +1653,16 @@ export class App {
   private suspend(): void {
     const suspend = this.o.suspend
     if (suspend === undefined) return
+    if (this.lastTitle !== '' && this.mode !== 'none') {
+      this.o.io.write('\x1b]0;\x07')
+      this.lastTitle = ''
+    }
     this.terminal.restore()
     const resumed = () => {
+      this.lastTitle = ''
       this.terminal.invalidate()
       this.terminal.start()
+      this.syncTitle()
     }
     // Not stopped (dsh leads its own session: its process group is orphaned, and the stop is discarded): back at once.
     if (suspend(resumed) === false) { resumed(); this.notice(t().cannotSuspend, 'warn') }

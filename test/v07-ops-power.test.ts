@@ -11,9 +11,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gateway } from '../dist/service/gateway.js'
 import { readGatewayLogs, runDoctor } from '../dist/service/ops.js'
-import { pruneStateData } from '../dist/core/state.js'
-import { expandPromptTemplate, loadCustomPrompts } from '../dist/tui/prompts.js'
-import { extractCodeBlocks } from '../dist/tui/transcript-tools.js'
+import { atomicWriteFileSync, loadStateFile, pruneStateData } from '../dist/core/state.js'
+import { clearCustomPromptCache, expandPromptTemplate, loadCustomPrompts } from '../dist/tui/prompts.js'
+import { extractCodeBlocks, parseEditorCommand } from '../dist/tui/transcript-tools.js'
 import { readGitDiff } from '../dist/tui/files.js'
 import { complete } from '../dist/tui/complete.js'
 import { loadDraft, saveDraft } from '../dist/tui/history.js'
@@ -64,16 +64,29 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     activeTurns: 0,
     platforms: { local: { connected: true } },
   }))
-  // One stale socket (dead pid 999991) and one active socket (live pid 12345).
+  // One stale socket (dead pid 999991), one active socket (live pid 12345),
+  // AND two adversarial stale records attempting `..` traversal onto ~/.dsh/.env and sibling prefix collision!
+  const evilDir = join(dshHome, 'run', 'deepbot-tui-evil')
+  mkdirSync(evilDir, { recursive: true })
+  const envFile = join(dshHome, '.env')
+  writeFileSync(envFile, 'DEEPSEEK_API_KEY=sk-test-keep-safe\n')
+  writeFileSync(join(evilDir, 'keep.sock'), 'keep')
   writeFileSync(join(runDir, 'stale.json'), JSON.stringify({ pid: 999991, socket: join(runDir, 'stale.sock') }))
   writeFileSync(join(runDir, 'stale.sock'), '')
+  writeFileSync(join(runDir, 'traversal.json'), JSON.stringify({ pid: 999992, socket: join(runDir, '..', '..', '.env') }))
+  writeFileSync(join(runDir, 'prefix.json'), JSON.stringify({ pid: 999993, socket: join(evilDir, 'keep.sock') }))
   writeFileSync(join(runDir, 'live.json'), JSON.stringify({ pid: 12345, socket: join(runDir, 'live.sock') }))
   // Duplicate facts in MEMORY.md so doctor --fix compacts them.
   writeFileSync(join(agentHome, 'MEMORY.md'), '# Memory\n- 2026-01-01 always run gates\n- 2026-11-30 always run gates\n')
-  writeFileSync(join(logsDir, 'gateway.log'), 'info started\nwarn retrying\nerror socket refused\ninfo recovered\n')
-  writeFileSync(join(logsDir, 'watch.log'), 'watch ok\nwatch failed exit=1\n')
+  // Real deployment log paths (`slack-state/` and `service/logs/`)
+  const svcLogsDir = join(dshHome, 'service', 'logs')
+  mkdirSync(svcLogsDir, { recursive: true })
+  writeFileSync(join(stateDirOps, 'deepbot.log'), 'info started\nwarn retrying\nerror socket refused\ninfo recovered\n')
+  writeFileSync(join(stateDirOps, 'watch.out.log'), 'watch ok\nwatch failed exit=1\n')
+  writeFileSync(join(svcLogsDir, 'recall-index.out.log'), 'recall indexed 12\n')
+  writeFileSync(join(stateDirOps, 'health-probe.out.log'), 'health ok\n')
 
-  const makeIO = () => {
+  const makeIO = (platformOverride = 'linux') => {
     const out: string[] = []
     const err: string[] = []
     return {
@@ -83,12 +96,9 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
         home: fakeHome,
         env: {},
         uid: 501,
-        platform: 'linux',
+        platform: platformOverride,
         nodeVersion: 'v22.20.0',
-        run: (cmd: string, args: string[]) => {
-          if (cmd === 'which' && args[0] === 'bwrap') return { status: 0, stdout: '/usr/bin/bwrap\n', stderr: '' }
-          return { status: 1, stdout: '', stderr: '' }
-        },
+        run: () => ({ status: 1, stdout: '', stderr: '' }),
         fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
         out: (s: string) => out.push(s),
         err: (s: string) => err.push(s),
@@ -102,38 +112,54 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   const dry = makeIO()
   const rDry = runDoctor(dry.io, { json: true })
   const parsed = JSON.parse(dry.out.join('\n'))
-  check('doctor reports stale socket and duplicate memory facts before --fix',
+  check('doctor reports stale socket, real deployment logs, and duplicate memory facts before --fix',
     rDry.code === 0
       && parsed.checks.some((c: any) => c.name === 'sockets' && c.level === 'warn')
-      && parsed.checks.some((c: any) => c.name === 'memory' && c.level === 'warn'),
-    JSON.stringify(parsed.checks.filter((c: any) => c.name === 'sockets' || c.name === 'memory')))
+      && parsed.checks.some((c: any) => c.name === 'memory' && c.level === 'warn')
+      && parsed.checks.some((c: any) => c.name === 'logs' && /4 file\(s\)/.test(c.summary)),
+    JSON.stringify(parsed.checks.filter((c: any) => ['sockets', 'memory', 'logs'].includes(c.name))))
 
   const fixed = makeIO()
   const rFix = runDoctor(fixed.io, { fix: true })
-  check('doctor --fix removes stale socket, keeps live socket, and compacts MEMORY.md',
+  check('doctor --fix removes stale sockets strictly inside runDir without touching ../.env or sibling prefix, and compacts MEMORY.md',
     rFix.code === 0
       && rFix.report.fixed === 2
       && !existsSync(join(runDir, 'stale.json'))
       && !existsSync(join(runDir, 'stale.sock'))
       && existsSync(join(runDir, 'live.json'))
+      && existsSync(envFile)
+      && existsSync(join(evilDir, 'keep.sock'))
       && !readFileSync(join(agentHome, 'MEMORY.md'), 'utf8').includes('2026-01-01'),
     JSON.stringify(rFix.report))
 
-  // Gateway CLI dispatch for `doctor` and `logs`
+  const winDoc = makeIO('win32')
+  const rWin = runDoctor(winDoc.io)
+  check('doctor handles win32 without calling macOS launchd',
+    rWin.code === 0 && rWin.report.checks.some((c) => c.name === 'service' && c.summary.includes('windows')))
+
+  // Gateway CLI dispatch for `logs` against real deployment log paths
   const gwLogs = makeIO()
   const logCode = await gateway(['logs', '--errors', '-n', '5'], gwLogs.io)
-  check('dsh gateway logs --errors filters error lines cleanly',
+  check('dsh gateway logs --errors reads slack-state/deepbot.log and filters error lines',
     logCode === 0 && gwLogs.out.length === 1 && gwLogs.out[0].includes('error socket refused'),
     JSON.stringify(gwLogs.out))
 
   const gwWatchLogs = makeIO()
   const wCode = readGatewayLogs(gwWatchLogs.io, { source: 'watch', errorsOnly: true, lines: 10 })
-  check('readGatewayLogs --watch --errors reads watch.log errors',
+  check('readGatewayLogs --watch --errors reads slack-state/watch.out.log',
     wCode === 0 && gwWatchLogs.out.length === 1 && gwWatchLogs.out[0].includes('watch failed'))
 
+  const gwRecallLogs = makeIO()
+  const recCode = readGatewayLogs(gwRecallLogs.io, { source: 'recall', lines: 10 })
+  check('readGatewayLogs --recall reads service/logs/recall-index.out.log',
+    recCode === 0 && gwRecallLogs.out[0]?.includes('recall indexed 12'))
+
   const badLines = makeIO()
-  const badCode = await gateway(['logs', '-n', '0'], badLines.io)
-  check('dsh gateway logs rejects non-positive -n value with exit 2', badCode === 2)
+  const badCode = await gateway(['logs', '-n', '1.5'], badLines.io)
+  const conflict = makeIO()
+  const conflictCode = await gateway(['logs', '--watch', '--recall'], conflict.io)
+  check('dsh gateway logs rejects fractional -n and conflicting log source flags with exit 2',
+    badCode === 2 && conflictCode === 2)
 }
 
 // 2. Custom slash prompts (`tui/prompts.ts`) & completion integration.
@@ -162,12 +188,18 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
       && !prompts.some((p) => p.name === 'evil'),
     JSON.stringify(prompts.map((p) => ({ name: p.name, hint: p.hint, usage: p.usage }))))
 
-  check('expandPromptTemplate replaces $ARGUMENTS',
-    expandPromptTemplate('Review $ARGUMENTS carefully.', 'auth.ts') === 'Review auth.ts carefully.')
+  clearCustomPromptCache()
+  check('expandPromptTemplate replaces $ARGUMENTS without double-expanding $1 inside user input',
+    expandPromptTemplate('Explain: $ARGUMENTS', "awk '{print $1, $2}'") === "Explain: awk '{print $1, $2}'")
   check('expandPromptTemplate replaces positional $1 and $2',
     expandPromptTemplate('Run $1 then $2.', 'build test') === 'Run build then test.')
   check('expandPromptTemplate appends extra args when template has no placeholders',
     expandPromptTemplate('Summarize this repo.', 'focus on TUI') === 'Summarize this repo.\n\nfocus on TUI')
+
+  const parsedEd = parseEditorCommand("'/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code' --wait")
+  check('parseEditorCommand preserves quoted paths with spaces',
+    parsedEd.length === 2 && parsedEd[0] === '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code' && parsedEd[1] === '--wait',
+    JSON.stringify(parsedEd))
 
   const infos = commandInfo(ws)
   const comp = complete('/p:re', 5, infos)
@@ -195,6 +227,12 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   pruneStateData(st, 30)
   check('pruneStateData drops expired titles and retains active titles',
     st.titles['local:old'] === undefined && st.titles['local:fresh'] === 'Fresh Title')
+  const stateDiskPath = join(dir, 'roundtrip-sessions.json')
+  atomicWriteFileSync(stateDiskPath, JSON.stringify(st))
+  const reloadedState = loadStateFile(stateDiskPath)
+  check('loadStateFile preserves persisted /rename titles across gateway restart',
+    reloadedState.titles?.['local:fresh'] === 'Fresh Title',
+    JSON.stringify(reloadedState.titles))
 
   const stateDir = join(dir, 'v07-local-state')
   const ws = join(dir, 'v07-local-ws')
@@ -301,7 +339,7 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     openEditor: (initial) => { editorCalls++; return `${initial}\nwritten in $EDITOR` },
     loadDraft: (s) => draftMap.get(s) ?? '',
     saveDraft: (s, txt) => { if (txt) draftMap.set(s, txt); else draftMap.delete(s) },
-    readDiff: (_w, staged) => ({ diff: staged ? '+staged change' : '+unstaged change', lines: 3, truncated: false }),
+    readDiff: (_w, staged) => ({ diff: staged ? '+staged change\n```ts\ncode\n```' : '+unstaged change', lines: 3, truncated: false }),
     backend: { send: (text) => { sentMessages.push(text); return true }, cancel() {}, action() {} },
     onExit() {},
   })
@@ -338,6 +376,14 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   check('/bell on rings on approval prompt and long turn completion (>=5s)',
     app.bell === true && bellsAfterOffer === 1 && bellsAfterLongTurn === 2,
     `offer=${bellsAfterOffer} longTurn=${bellsAfterLongTurn}`)
+  // Reconnect setBusy(0) must NOT ring bell spuriously.
+  app.turnStarted()
+  clock.advance(6_000)
+  app.setBusy(0)
+  check('setBusy(0) reconnect does not ring completion bell', term.screen.state.bells === 2)
+  // Invalid /bell argument does not toggle bell.
+  commands.intercept('/bell bogus')
+  check('/bell rejects invalid arguments without toggling', app.bell === true)
 
   // Clear choice so editor receives keys
   app.offer('m2', [])
@@ -355,14 +401,15 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     JSON.stringify({ editorCalls, afterEditor, afterUndo: app.editor.text }))
   app.editor.set('')
 
-  // /copy code 1 vs /copy code (last) vs out-of-range
+  // /copy code 1 vs /copy code (last) vs out-of-range vs invalid non-integer
   app.message('ans-multi', 'A:\n```ts\nfirst()\n```\nB:\n```py\nsecond()\n```', null, true)
   clock.advance(20)
   commands.intercept('/copy code 1')
   commands.intercept('/copy code')
   commands.intercept('/copy code 5')
-  check('/copy code [n] copies selected 1-based block and default copies last block',
-    copied[0] === 'first()' && copied[1] === 'second()' && copied.length === 2,
+  commands.intercept('/copy code abc')
+  check('/copy code [n] copies selected 1-based block, default copies last, and invalid index does not print NaN',
+    copied[0] === 'first()' && copied[1] === 'second()' && copied.length === 2 && !term.screen.text().includes('NaN'),
     JSON.stringify(copied))
 
   // /p:triage expands template & sends to backend
@@ -380,25 +427,32 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   check('/rename dispatches rename ClientFrame',
     sentFrames.some((f) => f.type === 'rename' && f.title === 'Sprint 42'))
 
-  // @diff expansion on submit
+  // @diff and @staged expansion (with safe dynamic fence for diffs containing ```) + non-trigger on filenames like @diff.ts
   sentMessages.length = 0
   term.type('please check @diff and @staged\r')
   clock.advance(20)
-  check('@diff and @staged expand into fenced diff blocks in sent payload',
-    sentMessages.length === 1 && sentMessages[0].includes('+unstaged change') && sentMessages[0].includes('+staged change'),
+  check('@diff and @staged expand with safe dynamic backtick fence when diff contains triple backticks',
+    sentMessages.length === 1
+      && sentMessages[0].includes('+unstaged change')
+      && sentMessages[0].includes('````diff\n+staged change'),
+    JSON.stringify(sentMessages))
+  sentMessages.length = 0
+  term.type('look at @diff.ts please\r')
+  clock.advance(20)
+  check('filename @diff.ts does not falsely trigger git diff expansion',
+    sentMessages.length === 1 && !sentMessages[0].includes('[git diff]'),
     JSON.stringify(sentMessages))
 
-  // Draft persistence across session switch
+  // Draft persistence across session switch EVEN WHEN editor holds unsent text!
   app.editor.set('unsent conv-1 note')
   app.setStatus({ session: 'conv-2' })
-  // Editor was non-empty on conv-1 -> saved conv-1 draft; clear editor to verify restore on empty box
   const savedConv1 = draftMap.get('conv-1')
-  app.editor.set('')
+  const restoredConv2 = app.editor.text
   app.setStatus({ session: 'conv-1' })
   const restoredConv1 = app.editor.text
-  check('draft persistence saves unsent draft on session switch and restores on empty box',
-    savedConv1 === 'unsent conv-1 note' && restoredConv1 === 'unsent conv-1 note',
-    JSON.stringify({ savedConv1, restoredConv1 }))
+  check('draft persistence swaps drafts cleanly on session switch without leaking into target session',
+    savedConv1 === 'unsent conv-1 note' && restoredConv2 === 'restored conv-2 draft' && restoredConv1 === 'unsent conv-1 note',
+    JSON.stringify({ savedConv1, restoredConv2, restoredConv1 }))
 
   app.stop(0)
   check('stop() clears OSC 0 terminal title cleanly', term.screen.state.title === '')

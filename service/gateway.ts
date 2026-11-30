@@ -1024,11 +1024,13 @@ export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
     case 'setup': return setup(io, p, o)
     case 'remove': return remove(io, p, o)
     case 'status': return status(io, p, o)
-    case 'doctor': return runDoctor(io, { fix: o.fix, json: o.json, profile: o.profile }).code
+    case 'doctor': return runDoctor(io, { fix: o.fix, json: o.json, profile: profileName(io, p, o.profile) }).code
     case 'logs': {
-      const source = o.watch ? 'watch' : o.recall ? 'recall' : o.health ? 'health' : 'gateway'
+      const sources = [o.watch && 'watch', o.recall && 'recall', o.health && 'health'].filter(Boolean) as Array<'watch' | 'recall' | 'health'>
+      if (sources.length > 1) { io.err('logs: choose only one of --watch, --recall, or --health'); return 2 }
+      const source = sources[0] ?? 'gateway'
+      if (o.lines !== undefined && !/^[1-9]\d*$/.test(o.lines)) { io.err('logs: -n/--lines must be a positive integer'); return 2 }
       const lines = o.lines !== undefined ? Number(o.lines) : 60
-      if (!Number.isFinite(lines) || lines < 1) { io.err('logs: -n/--lines must be a positive number'); return 2 }
       return readGatewayLogs(io, { source, lines, errorsOnly: o.errors })
     }
     case 'mcp': return mcp(io, p, o)

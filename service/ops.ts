@@ -4,12 +4,12 @@
  * Pure IO-injected helpers with zero new runtime dependencies so every check and `--fix` path is
  * deterministic and unit-testable without launchd/systemd or network access.
  */
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, unlinkSync } from 'node:fs'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { compactMemory, inspectMemory } from '../core/memory.js'
 import { recallIndexPath, recallStats } from '../recallContext.js'
 import { createServiceController } from './os-service.js'
-import { deepbotRow, readProfile, scalar, storeRefs, whereIs } from './profile-yaml.js'
+import { readProfile, routeKeys, storeRefs, whereIs } from './profile-yaml.js'
 
 export type CheckLevel = 'ok' | 'warn' | 'fail'
 
@@ -68,10 +68,32 @@ function parseNodeVersion(raw: string): { major: number; minor: number } | null 
   return m === null ? null : { major: Number(m[1]), minor: Number(m[2]) }
 }
 
+function expandHome(raw: string, home: string): string {
+  const s = raw.trim()
+  if (s === '~') return home
+  if (s.startsWith('~/') || s.startsWith('~\\')) return join(home, s.slice(2))
+  return resolve(s)
+}
+
+/** Find an executable on PATH without spawning `which` (works on minimal Linux containers). */
+function findOnPath(name: string, env: Record<string, string | undefined>): string | null {
+  const raw = env.PATH ?? env.Path ?? ''
+  for (const dir of raw.split(delimiter)) {
+    const clean = dir.trim().replace(/^"(.*)"$/, '$1')
+    if (clean === '') continue
+    const candidate = join(clean, name)
+    try {
+      const st = lstatSync(candidate)
+      if (st.isFile() || st.isSymbolicLink()) return candidate
+    } catch { /* next */ }
+  }
+  return null
+}
+
 /**
  * Inspect the installation, profile, credentials, service, sockets, sandbox, memory, recall index,
- * and logs. With `fix: true`, performs only safe reversible/idempotent repairs (removing stale TUI
- * discovery sockets for dead PIDs and compacting duplicate facts in `MEMORY.md`).
+ * and logs. With `fix: true`, performs only safe idempotent repairs (removing stale TUI discovery
+ * records for dead PIDs inside `runDir` and compacting duplicate facts in `MEMORY.md`).
  */
 export function runDoctor(
   io: OpsIO,
@@ -81,16 +103,17 @@ export function runDoctor(
   const dshHome = join(io.home, '.dsh')
   const envFile = join(dshHome, '.env')
   const storeFile = join(dshHome, '.credentials.yaml')
-  const profileName = opts.profile ?? 'agent'
+  const profileName = opts.profile ?? io.env.DEEPBOT_PROFILE?.trim() ?? 'agent'
   if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(profileName)) {
     io.err(`doctor: not a profile name: ${profileName}`)
     return { code: 2, report: { checks: [], ok: 0, warn: 0, fail: 1, fixed: 0 } }
   }
   const profilePath = join(dshHome, 'profiles', profileName, 'cordis.patch.yml')
   const stateDir = join(dshHome, 'slack-state')
-  const healthFile = existsSync(join(stateDir, 'health.json')) ? join(stateDir, 'health.json') : join(dshHome, 'deepbot-health.json')
+  const stateHealth = join(stateDir, 'health.json')
+  const legacyHealth = join(dshHome, 'deepbot-health.json')
+  const healthFile = existsSync(stateHealth) ? stateHealth : legacyHealth
   const runDir = join(dshHome, 'run', 'deepbot-tui')
-  const logsDir = join(dshHome, 'logs')
   const pidAlive = io.pidAlive ?? defaultPidAlive
 
   const checks: DoctorCheck[] = []
@@ -106,7 +129,8 @@ export function runDoctor(
 
   // 2. Profile YAML & configured platforms
   let configuredPlatforms: string[] = []
-  let workspaceDir = opts.agentHome ?? join(io.home, 'dsh-agent')
+  let workspaceDir = opts.agentHome
+    ?? (io.env.DEEPBOT_HOME?.trim() ? expandHome(io.env.DEEPBOT_HOME, io.home) : join(io.home, 'dsh-agent'))
   const profileText = readTextSafe(profilePath)
   if (profileText === '') {
     checks.push({ name: 'profile', level: 'fail', summary: `missing profile (${profileName}): run dsh gateway setup` })
@@ -116,21 +140,6 @@ export function runDoctor(
       checks.push({ name: 'profile', level: 'fail', summary: `${profileName}: ${parsed.error}` })
     } else {
       configuredPlatforms = parsed.platform
-      const lines = profileText.split('\n')
-      const row = deepbotRow(lines)
-      if (!('error' in row)) {
-        for (let i = row.start; i < row.end; i++) {
-          const m = /^\s*workspace:\s*(.+)$/.exec(lines[i])
-          if (m !== null) {
-            const parsedWs = scalar(m[1])
-            if (typeof parsedWs === 'string' && parsedWs.trim() !== '') {
-              const rawWs = parsedWs.trim()
-              workspaceDir = rawWs === '~' ? io.home : rawWs.startsWith('~/') ? join(io.home, rawWs.slice(2)) : resolve(rawWs)
-            }
-            break
-          }
-        }
-      }
       checks.push({
         name: 'profile',
         level: configuredPlatforms.length > 0 ? 'ok' : 'warn',
@@ -139,41 +148,61 @@ export function runDoctor(
     }
   }
 
-  // 3. Credentials resolution chain (never prints secret values)
+  // 3. Credentials resolution chain (daemon-visible store / ~/.dsh/.env; never prints values)
   const envText = readTextSafe(envFile)
   const heldStore = storeRefs(readTextSafe(storeFile))
   const missingCreds: string[] = []
   const foundCreds: string[] = []
   for (const p of configuredPlatforms) {
     for (const key of PLATFORM_TOKEN_KEYS[p] ?? []) {
-      const fromEnv = typeof io.env[key] === 'string' && io.env[key]!.trim() !== '' ? 'env' : null
-      const where = fromEnv ?? whereIs(key, heldStore, envText)
+      const where = whereIs(key, heldStore, envText)
       if (where === null) missingCreds.push(key)
       else foundCreds.push(`${key}(${where})`)
     }
   }
+  const modelKeys = profileText !== '' ? routeKeys(profileText) : []
+  const effectiveModelKeys = modelKeys.length > 0 ? modelKeys : ['DEEPSEEK_API_KEY']
+  const missingModelKeys: string[] = []
+  for (const key of effectiveModelKeys) {
+    const where = whereIs(key, heldStore, envText)
+    if (where === null) missingModelKeys.push(key)
+    else foundCreds.push(`${key}(${where})`)
+  }
   if (configuredPlatforms.length === 0) {
     checks.push({ name: 'credentials', level: 'warn', summary: 'no platforms configured to check' })
   } else if (missingCreds.length > 0) {
-    checks.push({ name: 'credentials', level: 'fail', summary: `missing: ${missingCreds.join(', ')}` })
+    checks.push({ name: 'credentials', level: 'fail', summary: `missing platform token(s): ${missingCreds.join(', ')}` })
+  } else if (missingModelKeys.length > 0) {
+    checks.push({
+      name: 'credentials',
+      level: 'warn',
+      summary: `${foundCreds.length > 0 ? `${foundCreds.join(', ')} · ` : ''}model key not in store/.env: ${missingModelKeys.join(', ')}`,
+    })
   } else {
-    checks.push({ name: 'credentials', level: 'ok', summary: foundCreds.length > 0 ? foundCreds.join(', ') : 'local-only (no messenger tokens required)' })
+    checks.push({ name: 'credentials', level: 'ok', summary: foundCreds.join(', ') })
   }
 
-  // 4. Supervised OS service
-  const svc = createServiceController({ uid: io.uid, platform, run: io.run, err: io.err })
-  const svcInfo = svc.inspect('gateway')
-  const unitExists = existsSync(svc.unitPath(io.home, 'gateway'))
-  const svcRunning = svcInfo.loaded && svcInfo.pid !== null
-  if (svcRunning) {
-    checks.push({ name: 'service', level: 'ok', summary: `running (${svc.backend}, pid ${svcInfo.pid})` })
-  } else if (unitExists || svcInfo.loaded) {
-    checks.push({ name: 'service', level: 'warn', summary: `installed (${svc.backend}) but not running — run dsh gateway start` })
+  // 4. Supervised OS service (macOS launchd / Linux systemd; Windows has no built-in daemon controller)
+  let svcRunning = false
+  let svcPid: number | null = null
+  if (platform === 'win32') {
+    checks.push({ name: 'service', level: 'ok', summary: 'windows (foreground gateway process)' })
   } else {
-    checks.push({ name: 'service', level: 'warn', summary: `not installed (${svc.backend})` })
+    const svc = createServiceController({ uid: io.uid, platform, run: io.run, err: io.err })
+    const svcInfo = svc.inspect('gateway')
+    const unitExists = existsSync(svc.unitPath(io.home, 'gateway'))
+    svcRunning = svcInfo.loaded && svcInfo.pid !== null
+    svcPid = svcInfo.pid
+    if (svcRunning) {
+      checks.push({ name: 'service', level: 'ok', summary: `running (${svc.backend}, pid ${svcInfo.pid})` })
+    } else if (unitExists || svcInfo.loaded) {
+      checks.push({ name: 'service', level: 'warn', summary: `installed (${svc.backend}) but not running — run dsh gateway start` })
+    } else {
+      checks.push({ name: 'service', level: 'warn', summary: `not installed (${svc.backend})` })
+    }
   }
 
-  // 5. Health file freshness & degraded platforms
+  // 5. Health file freshness, pid match, & degraded platforms
   const healthRaw = readTextSafe(healthFile)
   if (healthRaw === '') {
     checks.push({ name: 'health', level: svcRunning ? 'warn' : 'ok', summary: svcRunning ? 'no health file written yet' : 'not running (no health file)' })
@@ -182,9 +211,14 @@ export function runDoctor(
       const h = JSON.parse(healthRaw)
       const ageMs = typeof h?.updatedAt === 'number' ? Math.max(0, io.now() - h.updatedAt) : Infinity
       const stale = ageMs > 5 * 60_000
+      const pidMismatch = svcPid !== null && typeof h?.pid === 'number' && h.pid !== svcPid
       const plats = h?.platforms && typeof h.platforms === 'object' ? Object.entries(h.platforms as Record<string, any>) : []
       const degraded = plats.filter(([, v]) => v?.connected === false).map(([k]) => k)
-      if (stale) {
+      if (!svcRunning && platform !== 'win32' && stale) {
+        checks.push({ name: 'health', level: 'ok', summary: `service stopped (last heartbeat ${Math.round(ageMs / 1000)}s ago)` })
+      } else if (pidMismatch) {
+        checks.push({ name: 'health', level: 'warn', summary: `health.json pid (${h.pid}) differs from running service (${svcPid})` })
+      } else if (stale) {
         checks.push({ name: 'health', level: 'warn', summary: `stale heartbeat (${Math.round(ageMs / 1000)}s old)` })
       } else if (h?.connected === false || degraded.length > 0) {
         checks.push({ name: 'health', level: 'fail', summary: degraded.length > 0 ? `degraded platform(s): ${degraded.join(', ')}` : `disconnected${h?.lastError ? ` (${String(h.lastError).slice(0, 80)})` : ''}` })
@@ -193,25 +227,44 @@ export function runDoctor(
         checks.push({ name: 'health', level: 'ok', summary: `connected · heartbeat ${Math.round(ageMs / 1000)}s ago${turns > 0 ? ` · ${turns} active turn(s)` : ''}` })
       }
     } catch {
-      checks.push({ name: 'health', level: 'warn', summary: 'unreadable deepbot-health.json' })
+      checks.push({ name: 'health', level: 'warn', summary: `unreadable health file (${healthFile})` })
     }
   }
 
-  // 6. Local TUI discovery sockets (detect & optionally remove stale dead-PID records)
+  // 6. Local TUI discovery sockets (detect & safely remove stale dead-PID records strictly inside runDir)
   if (existsSync(runDir)) {
     let total = 0
     const staleFiles: Array<{ json: string; sock?: string }> = []
     try {
+      const realRunDir = realpathSync(runDir)
       for (const name of readdirSync(runDir)) {
         if (!name.endsWith('.json')) continue
-        total++
         const jsonPath = join(runDir, name)
+        try {
+          if (!lstatSync(jsonPath).isFile()) continue
+        } catch { continue }
+        total++
         try {
           const rec = JSON.parse(readFileSync(jsonPath, 'utf8'))
           const pid = Number(rec?.pid ?? 0)
           if (!pidAlive(pid)) {
-            const sock = typeof rec?.socket === 'string' && rec.socket.startsWith(resolve(runDir)) ? rec.socket : undefined
-            staleFiles.push({ json: jsonPath, sock })
+            let safeSock: string | undefined
+            if (typeof rec?.socket === 'string' && rec.socket.trim() !== '') {
+              // Strict containment: resolve socket parent dir via realpathSync (handles macOS /var -> /private/var)
+              // and require its real parent dir to be exactly realRunDir (no `..`, no sibling prefix, no symlinked parent).
+              const resolvedSock = resolve(rec.socket)
+              let parentReal = ''
+              try { parentReal = realpathSync(dirname(resolvedSock)) } catch { parentReal = '' }
+              if (parentReal === realRunDir) {
+                try {
+                  const st = lstatSync(resolvedSock)
+                  if (!st.isSymbolicLink() && !st.isDirectory() && (st.isSocket() || st.isFile())) {
+                    safeSock = resolvedSock
+                  }
+                } catch { /* missing or unreadable socket */ }
+              }
+            }
+            staleFiles.push({ json: jsonPath, sock: safeSock })
           }
         } catch {
           staleFiles.push({ json: jsonPath })
@@ -223,12 +276,24 @@ export function runDoctor(
     } else if (opts.fix === true) {
       let cleaned = 0
       for (const item of staleFiles) {
-        try { unlinkSync(item.json); cleaned++ } catch { /* ignore */ }
-        if (item.sock && existsSync(item.sock)) {
-          try { unlinkSync(item.sock) } catch { /* ignore */ }
+        try {
+          if (lstatSync(item.json).isFile()) {
+            unlinkSync(item.json)
+            cleaned++
+          }
+        } catch { /* ignore */ }
+        if (item.sock) {
+          try {
+            const st = lstatSync(item.sock)
+            if (!st.isSymbolicLink() && !st.isDirectory()) unlinkSync(item.sock)
+          } catch { /* ignore */ }
         }
       }
-      checks.push({ name: 'sockets', level: 'ok', summary: `removed ${cleaned} stale TUI discovery file(s)`, fixed: `removed ${cleaned} stale socket record(s)` })
+      if (cleaned === staleFiles.length) {
+        checks.push({ name: 'sockets', level: 'ok', summary: `removed ${cleaned} stale TUI discovery file(s)`, fixed: `removed ${cleaned} stale socket record(s)` })
+      } else {
+        checks.push({ name: 'sockets', level: 'warn', summary: `removed ${cleaned}/${staleFiles.length} stale TUI discovery file(s)` })
+      }
     } else {
       checks.push({ name: 'sockets', level: 'warn', summary: `${staleFiles.length} stale TUI discovery file(s) — run dsh gateway doctor --fix` })
     }
@@ -241,9 +306,9 @@ export function runDoctor(
     const ok = existsSync('/usr/bin/sandbox-exec')
     checks.push({ name: 'sandbox', level: ok ? 'ok' : 'warn', summary: ok ? 'macOS Seatbelt (/usr/bin/sandbox-exec)' : '/usr/bin/sandbox-exec not found' })
   } else if (platform === 'linux') {
-    const r = io.run('which', ['bwrap'])
-    const ok = r.status === 0 && r.stdout.trim() !== ''
-    checks.push({ name: 'sandbox', level: ok ? 'ok' : 'warn', summary: ok ? `Linux bubblewrap (${r.stdout.trim()})` : 'bwrap not found in PATH' })
+    const found = findOnPath('bwrap', io.env)
+    const ok = found !== null
+    checks.push({ name: 'sandbox', level: ok ? 'ok' : 'warn', summary: ok ? `Linux bubblewrap (${found})` : 'bwrap not found in PATH' })
   } else {
     checks.push({ name: 'sandbox', level: 'warn', summary: `${platform}: OS sandbox unavailable` })
   }
@@ -286,23 +351,28 @@ export function runDoctor(
     checks.push({ name: 'memory', level: 'warn', summary: `agent workspace not found (${workspaceDir})` })
   }
 
-  // 10. Log directory size
-  if (existsSync(logsDir)) {
-    let bytes = 0
-    let count = 0
+  // 10. Log directory disk usage across real deployment log folders (`slack-state/*.log`, `service/logs/*.log`, optional `logs/*.log`)
+  const logFolders = [stateDir, join(dshHome, 'service', 'logs'), join(dshHome, 'logs')]
+  let logBytes = 0
+  let logCount = 0
+  for (const folder of logFolders) {
+    if (!existsSync(folder)) continue
     try {
-      for (const name of readdirSync(logsDir)) {
+      for (const name of readdirSync(folder)) {
+        if (!name.endsWith('.log')) continue
         try {
-          const st = statSync(join(logsDir, name))
-          if (st.isFile()) { bytes += st.size; count++ }
+          const st = lstatSync(join(folder, name))
+          if (st.isFile()) { logBytes += st.size; logCount++ }
         } catch { /* ignore */ }
       }
     } catch { /* ignore */ }
-    const mb = Math.round((bytes / (1024 * 1024)) * 10) / 10
+  }
+  if (logCount > 0) {
+    const mb = Math.round((logBytes / (1024 * 1024)) * 10) / 10
     checks.push({
       name: 'logs',
-      level: bytes > 25 * 1024 * 1024 ? 'warn' : 'ok',
-      summary: `${count} file(s), ${mb} MB${bytes > 25 * 1024 * 1024 ? ' — consider running rotate-logs.sh' : ''}`,
+      level: logBytes > 25 * 1024 * 1024 ? 'warn' : 'ok',
+      summary: `${logCount} file(s), ${mb} MB${logBytes > 25 * 1024 * 1024 ? ' — consider running rotate-logs.sh' : ''}`,
     })
   } else {
     checks.push({ name: 'logs', level: 'ok', summary: 'no log files yet' })
@@ -329,17 +399,10 @@ export function runDoctor(
   return { code: report.fail > 0 ? 1 : 0, report }
 }
 
-const LOG_FILES: Record<'gateway' | 'watch' | 'recall' | 'health', string[]> = {
-  gateway: ['gateway.log', 'deepbot.log', 'gateway.err.log'],
-  watch: ['watch.log', 'watch.err.log'],
-  recall: ['recall.log', 'recall.err.log'],
-  health: ['health.log', 'health.err.log'],
-}
-
 const ERROR_LINE_RE = /\b(error|err|fail|failed|fatal|exception|unhealthy|refused|crash|timeout|timed out)\b|✗|✕/i
 const MAX_TAIL_BYTES = 512 * 1024
 
-/** Read the tail of a log file safely (bounded to 512 KiB so multi-GB logs never OOM). */
+/** Read the tail of a log file safely (bounded to 512 KiB, skipping any split leading UTF-8 bytes). */
 function readTail(path: string, maxBytes = MAX_TAIL_BYTES): string {
   const st = lstatSync(path)
   if (!st.isFile() || st.size === 0) return ''
@@ -349,8 +412,12 @@ function readTail(path: string, maxBytes = MAX_TAIL_BYTES): string {
   const fd = openSync(path, 'r')
   try {
     const n = readSync(fd, buf, 0, size, start)
-    const text = buf.subarray(0, n).toString('utf8')
-    // If we started mid-line, drop the partial first line cleanly.
+    let off = 0
+    if (start > 0) {
+      // Skip UTF-8 continuation bytes if the slice landed mid-character.
+      while (off < n && (buf[off] & 0xc0) === 0x80) off++
+    }
+    const text = buf.subarray(off, n).toString('utf8')
     if (start > 0) {
       const nl = text.indexOf('\n')
       return nl === -1 ? text : text.slice(nl + 1)
@@ -361,6 +428,26 @@ function readTail(path: string, maxBytes = MAX_TAIL_BYTES): string {
   }
 }
 
+/**
+ * Candidate log file paths matching real deployment layouts (`slack-state/` & `service/logs/`).
+ * Never exposes `service/logs/gateway.out.log` directly since its startup line carries the web auth token.
+ */
+function logCandidates(dshHome: string, source: 'gateway' | 'watch' | 'recall' | 'health'): string[] {
+  const stateDir = join(dshHome, 'slack-state')
+  const svcLogs = join(dshHome, 'service', 'logs')
+  const legacyLogs = join(dshHome, 'logs')
+  switch (source) {
+    case 'gateway':
+      return [join(stateDir, 'deepbot.log'), join(svcLogs, 'gateway.err.log'), join(legacyLogs, 'gateway.log')]
+    case 'watch':
+      return [join(stateDir, 'watch.out.log'), join(stateDir, 'watch.err.log'), join(legacyLogs, 'watch.log')]
+    case 'recall':
+      return [join(svcLogs, 'recall-index.out.log'), join(svcLogs, 'recall-index.err.log'), join(legacyLogs, 'recall.log')]
+    case 'health':
+      return [join(stateDir, 'health-probe.out.log'), join(stateDir, 'health-probe.err.log'), join(legacyLogs, 'health.log')]
+  }
+}
+
 export function readGatewayLogs(
   io: Pick<OpsIO, 'home' | 'out' | 'err'>,
   opts: { source?: 'gateway' | 'watch' | 'recall' | 'health'; lines?: number; errorsOnly?: boolean } = {},
@@ -368,16 +455,12 @@ export function readGatewayLogs(
   const source = opts.source ?? 'gateway'
   const limit = Math.max(1, Math.min(500, Math.floor(opts.lines ?? 60)))
   const dshHome = join(io.home, '.dsh')
-  const logsDir = join(dshHome, 'logs')
-  const candidates = [
-    ...(source === 'gateway' ? [join(dshHome, 'slack-state', 'deepbot.log')] : []),
-    ...LOG_FILES[source].map((f) => join(logsDir, f)),
-  ]
+  const candidates = logCandidates(dshHome, source)
   const found = candidates.find((p) => {
     try { return existsSync(p) && lstatSync(p).isFile() } catch { return false }
   })
   if (found === undefined) {
-    io.err(`no ${source} log found in ${logsDir}`)
+    io.err(`no ${source} log found (checked ${candidates.join(', ')})`)
     return 1
   }
   try {

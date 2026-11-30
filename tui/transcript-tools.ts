@@ -81,6 +81,35 @@ export function extractLastCodeBlock(markdown: string): { lang: string; code: st
   return blocks.length > 0 ? blocks[blocks.length - 1] : null
 }
 
+/**
+ * Split a `$VISUAL` / `$EDITOR` command string into executable + arguments while preserving
+ * single- and double-quoted segments (e.g. `"'/Applications/Visual Studio Code.app/.../code' --wait"`).
+ */
+export function parseEditorCommand(raw: string): string[] {
+  const out: string[] = []
+  let cur = ''
+  let quote: "'" | '"' | null = null
+  let inToken = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (quote !== null) {
+      if (ch === quote) quote = null
+      else if (quote === '"' && ch === '\\' && i + 1 < raw.length && (raw[i + 1] === '"' || raw[i + 1] === '\\')) cur += raw[++i]
+      else cur += ch
+      continue
+    }
+    if (ch === "'" || ch === '"') { quote = ch; inToken = true; continue }
+    if (/\s/.test(ch)) {
+      if (inToken) { out.push(cur); cur = ''; inToken = false }
+      continue
+    }
+    cur += ch
+    inToken = true
+  }
+  if (inToken) out.push(cur)
+  return out
+}
+
 export function exportTranscriptMarkdown(text: string, workspace: string, conversation: string, targetArg: string): { ok: true; path: string; lines: number } | { ok: false; error: string } {
   const safeName = (conversation || 'session').replace(/[^A-Za-z0-9._-]+/g, '-')
   const cleaned = stripMatchingQuotes(targetArg)

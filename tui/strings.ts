@@ -26,8 +26,8 @@ const en = {
   usage: `dsh — talk to deepseek-bot in the terminal
 
   dsh [--name <gateway>] [--socket <path>] [--tenant <name>] [--resume <conversation>]
-  dsh gateway <command>  connect a messenger, run the service: setup, remove, start, stop, restart,
-                         status, manifest (dsh gateway setup --help)
+  dsh gateway <command>  connect a messenger, run/diagnose the service: setup, remove, start, stop,
+                         restart, status, doctor, logs, manifest (dsh gateway setup --help)
   dsh update             update this install: the latest of its branch, built, the bot restarted
   dsh <anything else>   handed to the DeepSeek Harness CLI (DSH_BIN, by default the dsh in the app)
 
@@ -105,10 +105,13 @@ const en = {
   nothingToCopy: 'no assistant answer in this conversation yet',
   copiedAnswer: (n: number, osc52: boolean) => `copied last answer · ${n} chars${osc52 ? ' (OSC 52)' : ''}`,
   noCodeToCopy: 'no fenced code block in the last assistant answer',
+  copyCodeUsage: '/copy code [n] — n must be a positive block number (e.g. /copy code 1)',
   codeBlockNotFound: (n: number, total: number) => `code block #${n} not found (last answer has ${total})`,
   copiedCode: (lang: string, lines: number, osc52: boolean) => `copied ${lines} line${lines === 1 ? '' : 's'}${lang !== '' ? ` (${lang})` : ''}${osc52 ? ' (OSC 52)' : ''}`,
   bellToggled: (on: boolean) => `terminal bell ${on ? 'on' : 'off'}`,
+  bellUsage: '/bell [on|off] — toggle or explicitly enable/disable terminal bell alerts',
   noExternalEditor: 'external editor unavailable in this environment',
+  editorFailed: (reason: string) => `external editor failed: ${reason}`,
   renameUsage: '/rename <title> — give this conversation a title (1–80 chars)',
   pickPrompt: 'custom prompts · type to filter, ↵ run or prefill',
   noCustomPrompts: 'no custom prompts found — add Markdown templates in prompts/*.md or .dsh/prompts/*.md and run them as /p:<name>',

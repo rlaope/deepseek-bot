@@ -52,8 +52,9 @@ export function appendHistory(file: string, text: string): void {
 const MAX_DRAFTS = 50
 
 export function draftsFile(env: Record<string, string | undefined> = process.env): string {
-  const home = env.DSH_HOME?.trim()
-  return join(home ? home : join(homedir(), '.dsh'), 'deepbot-tui', 'drafts.json')
+  const configured = env.DSH_HOME !== undefined && env.DSH_HOME.trim() !== '' ? env.DSH_HOME.trim() : join(homedir(), '.dsh')
+  const home = configured === '~' ? homedir() : configured.startsWith('~/') || configured.startsWith('~\\') ? join(homedir(), configured.slice(2)) : configured
+  return join(home, 'deepbot-tui', 'drafts.json')
 }
 
 function readDrafts(file: string): Record<string, { text: string; at: number }> {
@@ -62,7 +63,8 @@ function readDrafts(file: string): Record<string, { text: string; at: number }> 
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
     const out: Record<string, { text: string; at: number }> = {}
     for (const [k, v] of Object.entries(parsed as Record<string, any>)) {
-      if (typeof v?.text === 'string' && v.text !== '') out[k] = { text: v.text.slice(0, MAX_ENTRY_CHARS), at: Number(v.at ?? 0) }
+      const rawAt = Number(v?.at ?? 0)
+      if (typeof v?.text === 'string' && v.text !== '') out[k] = { text: v.text.slice(0, MAX_ENTRY_CHARS), at: Number.isFinite(rawAt) ? rawAt : 0 }
     }
     return out
   } catch {

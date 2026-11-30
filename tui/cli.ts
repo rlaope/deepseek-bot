@@ -296,7 +296,11 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
       if (customMatch !== null) {
         const slug = customMatch[1].toLowerCase()
         const rawArgs = (customMatch[2] ?? '').trim()
-        const found = loadCustomPrompts(app.status.workspace).find((p) => p.name === slug)
+        if (app.status.workspace === '') {
+          app.notice(t().notConnected, 'error')
+          return true
+        }
+        const found = loadCustomPrompts(app.status.workspace, { fresh: true }).find((p) => p.name === slug)
         if (found === undefined) {
           app.notice(t().unknownCustomPrompt(slug), 'error')
           return true
@@ -362,7 +366,8 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           app.sendAs(`${t().interview}: ${args}`, interviewPrompt(args))
           break
         case 'prompts': {
-          const items = loadCustomPrompts(app.status.workspace)
+          if (app.status.workspace === '') { app.notice(t().notConnected, 'error'); break }
+          const items = loadCustomPrompts(app.status.workspace, { fresh: true })
           if (items.length === 0) { app.notice(t().noCustomPrompts, 'info'); break }
           app.openPicker({
             title: t().pickPrompt,
@@ -375,6 +380,7 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
               const p = items[i]
               if (p === undefined) return
               if (p.usage !== undefined) {
+                if (app.editor.text !== '') app.editor.recordUndo(app.editor.text)
                 app.editor.set(`/p:${p.name} `)
                 app.terminal.requestRender(true)
               } else {
@@ -456,12 +462,17 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           break
         case 'bell': {
           const v = args.toLowerCase()
+          if (v !== '' && v !== 'on' && v !== 'off') { app.notice(t().bellUsage, 'error'); break }
           app.toggleBell(v === 'on' ? true : v === 'off' ? false : undefined)
           break
         }
         case 'copy': {
           const parts = args.toLowerCase().split(/\s+/).filter(Boolean)
           if (parts[0] === 'code') {
+            if (parts.length > 2 || (parts[1] !== undefined && !/^[1-9]\d*$/.test(parts[1]))) {
+              app.notice(t().copyCodeUsage, 'error')
+              break
+            }
             const idx = parts[1] !== undefined ? Number(parts[1]) : undefined
             app.copyLastCode(idx)
           } else {

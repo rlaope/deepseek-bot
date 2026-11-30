@@ -82,6 +82,7 @@ export function emptyState(): AdapterState {
     muted: {},
     platformOf: {},
     watchAlertSeen: {},
+    titles: {},
     usage: emptyUsageStore(),
   }
 }
@@ -103,6 +104,7 @@ export function loadStateFile(statePath: string, log?: (...parts: unknown[]) => 
       muted: raw.muted ?? {},
       platformOf: raw.platformOf ?? {},
       watchAlertSeen: raw.watchAlertSeen ?? {},
+      titles: raw.titles ?? {},
       usage: raw.usage ?? emptyUsageStore(),
       inflight: {},
       restartLost: { ...(raw.restartLost ?? {}), ...(raw.inflight ?? {}) },
@@ -129,7 +131,7 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
   const conversations = (state.usage?.conversations ?? {}) as Record<string, { lastAt?: number; lastSessionId?: string }>
   let dropped = 0
   const droppedChannels = new Set<string>()
-  for (const key of new Set([...Object.keys(state.sessions), ...Object.keys(state.touched ?? {}), ...Object.keys(state.muted ?? {})])) {
+  for (const key of new Set([...Object.keys(state.sessions), ...Object.keys(state.touched ?? {}), ...Object.keys(state.muted ?? {}), ...Object.keys(state.titles ?? {})])) {
     const touchedAt = Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? state.muted?.[key] ?? NaN)
     if (!Number.isFinite(touchedAt) || touchedAt >= retentionCutoff) continue
     delete state.sessions[key]

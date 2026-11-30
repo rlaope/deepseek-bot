@@ -3,7 +3,8 @@
  *
  * Lets teams and power users store reusable Markdown prompt templates right in their repo or agent
  * home and run them from `dsh` as `/p:<name> [args]` or via `/prompts` and `Ctrl+P` Command Palette.
- * Symlinks pointing outside the workspace and oversized files (>64 KiB) are ignored safely.
+ * Symlinks pointing outside the workspace and oversized files (>64 KiB) are ignored safely, and
+ * listings are cached briefly (3s) so typing never triggers per-keystroke filesystem walks.
  */
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -25,10 +26,20 @@ export interface CustomPrompt {
 const SLUG = /^[a-z0-9][a-z0-9_-]{0,47}$/
 const MAX_PROMPTS = 64
 const MAX_PROMPT_BYTES = 64 * 1024
+const CACHE_TTL_MS = 3_000
+
+let promptCache: { workspace: string; at: number; items: CustomPrompt[] } | null = null
+
+export function clearCustomPromptCache(): void {
+  promptCache = null
+}
 
 function parseFrontmatter(raw: string): { meta: Record<string, string>; body: string } {
-  const normalized = raw.replace(/\r\n?/g, '\n')
+  const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
   if (!normalized.startsWith('---\n')) return { meta: {}, body: normalized.trim() }
+  if (normalized.startsWith('---\n---\n') || normalized === '---\n---') {
+    return { meta: {}, body: normalized.slice(7).trim() }
+  }
   const end = normalized.indexOf('\n---\n', 4)
   if (end === -1) return { meta: {}, body: normalized.trim() }
   const meta: Record<string, string> = {}
@@ -40,18 +51,24 @@ function parseFrontmatter(raw: string): { meta: Record<string, string>; body: st
 }
 
 /** Discover valid custom prompt templates inside `<workspace>/prompts` and `<workspace>/.dsh/prompts`. */
-export function loadCustomPrompts(workspace: string): CustomPrompt[] {
+export function loadCustomPrompts(workspace: string, opts: { fresh?: boolean } = {}): CustomPrompt[] {
   if (!workspace || !existsSync(workspace)) return []
+  const now = Date.now()
+  if (!opts.fresh && promptCache !== null && promptCache.workspace === workspace && now - promptCache.at < CACHE_TTL_MS) {
+    return promptCache.items
+  }
   const dirs = ['prompts', join('.dsh', 'prompts')]
   const seen = new Set<string>()
   const out: CustomPrompt[] = []
   for (const relDir of dirs) {
     const dir = join(workspace, relDir)
     if (!existsSync(dir)) continue
+    // Verify the prompts directory itself resolves inside the workspace before enumerating it.
+    if (!resolvesInside(workspace, dir)) continue
     let entries: string[]
     try { entries = readdirSync(dir).sort() } catch { continue }
     for (const entry of entries) {
-      if (out.length >= MAX_PROMPTS) return out
+      if (out.length >= MAX_PROMPTS) break
       if (!entry.toLowerCase().endsWith('.md')) continue
       const slug = basename(entry, entry.slice(-3)).toLowerCase()
       if (!SLUG.test(slug) || seen.has(slug)) continue
@@ -72,21 +89,22 @@ export function loadCustomPrompts(workspace: string): CustomPrompt[] {
       } catch { /* skip unreadable prompt */ }
     }
   }
+  promptCache = { workspace, at: now, items: out }
   return out
 }
 
 /**
- * Expand `$ARGUMENTS` and positional `$1`, `$2`, ... placeholders inside a custom prompt template.
+ * Expand `$ARGUMENTS` and positional `$1`..`$9` placeholders inside a custom prompt template in a
+ * single pass so `$1` inside user-provided `$ARGUMENTS` is never double-expanded.
  * If the template has no placeholders and `args` is non-empty, appends `args` as an extra paragraph.
  */
 export function expandPromptTemplate(body: string, rawArgs: string): string {
   const args = rawArgs.trim()
   const parts = args === '' ? [] : args.split(/\s+/)
   let usedPlaceholder = false
-  let expanded = body.replace(/\$ARGUMENTS\b/g, () => { usedPlaceholder = true; return args })
-  expanded = expanded.replace(/\$([1-9])\b/g, (_m, n) => {
+  const expanded = body.replace(/\$(ARGUMENTS|[1-9])\b/g, (_m, tok: string) => {
     usedPlaceholder = true
-    return parts[Number(n) - 1] ?? ''
+    return tok === 'ARGUMENTS' ? args : (parts[Number(tok) - 1] ?? '')
   })
   if (!usedPlaceholder && args !== '') {
     return `${expanded.trimEnd()}\n\n${args}`
