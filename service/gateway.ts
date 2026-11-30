@@ -25,7 +25,7 @@
  * writes only, though, so start, stop and restart — calls to launchd — are not kept from it.
  */
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { StringDecoder } from 'node:string_decoder'
 import { dirname, join, resolve } from 'node:path'
@@ -41,7 +41,7 @@ import { approvePairing, isValidPairingUser, listPairing, PAIRING_CODE_RE, pairi
 
 export { envSet, envValue, mergeIds, parseIds, readProfile, storeRefs, writeProfile, type DeepbotLists }
 
-export const GATEWAY_COMMANDS = new Set(['setup', 'remove', 'start', 'stop', 'restart', 'status', 'manifest', 'mcp', 'doctor', 'logs', 'pair'])
+export const GATEWAY_COMMANDS = new Set(['setup', 'remove', 'start', 'stop', 'restart', 'status', 'manifest', 'mcp', 'doctor', 'logs', 'pair', 'env'])
 const GATEWAY_LABEL = 'ai.deepbot.gateway'
 const HEALTH_LABEL = 'ai.deepbot.health'
 const PLUTIL = '/usr/bin/plutil'
@@ -388,6 +388,7 @@ const ALLOWED: Record<string, string[]> = {
   doctor: ['--profile', '--fix', '--json'],
   logs: ['--errors', '--watch', '--recall', '--health', '-n', '--lines'],
   pair: ['--profile', '--no-restart'],
+  env: ['--profile', '--json'],
   manifest: [],
   mcp: ['--profile', '--no-restart', '--env', '--url', '--bearer', '--ask', '--no-ask'],
 }
@@ -433,6 +434,7 @@ const GATEWAY_USAGE = `dsh gateway — connect the bot to a messenger, and run i
   dsh gateway doctor [--fix] [--json] [--profile <name>]
   dsh gateway logs [--errors] [--watch|--recall|--health] [-n <lines>]
   dsh gateway pair [list | approve <CODE> | reject <CODE>] [--profile <name>] [--no-restart]
+  dsh gateway env [check] [--profile <name>] [--json]
   dsh gateway manifest slack
   dsh gateway mcp add <name> [--env NAME[=value]]... [--ask <tool>]... [--no-ask] [--profile <name>] [--no-restart] -- <command> [args...]
   dsh gateway mcp add <name> --url <url> [--bearer NAME] [--ask <tool>]... [--no-ask] [--profile <name>] [--no-restart]
@@ -1059,6 +1061,161 @@ async function pair(io: GatewayIO, p: Paths, o: Options): Promise<number> {
   return 2
 }
 
+interface EnvAuditItem {
+  key: string
+  group: 'platform' | 'model' | 'mcp'
+  required: boolean
+  source: 'app-store' | 'env-file' | 'process.env' | 'missing'
+  daemonVisible: boolean
+  shadowed: boolean
+  formatOk: boolean | null
+  note?: string
+}
+
+function readRegularText(path: string): string {
+  try {
+    const st = statSync(path)
+    if (!st.isFile()) return ''
+    return readFileSync(path, 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+function envCheck(io: GatewayIO, p: Paths, o: Options): number {
+  const sub = o.positional[0] ?? 'check'
+  if (sub !== 'check') {
+    io.err(`env: unknown subcommand ${sub} (use: dsh gateway env [check] [--profile <name>] [--json])`)
+    return 2
+  }
+  const profile = loadProfile(io, p, o.profile)
+  if ('error' in profile) { io.err(profile.error); return profile.code }
+
+  const platOs = io.platform ?? process.platform
+  const warnings: string[] = []
+  const envLstat = (() => { try { return lstatSync(p.env, { throwIfNoEntry: false }) } catch { return undefined } })()
+  if (envLstat?.isSymbolicLink() === true) {
+    warnings.push(`${tilde(io, p.env)} is a symlink`)
+  } else if (envLstat !== undefined && !envLstat.isFile()) {
+    warnings.push(`${tilde(io, p.env)} is not a regular file`)
+  } else if (platOs !== 'win32' && envLstat !== undefined) {
+    const mode = envLstat.mode & 0o777
+    if ((mode & 0o077) !== 0) {
+      warnings.push(`${tilde(io, p.env)} is mode ${mode.toString(8)} (should be 600 — chmod 600 ${tilde(io, p.env)})`)
+    }
+  }
+
+  const envText = readRegularText(p.env)
+  const storeMap = storeEntries(readRegularText(p.store))
+
+  const items: EnvAuditItem[] = []
+  const seenKeys = new Set<string>()
+  const inspectKey = (key: string, group: EnvAuditItem['group'], required: boolean, shape?: RegExp, expect?: string) => {
+    const dedupeKey = `${group}:${key}`
+    if (seenKeys.has(dedupeKey)) return
+    seenKeys.add(dedupeKey)
+
+    const fromProc = typeof io.env[key] === 'string' && io.env[key].trim() !== '' ? io.env[key].trim() : null
+    const storeValRaw = storeMap.get(key)
+    const fromStore = typeof storeValRaw === 'string' && storeValRaw.trim() !== '' ? storeValRaw.trim() : null
+    const fileValRaw = envValue(envText, key)
+    const fromFile = typeof fileValRaw === 'string' && fileValRaw.trim() !== '' ? fileValRaw.trim() : null
+
+    const notes: string[] = []
+    let source: EnvAuditItem['source']
+    let daemonVisible: boolean
+    let shadowed = false
+    let activeVal: string | null = null
+
+    if (group === 'mcp') {
+      // MCP server rows only read process.env populated from ~/.dsh/.env — never ~/.dsh/.credentials.yaml.
+      if (fromFile !== null) {
+        source = 'env-file'
+        daemonVisible = true
+        activeVal = fromFile
+      } else if (fromProc !== null) {
+        source = 'process.env'
+        daemonVisible = false
+        activeVal = fromProc
+        notes.push(`only in current shell; supervised gateway service will not see it — save to ${tilde(io, p.env)}`)
+      } else {
+        source = 'missing'
+        daemonVisible = false
+        if (fromStore !== null) {
+          notes.push(`only in ${tilde(io, p.store)}, which MCP servers do not read — put it in ${tilde(io, p.env)}`)
+        }
+      }
+    } else {
+      if (fromStore !== null) {
+        source = 'app-store'
+        daemonVisible = true
+        activeVal = fromStore
+        if (fromFile !== null) {
+          shadowed = true
+          notes.push(`present in ${tilde(io, p.env)} but shadowed by ${tilde(io, p.store)}`)
+        }
+      } else if (fromFile !== null) {
+        source = 'env-file'
+        daemonVisible = true
+        activeVal = fromFile
+      } else if (fromProc !== null) {
+        source = 'process.env'
+        daemonVisible = false
+        activeVal = fromProc
+        notes.push(`only in current shell; supervised gateway service will not see it — save to ${tilde(io, p.env)}`)
+      } else {
+        source = 'missing'
+        daemonVisible = false
+      }
+    }
+
+    let formatOk: boolean | null = null
+    if (shape !== undefined && activeVal !== null) {
+      formatOk = shape.test(activeVal)
+      if (!formatOk) notes.unshift(`unexpected format (expected ${expect ?? 'valid token'})`)
+    }
+    const note = notes.length > 0 ? notes.join('; ') : undefined
+    items.push({ key, group, required, source, daemonVisible, shadowed, formatOk, ...(note !== undefined ? { note } : {}) })
+  }
+
+  for (const plat of profile.lists.platform) {
+    if (!isPlatform(plat)) continue
+    for (const tok of PLATFORMS[plat].tokens) {
+      inspectKey(tok.key, 'platform', true, tok.shape, tok.expect)
+    }
+  }
+  const routed = routeKeys(profile.text)
+  for (const key of routed.length > 0 ? routed : ['DEEPSEEK_API_KEY']) {
+    inspectKey(key, 'model', false)
+  }
+  for (const row of mcpRows(profile.text)) {
+    for (const key of row.reads) {
+      inspectKey(key, 'mcp', true)
+    }
+  }
+
+  const ok = items.every((item) => (!item.required || item.daemonVisible) && item.formatOk !== false)
+  if (o.json) {
+    io.out(JSON.stringify({ ok, profile: profile.name, envFile: tilde(io, p.env), warnings, credentials: items }, null, 2))
+    return ok ? 0 : 1
+  }
+  io.out(`profile ${profile.name} — credential audit (values are never printed):`)
+  for (const item of items) {
+    const srcLabel = item.source === 'app-store' ? 'app store (~/.dsh/.credentials.yaml)'
+      : item.source === 'env-file' ? tilde(io, p.env)
+      : item.source
+    const icon = (!item.daemonVisible && item.required) || item.formatOk === false
+      ? '✕'
+      : !item.daemonVisible || item.shadowed
+        ? '⚠'
+        : '✓'
+    const detail = item.note ? ` — ${item.note}` : ''
+    io.out(`  ${icon}  ${item.key.padEnd(22)} [${item.group}] ${srcLabel}${detail}`)
+  }
+  for (const w of warnings) io.out(`  ⚠  ${w}`)
+  return ok ? 0 : 1
+}
+
 /** `dsh gateway <argv>`: the exit status. */
 export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
   const [command, ...rest] = argv
@@ -1073,7 +1230,7 @@ export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
     io.out(JSON.stringify(slackManifest(), null, 2))
     return 0
   }
-  if (o.positional.length > (command === 'mcp' || command === 'pair' ? 2 : command === 'setup' || command === 'remove' ? 1 : 0)) { io.err(`${command}: unexpected ${o.positional.join(' ')}\n\n${GATEWAY_USAGE}`); return 2 }
+  if (o.positional.length > (command === 'mcp' || command === 'pair' ? 2 : command === 'setup' || command === 'remove' || command === 'env' ? 1 : 0)) { io.err(`${command}: unexpected ${o.positional.join(' ')}\n\n${GATEWAY_USAGE}`); return 2 }
   // The services, the probe and the runner read ~/.dsh; tokens and profiles anywhere else would not be read.
   if (io.env.DSH_HOME && resolve(io.env.DSH_HOME) !== join(io.home, '.dsh')) {
     io.err(`DSH_HOME=${io.env.DSH_HOME} is not supported: the services read ${join(io.home, '.dsh')}`)
@@ -1094,6 +1251,7 @@ export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
       return readGatewayLogs(io, { source, lines, errorsOnly: o.errors })
     }
     case 'pair': return pair(io, p, o)
+    case 'env': return envCheck(io, p, o)
     case 'mcp': return mcp(io, p, o)
     case 'stop': return stop(io, p)
   }

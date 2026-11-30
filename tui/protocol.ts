@@ -40,6 +40,7 @@ export type ClientFrame =
   | { type: 'stats' }
   | { type: 'sessions' }
   | { type: 'rename'; title: string }
+  | { type: 'pin'; pinned?: boolean }
   | { type: 'history' }
   | { type: 'memory'; action?: 'compact' }
   | { type: 'remember'; fact: string }
@@ -95,6 +96,7 @@ export interface ConversationItem {
   turns: number
   tenant: string | null
   title: string
+  pinned?: boolean
 }
 
 export function encode(frame: ClientFrame | ServerFrame): string {

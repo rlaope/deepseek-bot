@@ -27,7 +27,7 @@ const en = {
 
   dsh [--name <gateway>] [--socket <path>] [--tenant <name>] [--resume <conversation>]
   dsh gateway <command>  connect a messenger, run/diagnose the service: setup, remove, start, stop,
-                         restart, status, doctor, logs, manifest (dsh gateway setup --help)
+                         restart, status, doctor, logs, pair, env, mcp, manifest (dsh gateway --help)
   dsh update             update this install: the latest of its branch, built, the bot restarted
   dsh <anything else>   handed to the DeepSeek Harness CLI (DSH_BIN, by default the dsh in the app)
 
@@ -40,9 +40,10 @@ const en = {
   tenantTalking: (tenant: string) => `talking in the workspace of tenant ${tenant}`,
   commands: {
     new: { hint: 'a new conversation (same workspace)' },
-    sessions: { hint: 'the terminal conversations, with their tenant' },
+    sessions: { usage: '[query]', hint: 'list or filter terminal conversations (pinned first)' },
     resume: { usage: '<n|id>', hint: 'continue a conversation from the list' },
     rename: { usage: '<title>', hint: 'give this conversation a memorable title' },
+    pin: { usage: '[on|off]', hint: 'pin or unpin this conversation at the top of /sessions' },
     tenant: { usage: '[name]', hint: "a new conversation in that tenant's workspace (no name: the configured default, else home)" },
     interview: { usage: '<topic>', hint: 'deep interview: one question at a time until it is clear, then a spec' },
     prompts: { hint: 'pick or list custom workspace prompts (prompts/*.md, run as /p:<name>)' },
@@ -53,7 +54,7 @@ const en = {
     watches: { hint: 'list configured host and agent watches' },
     status: { hint: 'show gateway health, connected platforms, and active turns' },
     stats: { hint: 'show visual token usage, cache hit ratio, and top conversations' },
-    export: { usage: '[file]', hint: 'export the current transcript to a Markdown file' },
+    export: { usage: '[--html] [file]', hint: 'export the current transcript to Markdown or standalone HTML' },
     attach: { usage: '<image> [msg]', hint: 'send a local image (png/jpg/webp/gif) with an optional message' },
     edit: { hint: 'compose or edit the current prompt in $EDITOR (ctrl+g)' },
     theme: { usage: '[name]', hint: 'switch color theme (deepseek, midnight, emerald, amber, light)' },
@@ -116,6 +117,7 @@ const en = {
   editedFile: (name: string) => `edited ${name}`,
   memoryEditUsage: '/memory edit [memory|soul|user|agents] — edit a core memory file in $EDITOR',
   renameUsage: '/rename <title> — give this conversation a title (1–80 chars)',
+  pinUsage: '/pin [on|off] — toggle or explicitly pin/unpin this conversation',
   pickPrompt: 'custom prompts · type to filter, ↵ run or prefill',
   noCustomPrompts: 'no custom prompts found — add Markdown templates in prompts/*.md or .dsh/prompts/*.md and run them as /p:<name>',
   unknownCustomPrompt: (name: string) => `unknown custom prompt /p:${name} — run /prompts to list available templates`,

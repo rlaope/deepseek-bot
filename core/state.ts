@@ -60,6 +60,8 @@ export interface AdapterState {
   watchAlertSeen?: Record<string, number>
   /** User-assigned conversation titles (`/rename`), keyed by conversation key. */
   titles?: Record<string, string>
+  /** Pinned conversations (`/pin`), keyed by conversation key -> pinned timestamp. */
+  pinned?: Record<string, number>
   usage: ReturnType<typeof emptyUsageStore>
   inflight?: Record<string, any>
   restartLost?: Record<string, any>
@@ -83,6 +85,7 @@ export function emptyState(): AdapterState {
     platformOf: {},
     watchAlertSeen: {},
     titles: {},
+    pinned: {},
     usage: emptyUsageStore(),
   }
 }
@@ -103,8 +106,9 @@ export function loadStateFile(statePath: string, log?: (...parts: unknown[]) => 
       routes: raw.routes ?? {},
       muted: raw.muted ?? {},
       platformOf: raw.platformOf ?? {},
-      watchAlertSeen: raw.watchAlertSeen ?? {},
-      titles: raw.titles ?? {},
+      watchAlertSeen: raw.watchAlertSeen && typeof raw.watchAlertSeen === 'object' && !Array.isArray(raw.watchAlertSeen) ? raw.watchAlertSeen : {},
+      titles: raw.titles && typeof raw.titles === 'object' && !Array.isArray(raw.titles) ? raw.titles : {},
+      pinned: raw.pinned && typeof raw.pinned === 'object' && !Array.isArray(raw.pinned) ? raw.pinned : {},
       usage: raw.usage ?? emptyUsageStore(),
       inflight: {},
       restartLost: { ...(raw.restartLost ?? {}), ...(raw.inflight ?? {}) },
@@ -131,8 +135,8 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
   const conversations = (state.usage?.conversations ?? {}) as Record<string, { lastAt?: number; lastSessionId?: string }>
   let dropped = 0
   const droppedChannels = new Set<string>()
-  for (const key of new Set([...Object.keys(state.sessions), ...Object.keys(state.touched ?? {}), ...Object.keys(state.muted ?? {}), ...Object.keys(state.titles ?? {})])) {
-    const touchedAt = Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? state.muted?.[key] ?? NaN)
+  for (const key of new Set([...Object.keys(state.sessions), ...Object.keys(state.touched ?? {}), ...Object.keys(state.muted ?? {}), ...Object.keys(state.titles ?? {}), ...Object.keys(state.pinned ?? {})])) {
+    const touchedAt = Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? state.muted?.[key] ?? state.pinned?.[key] ?? NaN)
     if (!Number.isFinite(touchedAt) || touchedAt >= retentionCutoff) continue
     delete state.sessions[key]
     delete state.standing[key]
@@ -145,6 +149,7 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
     if (state.touched) delete state.touched[key]
     if (state.watchAlertSeen) delete state.watchAlertSeen[key]
     if (state.titles) delete state.titles[key]
+    if (state.pinned) delete state.pinned[key]
     delete conversations[key]
     droppedChannels.add(key.split(':')[0])
     dropped++

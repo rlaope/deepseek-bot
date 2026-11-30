@@ -41,6 +41,7 @@ is built before the thing it stands on. The detailed history of each milestone i
 | Flagship UX & Fixes v0.6 | `compactMemory()` & `/memory compact` deduplication + actionable hygiene tips; recall contiguous phrase boost; editor Undo/Redo (`Ctrl+_`/`Alt+Z`/`Alt+U`) including `Ctrl+C` clear recovery; prompt-to-prompt turn jumping (`Ctrl+Up`/`Ctrl+Down`); `/copy code` (`Alt+Y`) last code block copy; Markdown nested emphasis (`boldItalic`), tool/job `\r` progress-bar resolution, ASCII `wrap()`/`expandTabs()` fast paths; fixed `progress.ts` replacement ID tracking, duplicate stop notice on refused delete, post-mute `recoverInflight` notice, and shared `bareEmoji()` normalization in `marks.ts` |
 | Ops & Power TUI v0.7 | `dsh gateway doctor [--fix] [--json]` & `dsh gateway logs [--errors]` (`service/ops.ts`); workspace custom slash prompts (`prompts/*.md`, `/prompts`, `/p:<name>`, `$ARGUMENTS`); conversation `/rename <title>` (`state.titles` + `/sessions`); `/copy code [n]` & `@diff`/`@staged` Git context injection; OSC 0 tab title sync, opt-in `/bell` alerts, external `$EDITOR` (`Ctrl+G`/`/edit`), and per-conversation draft persistence |
 | Pairing, Stats & Gates v0.8 | opt-in DM pairing codes (`core/pairing.ts`, `pairing: true`, `dsh gateway pair [list\|approve\|reject]`); `/stats` visual token & cache-efficiency dashboard (`usage.ts` `dashboard()`); `/memory edit [memory\|soul\|user\|agents]` with symlink-safe `$EDITOR` launch & proactive `>=85%` budget warning tips; pure ingress gate extraction (`core/gates.ts`) |
+| Sessions, HTML, Env & Answer v0.9 | `/pin [on\|off]` pinned sessions sorted first with `★` (`state.pinned`); `/sessions [query]` pre-filtered picker (`PickerSpec.initialQuery`); `/export --html [file]` XSS-safe standalone dark/light HTML export (`tui/transcript-tools.ts`); `dsh gateway env [check] [--json]` secret-free credential audit; `core/answer.ts` (`planTurnDelivery` + `createAnchoredRateLimiter`, fixing the calendar-minute refusal-rate boundary flake) |
 
 ## Open
 
@@ -124,8 +125,8 @@ is built before the thing it stands on. The detailed history of each milestone i
     ends with the stopped mark. Intended, and only cosmetic.
   - The model's reaction and the marks compare emoji differently: `reactionIn` ignores VS16 and skin tones,
     `transports/marks.ts` only VS16.
-- **Architecture:** `shared/markers.ts` (v0.3) and `core/gates.ts` (v0.8) extracted the shared markers and pure
-  ingress gates out of `index.ts`; further splitting the turn-execution/answer loop into its own module remains open.
+- **Architecture:** `shared/markers.ts` (v0.3), `core/gates.ts` (v0.8), and `core/answer.ts` (v0.9) extracted shared
+  markers, pure ingress gates, and turn-delivery planning out of `index.ts`.
 - **The terminal's Markdown, what is still left** (from the QA pass that fixed tabs, fences and escapes):
   - a tab outside a fence goes to its stop counted in the line as written, markers included, so `**a**\tb` lines
     up two columns off what a line without markers would;
