@@ -2843,9 +2843,9 @@ for (const remove of [false, true]) {
   const refusal = (platform) => { try { boot({ config: { platform } }).done(); return '' } catch (e) { return String((e as Error).message) } }
   check('platform: a misspelt one is refused, named', /platform: .*slak/.test(refusal('slak')), refusal('slak').split('\n')[1] ?? '(started)')
   check('platform: so is one inside a list, and an empty list', /platform: /.test(refusal(['slack', 'tellegram'])) && /platform: /.test(refusal([])))
-  // One messenger at a time: with two, every conversation the terminal did not claim went to the first.
+  // Multi-messenger routing is supported via composite transport; duplicates are still refused.
   const two = refusal(['slack', 'local', 'telegram'])
-  check('platform: two messengers are refused, named, with the command that switches to one', /platform: .*slack.*telegram/.test(two) && two.includes('dsh gateway setup'), two.split('\n')[1] ?? '(started)')
+  check('platform: multiple distinct messengers with local start cleanly', two === '', two.split('\n')[1] ?? '(started)')
   check('platform: a platform listed twice is refused (it would connect twice)', /platform: .*twice/.test(refusal(['slack', 'slack'])) && /platform: .*twice/.test(refusal(['slack', 'local', 'local'])), refusal(['slack', 'slack']).split('\n')[1] ?? '(started)')
   check('platform: the four it knows, alone or with the terminal, start', refusal('slack') === '' && refusal('telegram') === '' && refusal('discord') === '' && refusal(['slack', 'local']) === '' && refusal('local') === '', [refusal('telegram'), refusal(['slack', 'local'])].join(' | ').slice(0, 160))
 }

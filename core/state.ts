@@ -37,6 +37,10 @@ export interface AdapterState {
   models: Record<string, { provider: string; model: string; reasoningEffort?: string; effort?: string | null; at?: number }>
   routes: Record<string, string>
   muted: Record<string, number>
+  /** Persisted channel -> platform name for multi-messenger routing across restarts. */
+  platformOf?: Record<string, string>
+  /** Timestamp of the newest watch alert folded into each conversation's history delta. */
+  watchAlertSeen?: Record<string, number>
   usage: ReturnType<typeof emptyUsageStore>
   inflight?: Record<string, any>
   restartLost?: Record<string, any>
@@ -57,6 +61,8 @@ export function emptyState(): AdapterState {
     models: {},
     routes: {},
     muted: {},
+    platformOf: {},
+    watchAlertSeen: {},
     usage: emptyUsageStore(),
   }
 }
@@ -76,6 +82,8 @@ export function loadStateFile(statePath: string): AdapterState {
       models: raw.models ?? {},
       routes: raw.routes ?? {},
       muted: raw.muted ?? {},
+      platformOf: raw.platformOf ?? {},
+      watchAlertSeen: raw.watchAlertSeen ?? {},
       usage: raw.usage ?? emptyUsageStore(),
       inflight: {},
       restartLost: { ...(raw.restartLost ?? {}), ...(raw.inflight ?? {}) },

@@ -493,13 +493,35 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
    * others'); a refusal is a false, and the core leaves the working message.
    */
   async function remove(target: Target, ts: string): Promise<boolean> {
-    try {
-      await rest(`/channels/${target.channel}/messages/${ts}`, { method: 'DELETE' })
-      return true
-    } catch (e) {
-      log(`discord delete failed: ${String((e as Error)?.message ?? e)} (id=${ts})`)
-      return false
+    const path = `/channels/${target.channel}/messages/${ts}`
+    for (let tries = 0; tries < 3; tries++) {
+      try {
+        const res = await doFetch(`${API_BASE}${path}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bot ${requireToken()}`, 'Content-Type': 'application/json' },
+        })
+        if (res.status === 429 && tries < 2) {
+          let retryAfter = Number(res.headers?.get?.('retry-after'))
+          try {
+            const body = await res.json() as { retry_after?: number }
+            if (Number.isFinite(body?.retry_after)) retryAfter = Number(body.retry_after)
+          } catch { /* non-JSON 429 body */ }
+          const waitMs = Number.isFinite(retryAfter) && retryAfter >= 0 ? Math.min(2000, Math.ceil(retryAfter * 1000)) : 500
+          await new Promise((r) => setTimeout(r, waitMs))
+          continue
+        }
+        if (!res.ok) {
+          const body = await res.text().catch(() => '')
+          log(`discord delete failed: HTTP ${res.status} ${body.slice(0, 160)} (id=${ts})`)
+          return false
+        }
+        return true
+      } catch (e) {
+        log(`discord delete failed: ${String((e as Error)?.message ?? e)} (id=${ts})`)
+        return false
+      }
     }
+    return false
   }
 
   async function downloadAttachment(attachment: DiscordAttachment): Promise<Buffer> {

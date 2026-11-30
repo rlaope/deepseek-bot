@@ -28,7 +28,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -42,9 +42,11 @@ function flag(name, fallback) {
 }
 
 const HOME = homedir()
-const CONFIG = flag('config', process.env.DEEPBOT_WATCH_CONFIG ?? join(HOME, '.dsh', 'watches.json'))
-const STATE = flag('state', process.env.DEEPBOT_WATCH_STATE ?? join(HOME, '.dsh', 'watch-state.json'))
-const CREDENTIALS = join(process.env.DSH_HOME ?? join(HOME, '.dsh'), '.env')
+const DSH_HOME = process.env.DSH_HOME || join(HOME, '.dsh')
+const CONFIG = flag('config', process.env.DEEPBOT_WATCH_CONFIG ?? join(DSH_HOME, 'watches.json'))
+const STATE = flag('state', process.env.DEEPBOT_WATCH_STATE ?? join(DSH_HOME, 'watch-state.json'))
+const ALERTS_LOG = flag('alerts-log', process.env.DEEPBOT_WATCH_ALERTS_LOG ?? join(DSH_HOME, 'slack-state', 'watch-alerts.jsonl'))
+const CREDENTIALS = join(DSH_HOME, '.env')
 const COMMAND_TIMEOUT_MS = Number(process.env.DEEPBOT_WATCH_TIMEOUT_MS ?? 60000)
 const MAX_OUTPUT_CHARS = Number(process.env.DEEPBOT_WATCH_MAX_CHARS ?? 1500)
 // The sandbox runner for watches the agent wrote: next to this script (the runtime copy that
@@ -99,11 +101,129 @@ function fingerprint(result) {
   return createHash('sha256').update(`${result.ok ? 'ok' : 'err'}\n${result.output}`).digest('hex').slice(0, 16)
 }
 
-function slackToken() {
+function envCredential(key: string): string {
+  if (typeof process.env[key] === 'string' && process.env[key] !== '') return process.env[key]!
   try {
-    const line = readFileSync(CREDENTIALS, 'utf8').split('\n').find((l) => l.startsWith('SLACK_BOT_TOKEN='))
-    return line ? line.slice('SLACK_BOT_TOKEN='.length).trim().replace(/^["']|["']$/g, '') : ''
+    const line = readFileSync(CREDENTIALS, 'utf8').split('\n').find((l) => l.startsWith(`${key}=`))
+    return line ? line.slice(key.length + 1).trim().replace(/^["']|["']$/g, '') : ''
   } catch { return '' }
+}
+
+/**
+ * Parse a delivery target:
+ *   - `discord:<channelId>`
+ *   - `telegram:<chatId>`
+ *   - `webhook:<https://...>`
+ *   - `slack:<channel>` or bare `<channel>` (Slack, backward compatible)
+ */
+function parseTarget(raw: string): { platform: 'slack' | 'discord' | 'telegram' | 'webhook'; dest: string } {
+  if (raw.startsWith('discord:')) return { platform: 'discord', dest: raw.slice('discord:'.length) }
+  if (raw.startsWith('telegram:')) return { platform: 'telegram', dest: raw.slice('telegram:'.length) }
+  if (raw.startsWith('webhook:')) return { platform: 'webhook', dest: raw.slice('webhook:'.length) }
+  if (raw.startsWith('slack:')) return { platform: 'slack', dest: raw.slice('slack:'.length) }
+  return { platform: 'slack', dest: raw }
+}
+
+async function deliverAlert(rawTarget: string, text: string): Promise<{ ok: boolean; error?: string; channel: string }> {
+  const { platform, dest } = parseTarget(rawTarget)
+  if (dest === '') return { ok: false, error: 'empty target', channel: rawTarget }
+  if (platform === 'slack') {
+    const token = envCredential('SLACK_BOT_TOKEN')
+    if (token === '') return { ok: false, error: 'no Slack token available', channel: dest }
+    const res = await fetch('https://slack.com/api/chat.postMessage', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ channel: dest, text }),
+    })
+    const body = (await res.json()) as { ok?: boolean; error?: string }
+    return body.ok ? { ok: true, channel: dest } : { ok: false, error: String(body.error ?? `HTTP ${res.status}`), channel: dest }
+  }
+  if (platform === 'discord') {
+    const token = envCredential('DISCORD_BOT_TOKEN')
+    if (token === '') return { ok: false, error: 'no Discord token available', channel: dest }
+    const res = await fetch(`https://discord.com/api/v10/channels/${encodeURIComponent(dest)}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: text.slice(0, 2000), allowed_mentions: { parse: [] } }),
+    })
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status}`, channel: dest }
+    return { ok: true, channel: dest }
+  }
+  if (platform === 'telegram') {
+    const token = envCredential('TELEGRAM_BOT_TOKEN')
+    if (token === '') return { ok: false, error: 'no Telegram token available', channel: dest }
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: dest, text: text.slice(0, 4096) }),
+    })
+    const body = (await res.json()) as { ok?: boolean; description?: string }
+    return body.ok ? { ok: true, channel: dest } : { ok: false, error: String(body.description ?? `HTTP ${res.status}`), channel: dest }
+  }
+  // Webhook: require https (or loopback http for local testing).
+  if (!/^https:\/\//i.test(dest) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(dest)) {
+    return { ok: false, error: 'webhook URL must use https', channel: dest }
+  }
+  const res = await fetch(dest, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  })
+  return res.ok ? { ok: true, channel: dest } : { ok: false, error: `HTTP ${res.status}`, channel: dest }
+}
+
+function recordDeliveredAlert(channel: string, watchId: string, name: string, text: string): void {
+  try {
+    mkdirSync(dirname(ALERTS_LOG), { recursive: true })
+    appendFileSync(ALERTS_LOG, `${JSON.stringify({ ts: Date.now(), channel, watchId, name, text })}\n`)
+  } catch { /* best effort */ }
+}
+
+/**
+ * Evaluate whether a watch observation should fire an alert.
+ * Default mode (`change`) fires when the fingerprint changes after baseline.
+ * Additional modes (`exit-nonzero`, `match`, `threshold`) fire when the condition triggers or recovers.
+ */
+function evaluateWatch(watch: any, result: { ok: boolean; output: string; error?: string }, record: any): { fire: boolean; label: string; baselineOnly?: boolean } {
+  const mode = typeof watch.mode === 'string' ? watch.mode : 'change'
+  const print = fingerprint(result)
+  if (mode === 'exit-nonzero') {
+    const triggered = !result.ok
+    const wasTriggered = record.lastTriggered === true
+    record.lastTriggered = triggered
+    if (record.fingerprint === null) {
+      if (!triggered) return { fire: false, label: 'baseline', baselineOnly: true }
+      return { fire: true, label: 'failed' }
+    }
+    if (triggered && !wasTriggered) return { fire: true, label: 'failed' }
+    if (!triggered && wasTriggered) return { fire: true, label: 'recovered' }
+    return { fire: false, label: 'unchanged' }
+  }
+  if (mode === 'match') {
+    if (typeof watch.pattern !== 'string' || watch.pattern === '') return { fire: false, label: 'invalid' }
+    let matched = false
+    try { matched = new RegExp(watch.pattern).test(result.output) } catch { return { fire: false, label: 'invalid-regex' } }
+    const wasTriggered = record.lastTriggered === true
+    record.lastTriggered = matched
+    if (record.fingerprint === null && !matched) return { fire: false, label: 'baseline', baselineOnly: true }
+    if (matched && !wasTriggered) return { fire: true, label: 'matched' }
+    return { fire: false, label: 'unchanged' }
+  }
+  if (mode === 'threshold') {
+    const numMatch = /-?\d+(?:\.\d+)?/.exec(result.output)
+    const value = numMatch ? Number(numMatch[0]) : NaN
+    const above = typeof watch.above === 'number' ? watch.above : null
+    const below = typeof watch.below === 'number' ? watch.below : null
+    const crossed = Number.isFinite(value) && ((above !== null && value > above) || (below !== null && value < below))
+    const wasTriggered = record.lastTriggered === true
+    record.lastTriggered = crossed
+    if (record.fingerprint === null && !crossed) return { fire: false, label: 'baseline', baselineOnly: true }
+    if (crossed && !wasTriggered) return { fire: true, label: `crossed threshold (${value})` }
+    return { fire: false, label: 'unchanged' }
+  }
+  // Default: 'change'
+  if (record.fingerprint === null) return { fire: false, label: 'baseline', baselineOnly: true }
+  return { fire: print !== record.fingerprint, label: 'changed' }
 }
 
 const summary = { due: 0, changed: 0, alerted: 0, suppressed: 0, errors: 0 }
@@ -192,9 +312,9 @@ for (const watch of config.watches) {
   if (!result.ok && agentWritten.has(watch.id)) log(`watch ${watch.id}: confined run failed — ${String(result.error).split('\n')[0].slice(0, 160)}`)
   record.lastRunAt = now
   const print = fingerprint(result)
-  const previous = record.fingerprint
+  const decision = evaluateWatch(watch, result, record)
 
-  if (previous === null) {
+  if (decision.baselineOnly) {
     // First observation: establish the baseline and stay quiet.
     record.fingerprint = print
     record.lastOutput = result.output.slice(0, MAX_OUTPUT_CHARS)
@@ -203,7 +323,12 @@ for (const watch of config.watches) {
     continue
   }
 
-  if (print === previous) continue
+  if (!decision.fire) {
+    record.fingerprint = print
+    record.lastOutput = result.output.slice(0, MAX_OUTPUT_CHARS)
+    record.lastError = result.ok ? null : result.error
+    continue
+  }
   summary.changed++
 
   const rateLimitMs = Math.max(0, Number(watch.rateLimitMinutes ?? 30)) * 60000
@@ -211,7 +336,7 @@ for (const watch of config.watches) {
   if (withinLimit) {
     record.suppressed = (record.suppressed ?? 0) + 1
     summary.suppressed++
-    log(`watch ${watch.id}: changed but suppressed by the rate limit (${record.suppressed} pending)`)
+    log(`watch ${watch.id}: ${decision.label} but suppressed by the rate limit (${record.suppressed} pending)`)
     record.fingerprint = print
     record.lastOutput = result.output.slice(0, MAX_OUTPUT_CHARS)
     continue
@@ -222,7 +347,7 @@ for (const watch of config.watches) {
   // No two backticks left side by side in the output (a zero-width space between): a ``` line in it closed the
   // alert's fence, and what followed went to Slack as text.
   const fenced = slackText(body).replace(/`(?=`)/g, '`\u200b')
-  const text = `:eyes: *${slackText(String(watch.name ?? watch.id))}* changed.\n\`\`\`\n${fenced}\n\`\`\`${suppressedNote}`
+  const text = `:eyes: *${slackText(String(watch.name ?? watch.id))}* ${decision.label}.\n\`\`\`\n${fenced}\n\`\`\`${suppressedNote}`
 
   pendings.push({ watch, text })
   record.fingerprint = print
@@ -236,17 +361,11 @@ for (const { watch, text } of pendings) {
   if (dryRun) { log(`DRY-RUN alert to ${watch.channel ?? '(no channel)'}: ${text.replace(/\n/g, ' | ')}`); summary.alerted++; continue }
   const channel = watch.channel
   if (typeof channel !== 'string' || channel === '') { log(`watch ${watch.id}: nowhere to report (no channel)`); summary.errors++; continue }
-  const token = slackToken()
-  if (token === '') { log(`watch ${watch.id}: no Slack token available`); summary.errors++; continue }
   try {
-    const res = await fetch('https://slack.com/api/chat.postMessage', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
-      body: JSON.stringify({ channel, text }),
-    })
-    const body = (await res.json()) as { ok?: boolean, error?: string }
-    if (!body.ok) { log(`watch ${watch.id}: post failed (${body.error})`); summary.errors++; continue }
+    const res = await deliverAlert(channel, text)
+    if (!res.ok) { log(`watch ${watch.id}: post failed (${res.error})`); summary.errors++; continue }
     log(`watch ${watch.id}: alert posted to ${channel}`)
+    recordDeliveredAlert(res.channel, watch.id, String(watch.name ?? watch.id), text)
     summary.alerted++
   } catch (e) {
     log(`watch ${watch.id}: post threw (${String(e?.message ?? e)})`)

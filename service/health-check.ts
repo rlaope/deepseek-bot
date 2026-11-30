@@ -109,11 +109,20 @@ function restartService() {
   }
 }
 
-function envToken() {
+function envCredential(key: string): string {
+  if (typeof process.env[key] === 'string' && process.env[key] !== '') return process.env[key]!
   try {
-    const line = readFileSync(CREDENTIALS, 'utf8').split('\n').find((l) => l.startsWith('SLACK_BOT_TOKEN='))
-    return line ? line.slice('SLACK_BOT_TOKEN='.length).trim().replace(/^["']|["']$/g, '') : ''
+    const line = readFileSync(CREDENTIALS, 'utf8').split('\n').find((l) => l.startsWith(`${key}=`))
+    return line ? line.slice(key.length + 1).trim().replace(/^["']|["']$/g, '') : ''
   } catch { return '' }
+}
+
+function parseAlertTarget(raw: string): { platform: 'slack' | 'discord' | 'telegram' | 'webhook'; dest: string } {
+  if (raw.startsWith('discord:')) return { platform: 'discord', dest: raw.slice('discord:'.length) }
+  if (raw.startsWith('telegram:')) return { platform: 'telegram', dest: raw.slice('telegram:'.length) }
+  if (raw.startsWith('webhook:')) return { platform: 'webhook', dest: raw.slice('webhook:'.length) }
+  if (raw.startsWith('slack:')) return { platform: 'slack', dest: raw.slice('slack:'.length) }
+  return { platform: 'slack', dest: raw }
 }
 
 // Each kind of alert has its own rate limit (`slot`): a scenario alert — the scenarios fail when the
@@ -122,17 +131,46 @@ async function alert(text, slot = 'lastAlertAt') {
   const state = loadProbeState()
   if (Date.now() - (state[slot] ?? 0) < ALERT_MIN_MS) return 'alert suppressed (rate limit)'
   if (!ALERT_TO) return 'no alert target configured (DEEPBOT_ALERT_TO)'
-  const token = process.env.SLACK_BOT_TOKEN || envToken()
-  if (!token) return 'no Slack token available for the alert'
+  const { platform, dest } = parseAlertTarget(ALERT_TO)
+  const tokenKey = platform === 'slack' ? 'SLACK_BOT_TOKEN' : platform === 'discord' ? 'DISCORD_BOT_TOKEN' : platform === 'telegram' ? 'TELEGRAM_BOT_TOKEN' : null
+  const token = tokenKey === null ? '' : envCredential(tokenKey)
+  if (tokenKey !== null && !token) return `no ${platform} token available for the alert (${tokenKey})`
+  if (platform === 'webhook' && !/^https:\/\//i.test(dest) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(dest)) {
+    return 'alert failed: webhook URL must use https'
+  }
   if (dryRun) return `dry-run: would alert ${ALERT_TO}`
   try {
-    const res = await fetch('https://slack.com/api/chat.postMessage', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
-      body: JSON.stringify({ channel: ALERT_TO, text }),
-    })
-    const body = (await res.json()) as { ok?: boolean, error?: string }
-    if (!body.ok) return `alert failed: ${body.error}`
+    if (platform === 'slack') {
+      const res = await fetch('https://slack.com/api/chat.postMessage', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ channel: dest, text }),
+      })
+      const body = (await res.json()) as { ok?: boolean, error?: string }
+      if (!body.ok) return `alert failed: ${body.error}`
+    } else if (platform === 'discord') {
+      const res = await fetch(`https://discord.com/api/v10/channels/${encodeURIComponent(dest)}/messages`, {
+        method: 'POST',
+        headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: text.slice(0, 2000), allowed_mentions: { parse: [] } }),
+      })
+      if (!res.ok) return `alert failed: HTTP ${res.status}`
+    } else if (platform === 'telegram') {
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: dest, text: text.slice(0, 4096) }),
+      })
+      const body = (await res.json()) as { ok?: boolean, description?: string }
+      if (!body.ok) return `alert failed: ${body.description ?? `HTTP ${res.status}`}`
+    } else {
+      const res = await fetch(dest, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      })
+      if (!res.ok) return `alert failed: HTTP ${res.status}`
+    }
     state[slot] = Date.now()
     saveProbeState(state)
     return 'alert sent'

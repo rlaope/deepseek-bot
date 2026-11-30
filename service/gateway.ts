@@ -659,13 +659,13 @@ async function discordApp(fetch: Fetch, token: string): Promise<DiscordApp> {
 // ── Arguments ─────────────────────────────────────────────────────────────────
 
 interface Options {
-  positional: string[]; profile?: string; channels?: string; users?: string; verify: boolean; restart: boolean; json: boolean; help: boolean; drain?: string
+  positional: string[]; profile?: string; channels?: string; users?: string; verify: boolean; restart: boolean; json: boolean; help: boolean; drain?: string; add: boolean
   /** mcp add: the server's command line (after --), its environment, a URL instead, and the tools asked for. */
   command: string[] | null; env: string[]; url?: string; bearer?: string; ask: string[]; noAsk: boolean
 }
 
 const ALLOWED: Record<string, string[]> = {
-  setup: ['--profile', '--channels', '--users', '--no-verify', '--no-restart'],
+  setup: ['--profile', '--channels', '--users', '--no-verify', '--no-restart', '--add'],
   remove: ['--profile', '--no-restart'],
   start: [], stop: [], restart: ['--drain'],
   status: ['--profile', '--json'],
@@ -674,7 +674,7 @@ const ALLOWED: Record<string, string[]> = {
 }
 
 function parseOptions(command: string, argv: string[]): Options | { error: string } {
-  const o: Options = { positional: [], verify: true, restart: true, json: false, help: false, command: null, env: [], ask: [], noAsk: false }
+  const o: Options = { positional: [], verify: true, restart: true, json: false, help: false, add: false, command: null, env: [], ask: [], noAsk: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     // What follows -- is the server's own command line, its flags included.
@@ -686,6 +686,7 @@ function parseOptions(command: string, argv: string[]): Options | { error: strin
     else if (a === '--no-restart') o.restart = false
     else if (a === '--json') o.json = true
     else if (a === '--no-ask') o.noAsk = true
+    else if (a === '--add') o.add = true
     else {
       const value = argv[i + 1]
       if (value === undefined || value.startsWith('--')) return { error: `${a} needs a value` }
@@ -844,7 +845,7 @@ async function setup(io: GatewayIO, p: Paths, o: Options): Promise<number> {
     }
   }
 
-  const written = commitPlatform(p, profile, platform, tokens, channels, users)
+  const written = commitPlatform(p, profile, platform, tokens, channels, users, false, o.add)
   if (failed(written)) { io.err(`${tilde(io, profile.path)}: ${written.error}. Nothing was written.`); return 1 }
   const { next } = written
   for (const t of tokens) io.out(`${t.key}: saved to ${tilde(io, p.env)} (${t.from})`)
@@ -875,7 +876,7 @@ interface TokenAnswer { key: string; value: string; from: string }
  * list starts again at every channel, and its people are replaced by the ones given (kept when none are,
  * which answers nobody new: closed, not open).
  */
-function commitPlatform(p: Paths, profile: Loaded, platform: Platform, tokens: TokenAnswer[], channels: string[] | undefined, users: string[] | undefined, replaceUsers = false): { error: string } | { next: DeepbotLists; changed: boolean; replaced: string[]; channelsReset: boolean } {
+function commitPlatform(p: Paths, profile: Loaded, platform: Platform, tokens: TokenAnswer[], channels: string[] | undefined, users: string[] | undefined, replaceUsers = false, add = false): { error: string } | { next: DeepbotLists; changed: boolean; replaced: string[]; channelsReset: boolean } {
   const { lists } = profile
   // The gateway refuses to start with replyMode thread or all on Discord or Telegram (Slack's only): said here, before
   // anything is written, rather than as a gateway that does not come up.
@@ -886,7 +887,7 @@ function commitPlatform(p: Paths, profile: Loaded, platform: Platform, tokens: T
     const value = mode === null || failed(mode) ? null : mode.values[0]
     if (value === 'thread' || value === 'all') return { error: `replyMode is ${value}, which works on Slack only: on ${platform} it would do nothing, and the gateway would not start with it. Set replyMode: mention in the deepbot row, then run this again` }
   }
-  const replaced = platform === 'local' ? [] : messengersOf(lists.platform).filter((name) => name !== platform)
+  const replaced = platform === 'local' || add ? [] : messengersOf(lists.platform).filter((name) => name !== platform)
   const kept = lists.platform.filter((name) => !replaced.includes(name))
   const terminal = kept.includes('local') || platform === 'local'
   const switched = replaced.length > 0
