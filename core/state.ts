@@ -147,6 +147,8 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
   let dropped = 0
   const droppedChannels = new Set<string>()
   for (const key of new Set([...Object.keys(state.sessions), ...Object.keys(state.touched ?? {}), ...Object.keys(state.muted ?? {}), ...Object.keys(state.titles ?? {}), ...Object.keys(state.pinned ?? {})])) {
+    // Pinned conversations with an active session mapping are explicitly kept by the user and exempt from retention pruning.
+    if (state.pinned && Object.hasOwn(state.pinned, key) && typeof state.pinned[key] === 'number' && state.sessions[key] !== undefined) continue
     const touchedAt = Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? state.muted?.[key] ?? state.pinned?.[key] ?? NaN)
     if (!Number.isFinite(touchedAt) || touchedAt >= retentionCutoff) continue
     delete state.sessions[key]

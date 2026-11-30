@@ -49,8 +49,12 @@ interface LocalHost {
   stateDir: string
   /** The directory a conversation works in (its tenant's or the home); defaults to the home. */
   workspaceFor?: (key: string) => Promise<string>
-  /** This platform's conversations, newest first, for /sessions. */
-  listConversations?: (channel: string) => Promise<ConversationItem[]>
+  /** This platform's conversations, newest first, for /sessions (optional filter query). */
+  listConversations?: (channel: string, query?: string) => Promise<ConversationItem[]>
+  /** Resolve a `--resume` or `/resume` target (`last`, exact id, unambiguous prefix, or `/rename` title). */
+  resolveConversation?: (channel: string, query: string, tenant?: string | null) => { conversation: string } | { error: string }
+  /** Custom title assigned via `/rename`, or empty string. */
+  titleOf?: (key: string) => string
   /** DSH services, for the agent panel and the views (subagents, jobs, transcripts). */
   services?: Services
   /** The root session of a conversation, from its first turn on. */
@@ -279,8 +283,8 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
       case 'hello': {
         // Every refusal here is marked as answering the hello, so the terminal can keep its old conversation.
         if (frame.version !== PROTOCOL_VERSION) return refuse(client, 'version', `protocol ${String(frame.version)} is not ${PROTOCOL_VERSION}`, true)
-        const asked = typeof frame.conversation === 'string' ? frame.conversation : null
-        if (asked !== null && !NAME.test(asked)) return refuse(client, 'bad-frame', 'a conversation id is 1-80 of [A-Za-z0-9._-], starting with a letter or digit', true)
+        const isResume = frame.resume === true
+        const rawAsked = typeof frame.conversation === 'string' ? frame.conversation.trim() : null
         // NFC, as configured names are written: macOS hands a typed name back decomposed, and the same
         // directory under two spellings would be refused as another tenant and never indexed.
         const tenant = typeof frame.tenant === 'string' ? frame.tenant.normalize('NFC') : null
@@ -288,6 +292,27 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
           // A tenant is a separate workspace; without isolation there is no such thing to join.
           if (cfg.tenantIsolation !== true) return refuse(client, 'tenant-isolation-off', say.tenantOff, true)
           if (!(host.validTenant?.(tenant) ?? NAME.test(tenant))) return refuse(client, 'bad-frame', say.badTenant, true)
+        }
+        let asked: string | null = rawAsked
+        if (isResume) {
+          if (rawAsked === null || rawAsked === '' || rawAsked.length > 80 || /[\x00-\x1f\x7f-\x9f]/.test(rawAsked)) {
+            return refuse(client, 'bad-frame', 'resume requires a conversation id, prefix, "last", or title', true)
+          }
+          const live = NAME.test(rawAsked) && (
+            tenants.has(rawAsked)
+            || kept.has(rawAsked)
+            || [...clients].some((c) => c.conversation === rawAsked)
+            || [...questions.values()].some((q) => q.conversation === rawAsked)
+          )
+          if (!live && host.resolveConversation !== undefined) {
+            const resolved = host.resolveConversation(LOCAL_CHANNEL, rawAsked, tenant)
+            if ('error' in resolved) return refuse(client, 'not-found', resolved.error, true)
+            asked = resolved.conversation
+          } else if (!NAME.test(rawAsked)) {
+            return refuse(client, 'bad-frame', 'a conversation id is 1-80 of [A-Za-z0-9._-], starting with a letter or digit', true)
+          }
+        } else if (asked !== null && !NAME.test(asked)) {
+          return refuse(client, 'bad-frame', 'a conversation id is 1-80 of [A-Za-z0-9._-], starting with a letter or digit', true)
         }
         const conversation = asked ?? randomUUID()
         // A conversation stays in the workspace it started in. A different tenant is refused; asking for
@@ -301,11 +326,13 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
         if (effective !== null) tenants.set(conversation, effective)
         client.conversation = conversation
         const workspace = await (host.workspaceFor?.(`${LOCAL_CHANNEL}:${conversation}`) ?? host.sessionCwd()).catch(() => '')
+        const title = host.titleOf?.(`${LOCAL_CHANNEL}:${conversation}`) ?? ''
         send(client, {
           type: 'ready', version: PROTOCOL_VERSION, conversation, workspace,
           tenant: host.tenantOf?.(`${LOCAL_CHANNEL}:${conversation}`) ?? effective, model: host.model?.(`${LOCAL_CHANNEL}:${conversation}`) ?? '',
           effort: host.effortOf?.(`${LOCAL_CHANNEL}:${conversation}`) ?? null,
           busy: host.busy?.(`${LOCAL_CHANNEL}:${conversation}`) ?? 0,
+          ...(title !== '' ? { title } : {}),
           // So the terminal does not queue them behind a running turn: the core answers them at once, whatever
           // it is doing. (An approval's yes or no only while one is asked, which the terminal cannot know.)
           stop: words(cfg.cancelWords),
@@ -463,7 +490,8 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
         return
       }
       case 'sessions': {
-        const items = await (host.listConversations?.(LOCAL_CHANNEL) ?? Promise.resolve([])).catch(() => [])
+        const query = typeof frame.query === 'string' && frame.query.trim() !== '' ? frame.query.trim() : undefined
+        const items = await (host.listConversations?.(LOCAL_CHANNEL, query) ?? Promise.resolve([])).catch(() => [])
         send(client, { type: 'sessions', items })
         return
       }

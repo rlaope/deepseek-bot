@@ -46,8 +46,8 @@ export interface Backend {
   /** Ask the gateway to take back the messages waiting here, by their ids; false when it could not be asked.
    * The gateway answers with `withdrawn`, the turn going on. */
   withdraw?(ids: string[]): boolean
-  /** A choice the bot offered (an approval button) was picked. */
-  action(id: string): void
+  /** A choice the bot offered (an approval button) was picked; false when not sent (offline). */
+  action(id: string): boolean | void
   /** Look at a subagent or a job (or back at the conversation); the gateway keeps it fresh. */
   view?(kind: 'main' | 'agent' | 'job', id?: string, owner?: string): void
   /** A message to a subagent; false when it was not sent, and it stays in the box. */
@@ -211,6 +211,11 @@ export class App {
   private welcomeRows = 0
   private answer: AnswerBlock | null = null
   private readonly posted = new Map<string, AnswerBlock>()
+  /** Whether any turn, answer, or loaded history occurred in this conversation (gates exit resume hint). */
+  private hasActivity = false
+  get hasConversationActivity(): boolean {
+    return this.hasActivity
+  }
   /** The last answer block this turn streamed into: where the turn's reply belongs. */
   private turnBlock: AnswerBlock | null = null
   /** An open choice (an approval), in the input box's place while nothing is typed. */
@@ -386,9 +391,13 @@ export class App {
         this.o.saveDraft?.(prevSession, this.unchipped(this.editor.text))
         const restored = this.status.session ? (this.o.loadDraft?.(this.status.session) ?? '') : ''
         this.editor.set(restored)
+        this.editor.clearUndo()
       } else if (this.status.session && this.editor.text === '') {
         const restored = this.o.loadDraft?.(this.status.session) ?? ''
-        if (restored !== '') this.editor.set(restored)
+        if (restored !== '') {
+          this.editor.set(restored)
+          this.editor.clearUndo()
+        }
       }
     }
     // Read when the workspace is named: the footer says the branch the agent's work tree is on.
@@ -430,6 +439,34 @@ export class App {
     if (n === 0) { if (this.busy > 0) { this.busy = 1; this.turnEnded(true) } return }
     if (this.busy === 0) this.turnStarted()
     this.busy = n
+  }
+
+  /**
+   * Reconcile UI state on a `ready` frame after connecting or reconnecting:
+   * - Clears stale question prompts (the gateway re-sends any live ones right after `ready`).
+   * - Returns to the main view if a side view belonged to a restarted gateway.
+   * - When nothing is running (`busy === 0`), clears stale approval buttons and restores unexecuted
+   *   queued messages back into the input box instead of showing them as executed.
+   */
+  reconnected(busy: number): void {
+    const n = Number.isFinite(busy) ? Math.max(0, Math.floor(busy)) : 0
+    if (n > 0) this.hasActivity = true
+    this.question = null
+    this.questionWhole = ''
+    if (this.view.kind !== 'main') {
+      this.view = { kind: 'main' }
+      this.side.clear()
+      this.jobBlock = null
+    }
+    if (n === 0) {
+      this.choice = null
+      if (this.pending.length > 0) {
+        this.backToBox(this.pending.splice(0).map((p) => p.text))
+      }
+    }
+    this.setBusy(n)
+    this.syncTitle()
+    this.terminal.requestRender(true)
   }
 
   /** Streamed answer text. The block is created on the first delta. */
@@ -511,7 +548,7 @@ export class App {
 
   /** The turn's final text. Replaces the streamed text when there was any. */
   final(text: string): void {
-    if (text.trim() !== '') this.lastAnswerText = text
+    if (text.trim() !== '') { this.lastAnswerText = text; this.hasActivity = true }
     if (this.answer !== null) this.answer.finish(text)
     else if (text !== '') { const block = answerBlock(this.mode); block.finish(text); this.step(block) }
     this.answer = null
@@ -781,11 +818,13 @@ export class App {
     this.terminal.requestRender(true)
   }
 
-  /** Send a message shown as `display` (a command's short form) rather than as its full text. */
-  sendAs(display: string, text: string, attachments?: InlineAttachment[]): void {
+  /** Send a message shown as `display` (a command's short form) rather than as its full text. Returns true when sent. */
+  sendAs(display: string, text: string, attachments?: InlineAttachment[]): boolean {
     const id = this.messageId()
-    if (this.o.backend.send(text, id, attachments) === false) return
+    if (this.o.backend.send(text, id, attachments) === false) return false
+    this.hasActivity = true
     this.said(display, id)
+    return true
   }
 
   /** Export the current conversation transcript as plain Markdown text (for `/export`). */
@@ -1012,27 +1051,49 @@ export class App {
     this.mark = null
     this.picker = null
     this.find = null
+    this.search = null
+    this.completion = null
+    this.shortcuts = false
+    this.dismissed = null
     this.gapped = true
-    // (/clear keeps `posted`: an edit of a message posted before it lands on a block no longer on screen. The
-    // terminal's messages are not edited today: it has its own typing sign, so no working message is posted.)
+    // Detach tool calls cleared from the screen so stale results don't mutate invisible blocks.
+    // (`/clear` keeps `posted` so an active approval choice keeps its prompt title.)
+    for (const call of this.calls.values()) call.settle()
+    this.calls.clear()
     // Another conversation: whatever was running belongs to the old one, and so does what it gave back.
     if (!sameConversation) {
+      this.posted.clear()
       this.interview = null
-      this.calls.clear()
       this.takenBack = []
       this.asking = null
       this.started.clear()
       this.turnMessage = null
       this.busy = 0
       this.status.running = false
+      this.status.tokens = 0
+      this.status.tokensIn = null
+      this.status.tokensOut = null
+      this.status.tokensCached = null
+      this.status.contextPct = null
+      this.panel = { agents: [], jobs: [] }
+      this.panelIndex = 0
+      if (this.panelTimer !== null) { this.clock.clearTimer(this.panelTimer); this.panelTimer = null }
+      this.focus = 'editor'
+      this.view = { kind: 'main' }
+      this.side.clear()
+      this.jobBlock = null
       this.stopSpinner()
       this.question = null
-      this.posted.clear()
+      this.questionWhole = ''
       // Nothing of the old conversation's turn: what waited behind it, its running tool.
       this.pending = []
       this.runningTool = null
       this.choice = null
       this.lastAnswerText = ''
+      this.hasActivity = false
+      this.pastes.clear()
+      this.sentChips.clear()
+      this.editor.clearUndo()
     }
     this.transcript.clear()
     this.transcript.push(this.banner)
@@ -1040,18 +1101,26 @@ export class App {
     this.terminal.requestRender(true)
   }
 
-  /** Earlier messages of a resumed conversation, as they were said. */
+  /** Earlier messages of a resumed conversation, inserted chronologically after the banner (above any replayed kept replies). */
   history(items: Array<{ role: 'user' | 'assistant'; text: string }>): void {
     if (items.length === 0) return
-    this.notice(t().earlier(items.length), 'info')
+    this.hasActivity = true
+    const blocks: Block[] = [noticeBlock(t().earlier(items.length), 'info', this.mode)]
+    let histLastAnswer = ''
     for (const item of items) {
-      if (item.role === 'user') this.shown(item.text)
-      else {
-        if (item.text.trim() !== '') this.lastAnswerText = item.text
-        const block = answerBlock(this.mode); block.finish(item.text); this.transcript.push(block)
+      if (item.role === 'user') {
+        blocks.push(userBlock(item.text, this.mode), spacerBlock())
+      } else {
+        if (item.text.trim() !== '') histLastAnswer = item.text
+        const block = answerBlock(this.mode)
+        block.finish(item.text)
+        blocks.push(block)
       }
     }
-    this.notice(t().continuedHere, 'info')
+    blocks.push(noticeBlock(t().continuedHere, 'info', this.mode))
+    if (this.lastAnswerText === '' && histLastAnswer !== '') this.lastAnswerText = histLastAnswer
+    this.transcript.insertAfter(this.banner.id, blocks)
+    this.transcript.toBottom()
     this.terminal.requestRender()
   }
 
@@ -1244,7 +1313,12 @@ export class App {
           if (this.view.kind === 'agent') { this.o.backend.agentInterrupt?.(this.view.id); this.showToast(t().askedToStop(this.view.label)) }
           else if (this.view.kind === 'job') { this.o.backend.jobKill?.(this.view.id, this.view.owner); this.showToast(t().askedToEnd(this.view.id)) }
           return
-        case 'd': if (this.editor.text === '') { this.stop(0); return } break
+        case 'd':
+          if (this.editor.text === '' && this.question === null && this.picker === null && this.find === null && this.search === null) {
+            this.stop(0)
+            return
+          }
+          break
         case 'a': this.editor.home(); break
         case 'e': this.editor.end(); break
         case 'u': this.editor.killLine(); break
@@ -1482,6 +1556,8 @@ export class App {
     }
     if (key.ctrl) {
       if (key.name === 'char' && key.ch === 'c') { this.closePicker(); return true }
+      // Modal pickers shield the hidden draft and prevent accidental Ctrl+D exit or Ctrl+U/W/K draft deletion.
+      if (p.spec.modal === true && key.name === 'char' && ['d', 'u', 'w', 'k'].includes(key.ch ?? '')) return true
       return false
     }
     switch (key.name) {
@@ -1497,14 +1573,16 @@ export class App {
       case 'char':
         // alt+key closes it and goes to the box, as typing did before the list filtered.
         if (key.alt) { this.closePicker(); return false }
-        // A / with nothing typed is a command: the list closes and the key is the box's, as it was.
-        if (key.ch === '/' && p.query === '') { this.closePicker(); return false }
+        // A / with nothing typed is a command (closes picker and enters the box), unless a modal picker is protecting an existing draft.
+        if (key.ch === '/' && p.query === '' && !(p.spec.modal === true && this.editor.text !== '')) { this.closePicker(); return false }
         // A digit with nothing typed jumps to its row; anything else is typed into the filter.
         if (/^[1-9]$/.test(key.ch ?? '') && p.jump(Number(key.ch))) break
         p.type(key.ch ?? '')
         break
       case 'backspace': case 'delete':
         if (p.erase()) break
+        // Modal pickers protecting an existing draft stay open on empty backspace instead of deleting from the draft.
+        if (p.spec.modal === true && this.editor.text !== '') return true
         // Nothing typed to take back: the list closes, as it did.
         this.closePicker()
         return false
@@ -1609,7 +1687,7 @@ export class App {
     if (key.name === 'up') { step(-1); this.terminal.requestRender(true); return true }
     if (key.name === 'down') { step(1); this.terminal.requestRender(true); return true }
     if (key.name === 'backspace') {
-      f.query = [...f.query].slice(0, -1).join('')
+      f.query = graphemes(f.query).slice(0, -1).join('')
       update()
       this.terminal.requestRender(true)
       return true
@@ -1664,6 +1742,7 @@ export class App {
     }
     // Not sent (no link): it stays in the box, never shown as asked or queued, nor kept as sent.
     if (this.o.backend.send(payload, id) === false) { this.editor.set(raw); return }
+    this.hasActivity = true
     if (diffToasts.length > 0) this.showToast(diffToasts.join(' · '))
     if (this.status.session) this.o.saveDraft?.(this.status.session, '')
     this.o.remember?.(text)
@@ -1704,9 +1783,10 @@ export class App {
   private pick(index: number): void {
     const option = this.choice?.options[index]
     if (option === undefined) return
+    // Keep the choice visible when offline/not sent so the user can retry once reconnected.
+    if (this.o.backend.action(option.id) === false) return
     this.choice = null
     this.syncTitle()
-    this.o.backend.action(option.id)
   }
 
   /** ctrl+z: the terminal given back and the process stopped; when it continues, fullscreen again, drawn whole. */
@@ -2494,9 +2574,9 @@ export class App {
     return drawable(home !== '' && (w === home || w.startsWith(`${home}/`)) ? `~${w.slice(home.length)}` : w)
   }
 
-  /** Whether esc, now, stops the running turn: not while something on screen takes it (a choice with a "no", a list, the shortcuts, a view). */
+  /** Whether esc, now, stops the running turn: not while something on screen takes it (a choice with a "no", a list, the shortcuts, find, a view). */
   private escStops(): boolean {
-    return this.view.kind === 'main' && this.focus === 'editor' && !this.selecting() && !this.shortcuts && this.question === null && this.picker === null && this.search === null && this.completion === null
+    return this.view.kind === 'main' && this.focus === 'editor' && !this.selecting() && !this.shortcuts && this.question === null && this.picker === null && this.search === null && this.find === null && this.completion === null
       && !(this.choice !== null && this.editor.text === '' && noOption(this.choice) !== -1)
   }
 

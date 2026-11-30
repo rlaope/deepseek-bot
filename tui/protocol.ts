@@ -14,10 +14,18 @@ export const PROTOCOL_VERSION = 1
 /** Conversation ids, tenant and gateway names: what may go into a conversation key and a file name. */
 export const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
 
+/** Resolve `$DSH_HOME` with leading `~` expansion so all TUI helpers agree on the harness home. */
+export function expandDshHome(env: Record<string, string | undefined> = process.env): string {
+  const configured = env.DSH_HOME?.trim()
+  if (!configured) return join(homedir(), '.dsh')
+  if (configured === '~') return homedir()
+  if (configured.startsWith('~/') || configured.startsWith('~\\')) return join(homedir(), configured.slice(2))
+  return configured
+}
+
 /** Where each gateway records its socket, one `<tuiName>.json` per gateway: `$DSH_HOME/run/deepbot-tui`. */
 export function discoveryDir(env: Record<string, string | undefined> = process.env): string {
-  const home = env.DSH_HOME?.trim()
-  return join(home ? home : join(homedir(), '.dsh'), 'run', 'deepbot-tui')
+  return join(expandDshHome(env), 'run', 'deepbot-tui')
 }
 
 /** A frame larger than this is refused: a line that never ends must not grow a buffer forever. */
@@ -30,7 +38,7 @@ export interface InlineAttachment {
 }
 
 export type ClientFrame =
-  | { type: 'hello'; version: number; conversation?: string; tenant?: string }
+  | { type: 'hello'; version: number; conversation?: string; tenant?: string; resume?: boolean }
   | { type: 'message'; text: string; id?: string; attachments?: InlineAttachment[] }
   | { type: 'action'; id: string }
   | { type: 'cancel' }
@@ -38,7 +46,7 @@ export type ClientFrame =
   | { type: 'withdraw'; ids: string[] }
   | { type: 'usage' }
   | { type: 'stats' }
-  | { type: 'sessions' }
+  | { type: 'sessions'; query?: string }
   | { type: 'rename'; title: string }
   | { type: 'pin'; pinned?: boolean }
   | { type: 'history' }
@@ -61,7 +69,7 @@ export type ClientFrame =
 
 export type ServerFrame =
   /** `stop` and `instant`: the words the core answers at once, without a turn (the stop words, and the usage word). */
-  | { type: 'ready'; version: number; conversation: string; workspace: string; tenant: string | null; model: string; effort?: string | null; busy: number; stop?: string[]; instant?: string[] }
+  | { type: 'ready'; version: number; conversation: string; workspace: string; tenant: string | null; model: string; effort?: string | null; busy: number; stop?: string[]; instant?: string[]; title?: string }
   | { type: 'models'; current: ModelChoice; items: ModelItem[] }
   /** What a conversation runs on now, to every terminal on it; `cause: 'effort'` when only the effort was stepped. */
   | { type: 'model'; current: ModelChoice; cause?: 'effort' }

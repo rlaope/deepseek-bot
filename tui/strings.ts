@@ -34,14 +34,14 @@ const en = {
   --name     the gateway to connect to (tuiName in the deepbot config, by default default)
   --socket   the gateway's socket path, given directly
   --tenant   talk in a tenant's workspace (needs tenantIsolation on)
-  --resume   continue an earlier conversation (the id printed on exit)
+  --resume   continue an earlier conversation (last, id, unique prefix, or /rename title)
 `,
-  resumeHint: (conversation: string) => `to continue this conversation: dsh --resume ${conversation}\n`,
+  resumeHint: (conversation: string, title?: string) => `to continue this conversation${title ? ` ("${title}")` : ''}: dsh --resume ${conversation}\n`,
   tenantTalking: (tenant: string) => `talking in the workspace of tenant ${tenant}`,
   commands: {
     new: { hint: 'a new conversation (same workspace)' },
     sessions: { usage: '[query]', hint: 'list or filter terminal conversations (pinned first)' },
-    resume: { usage: '<n|id>', hint: 'continue a conversation from the list' },
+    resume: { usage: '[n|last|id|title]', hint: 'continue a conversation (last, id, prefix, or title)' },
     rename: { usage: '<title>', hint: 'give this conversation a memorable title' },
     pin: { usage: '[on|off]', hint: 'pin or unpin this conversation at the top of /sessions' },
     tenant: { usage: '[name]', hint: "a new conversation in that tenant's workspace (no name: the configured default, else home)" },
@@ -90,7 +90,9 @@ const en = {
   modelUsage: '/model, /model <n|provider/model> [effort], or /model default',
   effortLabel: (effort: string) => `effort ${effort}`,
   defaultWorkspace: 'default workspace',
-  resumeUsage: '/resume <n|id> — n is a number from /sessions',
+  resumeUsage: '/resume [n|last|id|title] — run /sessions first for numbers, or pass "last", an id/prefix, or a /rename title',
+  resumeListFirst: 'run /sessions first to use a number, or pass "last", a conversation id/prefix, or a /rename title',
+  resumeOutOfRange: (n: number, max: number) => `session #${n} is out of range (1–${max} from the last /sessions list)`,
   interviewUsage: '/interview <topic> — what the interview is about',
   recallUsage: '/recall <query> — words to search in notes and past conversations',
   rememberUsage: '/remember <fact> — fact to pin into MEMORY.md (at least 2 chars)',

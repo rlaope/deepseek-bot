@@ -287,7 +287,7 @@ function parseLogs(quiet, cwds) {
  * indexes those with explicit --cwd/--out runs.
  */
 function tenantWorkspaces(home) {
-  const root = join(home, 'tenants')
+  const root = process.env.DEEPBOT_TENANT_ROOT?.trim() || join(home, 'tenants')
   if (!existsSync(root)) return []
   // lstat: a link the agent left among the tenants is not a tenant, and is never written through.
   return readdirSync(root).map((name) => join(root, name)).filter((dir) => { try { return lstatSync(dir).isDirectory() } catch { return false } })
