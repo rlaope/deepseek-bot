@@ -290,11 +290,17 @@ export function createRecallContext(options: RecallOptions) {
         const nowMs = (options.now ?? Date.now)()
         const df = new Map(terms.map((w) => [w, rows.reduce((n, r) => n + (r.lower.includes(w) ? 1 : 0), 0)]))
         const idf = (w: string) => Math.log(1 + rows.length / Math.max(1, df.get(w) ?? 0))
+        const rawWords = words(query)
+        const flatPhrase = rawWords.length >= 2 ? flat(query) : ''
+        const stemmedPhrase = rawWords.length >= 2 ? rawWords.map(stem).join(' ') : ''
         const ranked = rows
           .map((entry) => {
             const matched = terms.filter((w) => entry.lower.includes(w))
             if (matched.length === 0) return { entry, score: 0 }
-            const base = matched.reduce((n, w) => n + idf(w), 0)
+            let base = matched.reduce((n, w) => n + idf(w), 0)
+            if (flatPhrase !== '' && (entry.flatText.includes(flatPhrase) || (stemmedPhrase !== '' && entry.flatText.includes(stemmedPhrase)))) {
+              base += 1.5
+            }
             return { entry, score: base * weightOf(entry, avgLen, nowMs) }
           })
           .filter((hit) => hit.score > 0)

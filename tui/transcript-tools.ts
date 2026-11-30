@@ -42,6 +42,39 @@ export function loadLocalImageAttachment(rawPath: string, baseDir: string): { ok
   }
 }
 
+export function extractLastCodeBlock(markdown: string): { lang: string; code: string } | null {
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n')
+  let openFence: { ch: '`' | '~'; len: number; lang: string; body: string[] } | null = null
+  let last: { lang: string; code: string } | null = null
+  for (const line of lines) {
+    if (openFence === null) {
+      const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line)
+      if (m !== null) {
+        const ch = m[1][0] as '`' | '~'
+        const info = m[2].trim()
+        // CommonMark: backtick fence info string cannot contain backticks.
+        if (ch === '`' && info.includes('`')) continue
+        openFence = { ch, len: m[1].length, lang: info.split(/\s+/)[0] ?? '', body: [] }
+      }
+      continue
+    }
+    const close = new RegExp(`^[ \\t]{0,3}${openFence.ch}{${openFence.len},}[ \\t]*$`).test(line)
+    if (close) {
+      const code = openFence.body.join('\n')
+      if (code.trim() !== '') last = { lang: openFence.lang, code }
+      openFence = null
+    } else {
+      openFence.body.push(line)
+    }
+  }
+  // Support an unclosed trailing fence (e.g. truncated or mid-stream answer).
+  if (openFence !== null) {
+    const code = openFence.body.join('\n')
+    if (code.trim() !== '') last = { lang: openFence.lang, code }
+  }
+  return last
+}
+
 export function exportTranscriptMarkdown(text: string, workspace: string, conversation: string, targetArg: string): { ok: true; path: string; lines: number } | { ok: false; error: string } {
   const safeName = (conversation || 'session').replace(/[^A-Za-z0-9._-]+/g, '-')
   const cleaned = stripMatchingQuotes(targetArg)

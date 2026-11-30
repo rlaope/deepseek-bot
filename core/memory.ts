@@ -9,7 +9,10 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFile
 import { dirname, join } from 'node:path'
 import { resolvesInside, writeInside } from '../safeWrite.js'
 import { recallTombstonePath, stem, words } from '../recallContext.js'
-import { analyzeNotes } from '../notes.js'
+
+/** Normalize a fact line by removing leading bullet/date stamps and collapsing whitespace. */
+const stripFactMeta = (line: string): string =>
+  line.trim().replace(/^-\s*/, '').replace(/^\[?20\d{2}-\d{2}-\d{2}\]?\s*[-:]?\s*/, '').replace(/\s+/g, ' ').toLowerCase()
 
 export interface MemoryFileReport {
   name: string
@@ -75,10 +78,16 @@ export function inspectMemory(
     try {
       if (lstatSync(factsPath).isFile() && resolvesInside(home, factsPath)) {
         const factsText = readFileSync(factsPath, 'utf8')
-        duplicateFacts = analyzeNotes(factsText, { budgetChars: budgets.maxFactsChars ?? 4000 }).duplicates.length
+        const seenFacts = new Set<string>()
         for (const line of factsText.split('\n')) {
           const s = line.trim()
+          if (s === '' || s.startsWith('#') || s.startsWith('<!--')) continue
           if (s.startsWith('- ') && !/\b20\d{2}-\d{2}-\d{2}\b/.test(s)) undatedFacts++
+          const norm = stripFactMeta(s)
+          if (norm.length >= 2) {
+            if (seenFacts.has(norm)) duplicateFacts++
+            else seenFacts.add(norm)
+          }
         }
       }
     } catch { /* ignore */ }
@@ -124,15 +133,14 @@ export function rememberMemory(
       return { ok: false, duplicate: false, file, line: '', overBudget: false, error: String(e?.message ?? e) }
     }
   }
-  const stripMeta = (line: string) => line.trim().replace(/^-\s*/, '').replace(/^\[?20\d{2}-\d{2}-\d{2}\]?\s*[-:]?\s*/, '').replace(/\s+/g, ' ').toLowerCase()
-  const needle = stripMeta(clean)
+  const needle = stripFactMeta(clean)
   if (needle.length < 2) {
     return { ok: false, duplicate: false, file, line: '', overBudget: false, error: 'fact must contain at least 2 characters beyond a date stamp' }
   }
   for (const line of existing.split('\n')) {
     const s = line.trim()
     if (s === '' || s.startsWith('#') || s.startsWith('<!--')) continue
-    if (stripMeta(line) === needle) {
+    if (stripFactMeta(line) === needle) {
       return { ok: true, duplicate: true, file, line: s, overBudget: existing.length > (opts.maxFactsChars ?? 4000) }
     }
   }
@@ -146,6 +154,113 @@ export function rememberMemory(
   } catch (e: any) {
     return { ok: false, duplicate: false, file, line: entry, overBudget: false, error: String(e?.message ?? e) }
   }
+}
+
+export interface CompactMemoryResult {
+  ok: boolean
+  file: string
+  removedDuplicates: number
+  removedExpired: number
+  beforeChars: number
+  afterChars: number
+  error?: string
+}
+
+/**
+ * Deduplicate repeated fact bullets in `MEMORY.md` (keeping the newest dated entry for each
+ * normalized fact and preserving headings/comments/order) and optionally prune expired dated lines.
+ */
+export function compactMemory(
+  home: string,
+  opts: { factsFile?: string; retentionDays?: number; now?: number } = {},
+): CompactMemoryResult {
+  const file = opts.factsFile ?? 'MEMORY.md'
+  const full = join(home, file)
+  if (lstatSync(full, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+    return { ok: false, file, removedDuplicates: 0, removedExpired: 0, beforeChars: 0, afterChars: 0, error: 'refusing to write symlink' }
+  }
+  if (!existsSync(full)) {
+    return { ok: true, file, removedDuplicates: 0, removedExpired: 0, beforeChars: 0, afterChars: 0 }
+  }
+  let before = ''
+  try {
+    if (!lstatSync(full).isFile() || !resolvesInside(home, full)) {
+      return { ok: false, file, removedDuplicates: 0, removedExpired: 0, beforeChars: 0, afterChars: 0, error: 'facts file is not a regular file inside workspace' }
+    }
+    before = readFileSync(full, 'utf8')
+  } catch (e: any) {
+    return { ok: false, file, removedDuplicates: 0, removedExpired: 0, beforeChars: 0, afterChars: 0, error: String(e?.message ?? e) }
+  }
+  const beforeChars = before.length
+  const newestDateOf = (line: string): number => {
+    const matches = line.match(/\b(20\d{2}-\d{2}-\d{2})\b/g)
+    if (matches === null || matches.length === 0) return -1
+    let max = -1
+    for (const m of matches) {
+      const parsed = Date.parse(`${m}T00:00:00Z`)
+      if (Number.isFinite(parsed) && parsed > max) max = parsed
+    }
+    return max
+  }
+
+  const rawLines = before.split('\n')
+  const trailingNewline = before.endsWith('\n')
+  if (trailingNewline) rawLines.pop()
+
+  // First pass: decide which index wins for each normalized fact key (newest date wins, ties keep later line).
+  const winner = new Map<string, { index: number; date: number }>()
+  for (let i = 0; i < rawLines.length; i++) {
+    const s = rawLines[i].trim()
+    if (s === '' || s.startsWith('#') || s.startsWith('<!--')) continue
+    const key = stripFactMeta(s)
+    if (key.length < 2) continue
+    const date = newestDateOf(s)
+    const prev = winner.get(key)
+    if (prev === undefined || date >= prev.date) {
+      winner.set(key, { index: i, date })
+    }
+  }
+
+  let removedDuplicates = 0
+  const kept: string[] = []
+  for (let i = 0; i < rawLines.length; i++) {
+    const s = rawLines[i].trim()
+    if (s === '' || s.startsWith('#') || s.startsWith('<!--')) {
+      kept.push(rawLines[i])
+      continue
+    }
+    const key = stripFactMeta(s)
+    if (key.length < 2) {
+      kept.push(rawLines[i])
+      continue
+    }
+    const win = winner.get(key)
+    if (win !== undefined && win.index !== i) {
+      removedDuplicates++
+      continue
+    }
+    kept.push(rawLines[i])
+  }
+
+  let next = kept.join('\n') + (trailingNewline ? '\n' : '')
+  if (removedDuplicates > 0) {
+    try {
+      writeInside(home, full, next)
+    } catch (e: any) {
+      return { ok: false, file, removedDuplicates: 0, removedExpired: 0, beforeChars, afterChars: beforeChars, error: String(e?.message ?? e) }
+    }
+  }
+
+  let removedExpired = 0
+  if (typeof opts.retentionDays === 'number' && opts.retentionDays > 0) {
+    const pruned = pruneExpiredNotes(home, opts.retentionDays, { now: opts.now, factsFile: file })
+    removedExpired = pruned.linesRemoved
+    if (removedExpired > 0 && existsSync(full)) {
+      try { next = readFileSync(full, 'utf8') } catch { /* keep computed length */ }
+    }
+  }
+
+  return { ok: true, file, removedDuplicates, removedExpired, beforeChars, afterChars: next.length }
 }
 
 export interface NoteHit {

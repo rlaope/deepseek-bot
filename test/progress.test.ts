@@ -108,7 +108,7 @@ function tracker(options = {}) {
   const t = createProgressTracker({
     async post(target, text, opts: { replace?: string | null } = {}) {
       posted.push({ text, replace: opts.replace ?? null })
-      const ts = `ts-${posted.length}`
+      const ts = opts.replace ?? `ts-${posted.length}`
       await new Promise((r) => setTimeout(r, 30))
       return { ts }
     },

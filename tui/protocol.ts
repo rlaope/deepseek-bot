@@ -39,7 +39,7 @@ export type ClientFrame =
   | { type: 'usage' }
   | { type: 'sessions' }
   | { type: 'history' }
-  | { type: 'memory' }
+  | { type: 'memory'; action?: 'compact' }
   | { type: 'remember'; fact: string }
   | { type: 'recall'; query: string }
   | { type: 'forget'; query: string }

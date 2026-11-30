@@ -15,6 +15,7 @@
  */
 import { answerBlock, infoCardBlock, interruptedBlock, welcomeBlock, noticeBlock, outputBlock, spacerBlock, thinkingBlock, toolBlock, toolCallBlock, userBlock, type AnswerBlock, type Detail, type NoticeKind, type ThinkingBlock, type ToolCallBlock, type ToolStep } from './blocks.js'
 import { complete, type CommandInfo, type Completion } from './complete.js'
+import { extractLastCodeBlock } from './transcript-tools.js'
 import type { AgentItem, JobItem, ViewLine } from './bridge.js'
 import { formatTokens, panelCounts, panelRows, panelWindow, rowStatus, type PanelRow } from './panel.js'
 import { AMBIGUITY_TARGET, readState, type InterviewState } from './interview.js'
@@ -566,6 +567,31 @@ export class App {
     this.showToast(t().copiedAnswer([...this.lastAnswerText].length, method === 'osc52'))
   }
 
+  /** Copy the last fenced code block from the latest assistant answer to the clipboard (`/copy code` or `Alt+Y`). */
+  copyLastCode(): void {
+    if (this.lastAnswerText === '') {
+      this.notice(t().nothingToCopy, 'info')
+      return
+    }
+    const block = extractLastCodeBlock(this.lastAnswerText)
+    if (block === null) {
+      this.notice(t().noCodeToCopy, 'info')
+      return
+    }
+    const method = (this.o.copy ?? ((txt: string) => systemCopy(txt, { env: this.o.env, platform: this.o.platform, write: (d) => this.o.io.write(d) })))(block.code)
+    const lines = block.code.split('\n').length
+    this.showToast(t().copiedCode(block.lang, lines, method === 'osc52'))
+  }
+
+  /** Jump the main transcript to the previous (-1) or next (+1) user prompt (`Ctrl+Up` / `Ctrl+Down`). */
+  jumpPrompt(direction: -1 | 1): void {
+    if (this.view.kind !== 'main') return
+    const res = this.transcript.jumpPrompt(direction, this.o.io.columns())
+    if (res === null) return
+    this.showToast(t().turnJump(res.index, res.total))
+    this.terminal.requestRender(true)
+  }
+
   /**
    * A message the bot posted, by id. An edit (`replace`) rewrites it in place. The turn's reply
    * (`answer`) takes the place of the text this turn streamed, so it is never shown twice — and
@@ -1069,6 +1095,10 @@ export class App {
         case 'j': this.editor.insert('\n'); break
         case 'o': this.transcript.refold(this.o.io.columns(), () => { this.detail.expanded = !this.detail.expanded; this.foldGeneration++ }); break
         case 't': this.transcript.refold(this.o.io.columns(), () => { this.thinkingDetail.expanded = !this.thinkingDetail.expanded }); break
+        case '_':
+        case '-':
+          if (this.editor.undo()) this.showToast(t().undone)
+          break
         default: return
       }
       this.refreshCompletion()
@@ -1111,6 +1141,7 @@ export class App {
       case 'home': if (key.ctrl) this.pane.toTop(); else this.editor.home(); break
       case 'end': if (key.ctrl) this.pane.toBottom(); else this.editor.end(); break
       case 'up':
+        if (key.ctrl) { this.jumpPrompt(-1); return }
         if (key.alt) { this.pane.scroll(-3); break }
         // The messages waiting here come back to an empty box once the gateway has withdrawn them (withdrawn);
         // the turn goes on. Not while a question, a list or a choice has the keys.
@@ -1122,6 +1153,7 @@ export class App {
         this.editor.up(width)
         break
       case 'down':
+        if (key.ctrl) { this.jumpPrompt(1); return }
         if (key.alt) { this.pane.scroll(3); break }
         this.editor.down(width)
         break
@@ -1134,9 +1166,13 @@ export class App {
         if (this.rows().length > 0) this.focus = 'panel'
         break
       // alt+b and alt+f, readline's word keys (what macOS's Terminal sends for option+← and option+→).
+      // alt+z / alt+u (or alt+shift+z) undo/redo edits; alt+y copies the last fenced code block.
       case 'char':
         if (key.alt && key.ch === 'b') this.editor.wordLeft()
         else if (key.alt && key.ch === 'f') this.editor.wordRight()
+        else if (key.alt && !key.shift && key.ch === 'z') { if (this.editor.undo()) this.showToast(t().undone) }
+        else if (key.alt && (key.ch === 'u' || key.ch === 'Z' || (key.shift && key.ch === 'z'))) { if (this.editor.redo()) this.showToast(t().redone) }
+        else if (key.alt && key.ch === 'y') { this.copyLastCode(); return }
         // Never a control character (an ESC, a C1 code from CSI u): nothing to see, and it would be sent.
         else if (!/^[\x00-\x1f\x7f-\x9f]$/.test(key.ch ?? '')) this.editor.insert(key.ch ?? '')
         break
@@ -1489,7 +1525,7 @@ export class App {
   }
 
   private ctrlC(): void {
-    if (this.editor.text !== '') { this.editor.set(''); this.quitArmed = 0; this.refreshCompletion(); this.terminal.requestRender(true); return }
+    if (this.editor.text !== '') { this.editor.clear(); this.quitArmed = 0; this.refreshCompletion(); this.terminal.requestRender(true); return }
     if (this.status.running) { this.cancel(); return }
     const now = this.clock.now()
     if (this.quitArmed !== 0 && now - this.quitArmed < TOAST_MS) { this.stop(0); return }

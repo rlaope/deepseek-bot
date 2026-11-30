@@ -41,6 +41,47 @@ export function wrapPlain(text: string, width: number): string[] {
 export function wrap(text: string, width: number): Array<{ text: string; gap: string }> {
   const max = Math.max(1, width)
   if (stringWidth(text) <= max) return [{ text, gap: '' }]
+  // Printable-ASCII fast path: every byte is 1 column wide, avoiding Intl.Segmenter & graphemeWidth allocations.
+  if (/^[\x20-\x7e]*$/.test(text)) {
+    const out: Array<{ text: string; gap: string }> = []
+    let start = 0
+    let gap = ''
+    const len = text.length
+    while (start < len) {
+      if (len - start <= max) {
+        out.push({ text: text.slice(start), gap })
+        break
+      }
+      let cut = start + max
+      if (text[cut] === ' ') {
+        // Space right at the wrap edge: line before it fits cleanly.
+        let left = cut
+        while (left > start && text[left - 1] === ' ') left--
+        let next = cut
+        while (next < len && text[next] === ' ') next++
+        out.push({ text: text.slice(start, left), gap })
+        gap = text.slice(left, next)
+        start = next
+      } else {
+        const sp = text.lastIndexOf(' ', cut - 1)
+        if (sp >= start) {
+          let left = sp
+          while (left > start && text[left - 1] === ' ') left--
+          let next = sp + 1
+          while (next < len && text[next] === ' ') next++
+          out.push({ text: text.slice(start, left), gap })
+          gap = text.slice(left, next)
+          start = next
+        } else {
+          out.push({ text: text.slice(start, cut), gap })
+          gap = ''
+          start = cut
+        }
+      }
+    }
+    if (out.length === 0) out.push({ text: '', gap: '' })
+    return out
+  }
   const out: Array<{ text: string; gap: string }> = []
   let line: string[] = []
   let widths: number[] = []

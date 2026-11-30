@@ -25,6 +25,52 @@ export class Editor {
   private history: string[] = []
   private browsing = -1
   private draft = ''
+  private undoStack: Array<{ chars: string[]; pos: number }> = []
+  private redoStack: Array<{ chars: string[]; pos: number }> = []
+  private lastEditKind: 'none' | 'insert' | 'delete' = 'none'
+
+  private snapshot(kind: 'force' | 'insert' | 'delete' = 'force'): void {
+    if (kind === 'force' || kind !== this.lastEditKind) {
+      const top = this.undoStack[this.undoStack.length - 1]
+      const same = top !== undefined && top.pos === this.pos && top.chars.length === this.chars.length
+        && top.chars.every((c, i) => c === this.chars[i])
+      if (!same) {
+        this.undoStack.push({ chars: [...this.chars], pos: this.pos })
+        if (this.undoStack.length > 60) this.undoStack.shift()
+      }
+      this.redoStack = []
+    }
+    this.lastEditKind = kind === 'force' ? 'none' : kind
+  }
+
+  get canUndo(): boolean { return this.undoStack.length > 0 }
+  get canRedo(): boolean { return this.redoStack.length > 0 }
+
+  /** Restore the previous edit snapshot (Ctrl+_ / Alt+Z). Returns true when restored. */
+  undo(): boolean {
+    const prev = this.undoStack.pop()
+    if (prev === undefined) return false
+    this.redoStack.push({ chars: [...this.chars], pos: this.pos })
+    if (this.redoStack.length > 60) this.redoStack.shift()
+    this.chars = prev.chars
+    this.pos = Math.min(prev.pos, this.chars.length)
+    this.browsing = -1
+    this.lastEditKind = 'none'
+    return true
+  }
+
+  /** Reapply an undone edit snapshot (Alt+U / Alt+Shift+Z). Returns true when restored. */
+  redo(): boolean {
+    const next = this.redoStack.pop()
+    if (next === undefined) return false
+    this.undoStack.push({ chars: [...this.chars], pos: this.pos })
+    if (this.undoStack.length > 60) this.undoStack.shift()
+    this.chars = next.chars
+    this.pos = Math.min(next.pos, this.chars.length)
+    this.browsing = -1
+    this.lastEditKind = 'none'
+    return true
+  }
 
   get text(): string {
     return this.chars.join('')
@@ -42,12 +88,23 @@ export class Editor {
   set(text: string): void {
     this.chars = graphemes(text)
     this.pos = this.chars.length
+    this.lastEditKind = 'none'
+  }
+
+  /** Clear the box while recording an undo snapshot so an accidental Ctrl+C clear is recoverable. */
+  clear(): void {
+    if (this.chars.length === 0) return
+    this.snapshot('force')
+    this.chars = []
+    this.pos = 0
+    this.browsing = -1
   }
 
   insert(text: string): void {
     this.outOfAtom()
     const added = text.replace(/\r\n?/g, '\n')
     if (added === '') return
+    this.snapshot(added.length > 1 || /\s/.test(added) ? 'force' : 'insert')
     // Segmented with the character on either side: a terminal sends a character made of several code points (a
     // ZWJ family, a flag, a skin tone, e and a combining accent) as one key per code point, and each must join the
     // one before it. A boundary depends on what precedes it, so nothing before these changes; after them, only a
@@ -68,6 +125,7 @@ export class Editor {
 
   /** Replace the text between two cursor positions, leaving the cursor after what was put in. */
   replace(from: number, to: number, text: string): void {
+    this.snapshot('force')
     const add = graphemes(text)
     // Held to the text as it is now: positions computed for an earlier text must not leave the
     // cursor past the end, where the layout has no cell for it.
@@ -97,15 +155,24 @@ export class Editor {
   // Deleting, like typing, makes a recalled entry text being written again — when it removes something.
   backspace(): void {
     if (this.pos === 0) return
-    if (this.takeAtom((start, end) => start < this.pos && this.pos <= end)) return
+    const atom = this.atomWhere((start, end) => start < this.pos && this.pos <= end)
+    this.snapshot(atom !== null ? 'force' : 'delete')
+    if (atom !== null) { this.chars.splice(atom.start, atom.end - atom.start); this.pos = atom.start; this.browsing = -1; return }
     this.chars.splice(this.pos - 1, 1)
     this.pos--
     this.browsing = -1
   }
 
   del(): void {
-    if (this.takeAtom((start, end) => start <= this.pos && this.pos < end)) return
-    if (this.pos < this.chars.length) { this.chars.splice(this.pos, 1); this.browsing = -1 }
+    const atom = this.atomWhere((start, end) => start <= this.pos && this.pos < end)
+    if (atom !== null) {
+      this.snapshot('force')
+      this.chars.splice(atom.start, atom.end - atom.start)
+      this.pos = atom.start
+      this.browsing = -1
+      return
+    }
+    if (this.pos < this.chars.length) { this.snapshot('delete'); this.chars.splice(this.pos, 1); this.browsing = -1 }
   }
 
   left(): void {
@@ -150,16 +217,6 @@ export class Editor {
     return null
   }
 
-  /** Delete the atom whose span passes `test`, if there is one. */
-  private takeAtom(test: (start: number, end: number) => boolean): boolean {
-    const atom = this.atomWhere(test)
-    if (atom === null) return false
-    this.chars.splice(atom.start, atom.end - atom.start)
-    this.pos = atom.start
-    this.browsing = -1
-    return true
-  }
-
   /**
    * A cursor inside an atom (put there by a click, or a row up or down) goes to its end, or to its start for
    * `before`: a drag going up must pass it.
@@ -182,30 +239,56 @@ export class Editor {
   /** Delete back to the start of the line (Ctrl+U). */
   killLine(): void {
     const end = this.pos
-    this.home()
-    if (end > this.pos) this.browsing = -1
-    this.chars.splice(this.pos, end - this.pos)
+    let start = this.pos
+    while (start > 0 && this.chars[start - 1] !== '\n') start--
+    if (end > start) {
+      this.snapshot('force')
+      this.pos = start
+      this.browsing = -1
+      this.chars.splice(this.pos, end - this.pos)
+    }
   }
 
   /** Delete to the end of the line (Ctrl+K). */
   killToEnd(): void {
     let end = this.pos
     while (end < this.chars.length && this.chars[end] !== '\n') end++
-    if (end > this.pos) this.browsing = -1
-    this.chars.splice(this.pos, end - this.pos)
+    if (end > this.pos) {
+      this.snapshot('force')
+      this.browsing = -1
+      this.chars.splice(this.pos, end - this.pos)
+    }
   }
 
   /** Delete the word before the cursor (Ctrl+W / Alt+Backspace). */
   killWord(): void {
-    if (this.takeAtom((start, end) => start < this.pos && this.pos <= end)) return
+    const atom = this.atomWhere((start, end) => start < this.pos && this.pos <= end)
+    if (atom !== null) {
+      this.snapshot('force')
+      this.chars.splice(atom.start, atom.end - atom.start)
+      this.pos = atom.start
+      this.browsing = -1
+      return
+    }
     const end = this.pos
-    while (this.pos > 0 && /\s/.test(this.chars[this.pos - 1])) this.pos--
+    let nextPos = this.pos
+    while (nextPos > 0 && /\s/.test(this.chars[nextPos - 1])) nextPos--
     // A chip before the spaces is the word: all of it goes, with the spaces.
-    const atom = this.atomWhere((_, atomEnd) => atomEnd === this.pos)
-    if (atom !== null) { this.chars.splice(atom.start, end - atom.start); this.pos = atom.start; this.browsing = -1; return }
-    while (this.pos > 0 && !/\s/.test(this.chars[this.pos - 1])) this.pos--
-    if (end > this.pos) this.browsing = -1
-    this.chars.splice(this.pos, end - this.pos)
+    const prevAtom = this.atomWhere((_, atomEnd) => atomEnd === nextPos)
+    if (prevAtom !== null) {
+      this.snapshot('force')
+      this.chars.splice(prevAtom.start, end - prevAtom.start)
+      this.pos = prevAtom.start
+      this.browsing = -1
+      return
+    }
+    while (nextPos > 0 && !/\s/.test(this.chars[nextPos - 1])) nextPos--
+    if (end > nextPos) {
+      this.snapshot('force')
+      this.pos = nextPos
+      this.browsing = -1
+      this.chars.splice(this.pos, end - this.pos)
+    }
   }
 
   /** Take the text for sending: records history and clears. */
@@ -215,6 +298,9 @@ export class Editor {
     this.chars = []
     this.pos = 0
     this.browsing = -1
+    this.undoStack = []
+    this.redoStack = []
+    this.lastEditKind = 'none'
     return text
   }
 

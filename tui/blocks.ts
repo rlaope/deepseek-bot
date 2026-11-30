@@ -9,7 +9,7 @@ import { banner, BANNER_WIDTHS } from './render/banner.js'
 import { t } from './strings.js'
 import { palette, sgr, theme, type ColorMode } from './render/style.js'
 import { blink, currentFrame, shimmer } from './render/motion.js'
-import { expandTabs, fit, graphemes, graphemeWidth, stringWidth, stripControls } from './render/width.js'
+import { expandTabs, fit, graphemes, graphemeWidth, resolveCarriageReturns, stringWidth, stripControls } from './render/width.js'
 import { layout, type Line, type Span } from './render/text.js'
 import { markdownStream, type MarkdownStyles } from './render/markdown.js'
 import { lineDiff } from './render/linediff.js'
@@ -123,7 +123,7 @@ export function outputBlock(mode: ColorMode, work?: (lines: number) => void): Bl
       tail += more
       const end = tail.lastIndexOf('\n')
       if (end !== -1) {
-        for (const text of stripControls(tail.slice(0, end)).split('\n')) { rows.push({ text, lines: null }); chars += text.length + 1 }
+        for (const text of stripControls(resolveCarriageReturns(tail.slice(0, end))).split('\n')) { rows.push({ text, lines: null }); chars += text.length + 1 }
         tail = tail.slice(end + 1)
       }
       let drop = 0
@@ -141,7 +141,7 @@ export function outputBlock(mode: ColorMode, work?: (lines: number) => void): Bl
         if (row.lines === null) { row.lines = layout(row.text, width, style, lead); work?.(1) }
         for (const line of row.lines) out.push(line)
       }
-      const last = stripControls(tail)
+      const last = stripControls(resolveCarriageReturns(tail))
       if (last !== '') { work?.(1); out.push(...layout(last, width, style, lead)) }
       return out
     },
@@ -336,8 +336,8 @@ export function toolCallBlock(step: ToolStep, detail: Detail, mode: ColorMode): 
               : t().diffNoDifference
       if (note !== '') out.push({ spans: [pad('    '), { text: note, style }], soft: false })
       if (outcome !== null) {
-        // A tool's colours and cursor moves are its terminal's, not ours: removed, its tabs kept.
-        const text = stripControls(outcome.text).replace(/\s+$/, '')
+        // A tool's colours and cursor moves are its terminal's, not ours: progress \r resolved, escapes removed, tabs kept.
+        const text = stripControls(resolveCarriageReturns(outcome.text)).replace(/\s+$/, '')
         // The gateway's count, from before it cut a long result; a "no matches" answer is none.
         const kind = resultKind(step.name)
         const none = (kind === 'search' || kind === 'files') && /^(no (matches|files|results)( found)?|found 0\b)/i.test(text)
@@ -484,8 +484,10 @@ export function infoCardBlock(title: string, body: string, kind: NoticeKind, mod
         }
         // Section header inside a card: "[notes]", "[past sessions]"
         if (/^\[[a-z0-9 _-]{2,28}\]$/i.test(raw.trim())) return [{ text: raw.trim(), style: titleStyle }]
-        // Hygiene / warning row: "hygiene: ..."
+        // Hygiene / warning row: "hygiene: ...", actionable tip: "tip: ...", compaction result
         if (/^hygiene:/i.test(raw)) return [{ text: raw, style: warnStyle }]
+        if (/^tip:/i.test(raw)) return [{ text: raw, style: accentStyle }]
+        if (/^(compacted |already clean:)/i.test(raw)) return [{ text: raw, style: okStyle }]
         // Status / health lines with connected: yes/no or down/err
         if (/connected:\s*no\b|down\s*\(|·\s*err\b|OVER \+/i.test(raw)) return [{ text: raw, style: dangerStyle }]
         if (/connected:\s*yes\b|:\s*up\b/.test(raw)) return [{ text: raw, style: okStyle }]
