@@ -23,6 +23,8 @@ export interface PickerRow {
 export interface PickerSpec {
   title: string
   rows: PickerRow[]
+  /** When true (e.g. Command Palette), picker owns keyboard/paste even if the editor already holds draft text. */
+  modal?: boolean
   /** The row picked, with the effort chosen for it (null: none, the model's default). */
   onPick(index: number, effort: string | null): void
 }

@@ -56,15 +56,27 @@ export class Transcript {
     return this.flat.length
   }
 
-  /** Search all blocks' plain text lines for a case-insensitive substring and return matching line indices. */
+  /** Search all laid-out lines for a case-insensitive substring using cached layouts without mutating viewport width. */
   findLines(query: string, width: number): number[] {
     const needle = query.trim().toLowerCase()
     if (needle === '') return []
     const w = Math.max(10, width)
     const out: number[] = []
+    if (this.flatWidth === w || this.flatWidth === -1) {
+      const lines = this.layout(w)
+      for (let row = 0; row < lines.length; row++) {
+        const text = lines[row].spans.map((s) => s.text).join('').toLowerCase()
+        if (text.includes(needle)) out.push(row)
+      }
+      return out
+    }
+    const curTheme = themeGeneration()
     let row = 0
     for (const block of this.blocks) {
-      const lines = block.lines(w)
+      const hit = this.cache.get(block.id)
+      const lines = hit !== undefined && hit.version === block.version && hit.width === w && hit.theme === curTheme
+        ? hit.lines
+        : block.lines(w)
       for (const line of lines) {
         const text = line.spans.map((s) => s.text).join('').toLowerCase()
         if (text.includes(needle)) out.push(row)
@@ -80,12 +92,17 @@ export class Transcript {
     this.top = Math.max(0, line - 2)
   }
 
-  /** Export the current transcript blocks as plain readable Markdown text. */
+  /** Export the current transcript blocks as plain readable Markdown text, reusing cached layouts when widths match. */
   exportText(width = 100): string {
     const w = Math.max(40, width)
+    const curTheme = themeGeneration()
     const lines: string[] = []
     for (const block of this.blocks) {
-      for (const line of block.lines(w)) {
+      const hit = this.cache.get(block.id)
+      const blockLines = hit !== undefined && hit.version === block.version && hit.width === w && hit.theme === curTheme
+        ? hit.lines
+        : block.lines(w)
+      for (const line of blockLines) {
         lines.push(line.spans.map((s) => s.text).join('').replace(/\s+$/, ''))
       }
     }

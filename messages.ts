@@ -39,6 +39,9 @@ const en = {
         ? 'Hid matching past passages from recall (no note lines matched).'
         : 'Could not forget it: no note lines matched and the recall tombstone could not be written.',
   nothingToForget: 'Tell me what to forget (for example: forget <phrase>).',
+  remembered: (file: string, overBudget: boolean) => `Remembered in ${file}.${overBudget ? ' (Note: over budget — consider tidying older entries.)' : ''}`,
+  alreadyRemembered: (file: string) => `Already in ${file}.`,
+  nothingToRemember: 'Tell me what to remember (for example: remember: <fact>).',
   charsLeftOut: (n: number) => `(${n} characters left out)`,
   progress: '⏳ {name} is working…',
   working: 'Working…',
@@ -86,6 +89,9 @@ const ko: Messages = {
         ? '리콜에서 관련 과거 기록을 숨겼어 (일치하는 메모 줄은 없었어).'
         : '잊지 못했어: 일치하는 메모 줄도 없고 리콜 숨김 기록도 쓰지 못했어.',
   nothingToForget: '무엇을 잊을지 같이 말해줘 (예: 잊어줘 <키워드>).',
+  remembered: (file, overBudget) => `${file}에 기록했어.${overBudget ? ' (메모 예산 초과 — 오래된 항목을 정리해줘.)' : ''}`,
+  alreadyRemembered: (file) => `이미 ${file}에 적혀 있어.`,
+  nothingToRemember: '기억할 내용을 같이 말해줘 (예: 기억해줘: <내용>).',
   charsLeftOut: (n) => `(${n}자 생략)`,
   progress: '⏳ {name} 작업 중…',
   working: '작업 중…',
@@ -130,6 +136,9 @@ const zh: Messages = {
         ? '已在回忆检索中屏蔽相关历史记录（笔记中没有匹配行）。'
         : '未能遗忘：笔记中没有匹配行，且无法写入回忆屏蔽记录。',
   nothingToForget: '请说明要遗忘的内容（例如：忘记 <关键词>）。',
+  remembered: (file, overBudget) => `已记入 ${file}。${overBudget ? '（注意：超出预算，建议整理旧条目。）' : ''}`,
+  alreadyRemembered: (file) => `${file} 中已有这条记录。`,
+  nothingToRemember: '请说明要记住的内容（例如：记住：<内容>）。',
   charsLeftOut: (n) => `（省略了 ${n} 个字符）`,
   progress: '⏳ {name} 正在处理…',
   working: '正在处理…',

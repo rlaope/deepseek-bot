@@ -36,6 +36,18 @@ the caveat about version numbers is at the bottom.
   - `recall/deepbot-recall.ts` filters `[quiet]`, `[SILENT]`, and `NO_REPLY` control messages out of the index.
   - Persisted active background jobs (`state.backgroundJobs` → `state.restartLostJobs`) so restarts (including graceful
     unloads) notify conversations whose background jobs were interrupted; woken-turn token usage is recorded on release.
+- **Memory intelligence, feature cohesion, and TUI performance/UX (v0.5)**:
+  - Upgraded `recallContext.ts` with precomputed lowercase/flat/token caches per row, BM25-lite length normalization,
+    gentle recency weighting, near-duplicate passage suppression (Jaccard >= 0.85), and `recallStats()`.
+  - Added `rememberMemory()` (dated bullet pinning into `MEMORY.md` with normalized deduplication and symlink safety)
+    and `searchNotes()` in `core/memory.ts`, plus duplicate/undated hygiene diagnostics in `inspectMemory()`.
+  - Unified `/memory` (core budgets + `memory/*.md` + `notes.ts` hygiene + recall index stats), `/recall` (searching
+    both semantic `[notes]` and episodic `[past sessions]`), `/remember <fact>` (TUI + chat `remember:` / `기억해줘:` /
+    `记住：` direct commands), and `/watches` (including alert counts from `watch-alerts.jsonl`).
+  - Added printable-ASCII fast path in `tui/render/screen.ts` `Screen.put()` (skipping `Intl.Segmenter` allocation on
+    ASCII runs) and cache-backed `Transcript.findLines()` / `exportText()` in `tui/render/transcript.ts`.
+  - Added fuzzy-searchable Command Palette (`Ctrl+P`, or `Ctrl+K` on an empty box; executes zero-arg commands or
+    prefills arg-taking commands), `Alt+Up`/`Alt+Down` smooth 3-line scrolling, and multi-line/long draft counter badge.
 - **TUI visual design & UX overhaul**:
   - Added 5 curated color theme presets (`deepseek`, `midnight`, `emerald`, `amber`, `light`) with interactive `/theme`
     picker, live screen repaint, `DEEPBOT_TUI_THEME` env override, and persisted preferences (`~/.dsh/tui-prefs.json`

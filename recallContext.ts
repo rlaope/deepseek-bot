@@ -26,7 +26,15 @@ export function recallTombstonePath(indexPath: string): string {
 }
 
 interface Tombstone { query: string; channel?: string | null }
-const rowCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; ino: number; rows: RecallRow[] }>()
+interface PreparedRow {
+  row: RecallRow
+  lower: string
+  flatText: string
+  tokens: Set<string>
+  charLen: number
+  tsMs: number
+}
+const rowCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; ino: number; rows: PreparedRow[] }>()
 const tombstoneCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; ino: number; items: Tombstone[] }>()
 
 /** Clear the in-memory recall caches (useful for tests or forced reloads). */
@@ -35,25 +43,60 @@ export function clearRecallCache(): void {
   tombstoneCache.clear()
 }
 
-function loadRowsCached(indexPath: string): RecallRow[] {
+function normalizeTsMs(ts: unknown): number {
+  const n = Number(ts)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n < 1e12 ? n * 1000 : n
+}
+
+function loadRowsCached(indexPath: string): PreparedRow[] {
   if (!existsSync(indexPath)) { rowCache.delete(indexPath); return [] }
   let st
   try { st = statSync(indexPath) } catch { rowCache.delete(indexPath); return [] }
   const hit = rowCache.get(indexPath)
   if (hit !== undefined && hit.mtimeMs === st.mtimeMs && hit.ctimeMs === st.ctimeMs && hit.size === st.size && hit.ino === st.ino) return hit.rows
-  const rows: RecallRow[] = []
+  const rows: PreparedRow[] = []
   let text: string
   try { text = readFileSync(indexPath, 'utf8') } catch { rowCache.delete(indexPath); return [] }
   for (const line of text.split('\n')) {
     if (line.trim() === '') continue
     try {
       const row = JSON.parse(line) as RecallRow
-      if (typeof row.text === 'string' && row.text.trim() !== '') rows.push(row)
+      if (typeof row.text === 'string' && row.text.trim() !== '') {
+        const lower = row.text.toLowerCase()
+        rows.push({
+          row,
+          lower,
+          flatText: flat(row.text),
+          tokens: new Set(words(row.text)),
+          charLen: row.text.length,
+          tsMs: normalizeTsMs(row.ts),
+        })
+      }
     } catch { /* one unreadable line is not a reason to lose the rest */ }
   }
   if (rowCache.size > 32) rowCache.clear()
   rowCache.set(indexPath, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino, rows })
   return rows
+}
+
+/** Lightweight counts of indexed rows and active tombstones for `/memory` diagnostics. */
+export function recallStats(indexPath: string): { rows: number; tombstones: number } {
+  return {
+    rows: loadRowsCached(indexPath).length,
+    tombstones: loadTombstonesCached(indexPath).length,
+  }
+}
+
+/** Near-duplicate check: fuzzy Jaccard >= 0.85 for 4+ token passages; exact normalized text for shorter ones
+ * so short distinctions like "stage 1" vs "stage 2" or "승인 O" vs "승인 X" are never collapsed. */
+function isNearDuplicate(a: { tokens: Set<string>; flatText: string }, b: { tokens: Set<string>; flatText: string }): boolean {
+  if (a.flatText === b.flatText) return true
+  if (Math.min(a.tokens.size, b.tokens.size) < 4) return false
+  const [small, big] = a.tokens.size <= b.tokens.size ? [a.tokens, b.tokens] : [b.tokens, a.tokens]
+  let inter = 0
+  for (const w of small) if (big.has(w)) inter++
+  return inter / (a.tokens.size + b.tokens.size - inter) >= 0.85
 }
 
 function loadTombstonesCached(indexPath: string): Tombstone[] {
@@ -194,22 +237,31 @@ export function createRecallContext(options: RecallOptions) {
   const maxChars = options.maxChars ?? 1200
   const triggers = options.triggerWords ?? DEFAULT_TRIGGER_WORDS
 
-  function load(): RecallRow[] {
+  function load(): PreparedRow[] {
     return loadRowsCached(options.indexPath)
   }
 
   /** The rows this conversation may recall: its channel's, not its own session's, and not forgotten. */
-  function candidates(): RecallRow[] {
+  function candidates(): PreparedRow[] {
     const channel = options.channel ?? null
     const own = options.sessionId ?? null
     const tombstones = loadTombstonesCached(options.indexPath)
       .filter((t) => t.channel === null || channel === null || t.channel === channel)
     return load()
-      .filter((row) => channel === null
+      .filter(({ row }) => channel === null
         // The adapter's mapping first: a row's own channel was read from text, the mapping was not.
         || ((row.sessionId !== undefined ? options.sessionChannel?.(row.sessionId) : null) ?? row.channel ?? null) === channel)
-      .filter((row) => own === null || row.sessionId !== own)
-      .filter((row) => tombstones.length === 0 || !tombstones.some((t) => String(row.text ?? '').toLowerCase().includes(t.query)))
+      .filter(({ row }) => own === null || row.sessionId !== own)
+      .filter(({ lower }) => tombstones.length === 0 || !tombstones.some((t) => lower.includes(t.query)))
+  }
+
+  /** Gentle BM25-lite length factor + recency boost (kept mild so stronger lexical matches always lead). */
+  function weightOf(entry: PreparedRow, avgLen: number, nowMs: number): number {
+    const lenFactor = 1 / (0.85 + 0.15 * Math.min(4, entry.charLen / Math.max(40, avgLen)))
+    if (entry.tsMs <= 0 || nowMs <= 0) return lenFactor
+    const ageDays = Math.max(0, (nowMs - entry.tsMs) / 86400_000)
+    const recency = 1 + 0.08 * Math.exp(-ageDays / 30)
+    return lenFactor * recency
   }
 
   function format(ts: unknown): string {
@@ -234,23 +286,32 @@ export function createRecallContext(options: RecallOptions) {
         if (terms.length === 0) return []
         const rows = candidates()
         if (rows.length === 0) return []
-        const texts = rows.map((row) => String(row.text).toLowerCase())
-        const df = new Map(terms.map((w) => [w, texts.reduce((n, text) => n + (text.includes(w) ? 1 : 0), 0)]))
+        const avgLen = rows.reduce((sum, r) => sum + r.charLen, 0) / rows.length
+        const nowMs = (options.now ?? Date.now)()
+        const df = new Map(terms.map((w) => [w, rows.reduce((n, r) => n + (r.lower.includes(w) ? 1 : 0), 0)]))
         const idf = (w: string) => Math.log(1 + rows.length / Math.max(1, df.get(w) ?? 0))
-        return rows
-          .map((row, i) => {
-            const matched = terms.filter((w) => texts[i].includes(w))
-            return { row, score: matched.reduce((n, w) => n + idf(w), 0) }
+        const ranked = rows
+          .map((entry) => {
+            const matched = terms.filter((w) => entry.lower.includes(w))
+            if (matched.length === 0) return { entry, score: 0 }
+            const base = matched.reduce((n, w) => n + idf(w), 0)
+            return { entry, score: base * weightOf(entry, avgLen, nowMs) }
           })
           .filter((hit) => hit.score > 0)
-          .sort((a, b) => b.score - a.score || Number(b.row.ts ?? 0) - Number(a.row.ts ?? 0))
-          .slice(0, Math.max(1, limit))
-          .map(({ row, score }) => ({
-            ts: format(row.ts).trim(),
-            role: String(row.role ?? 'unknown'),
-            text: String(row.text).replace(/\s+/g, ' ').trim().slice(0, 240),
-            score: Math.round(score * 100) / 100,
-          }))
+          .sort((a, b) => b.score - a.score || b.entry.tsMs - a.entry.tsMs)
+        const picked: typeof ranked = []
+        const cap = Math.max(1, limit)
+        for (const hit of ranked) {
+          if (picked.length >= cap) break
+          if (picked.some((p) => isNearDuplicate(p.entry, hit.entry))) continue
+          picked.push(hit)
+        }
+        return picked.map(({ entry, score }) => ({
+          ts: format(entry.row.ts).trim(),
+          role: String(entry.row.role ?? 'unknown'),
+          text: String(entry.row.text).replace(/\s+/g, ' ').trim().slice(0, 240),
+          score: Math.round(score * 100) / 100,
+        }))
       } catch { return [] }
     },
 
@@ -261,7 +322,7 @@ export function createRecallContext(options: RecallOptions) {
 
     /** This conversation's latest passages, newest first: what the model is asked to choose from. */
     recent(limit: number): RecallRow[] {
-      try { return candidates().sort((a, b) => Number(b.ts ?? 0) - Number(a.ts ?? 0)).slice(0, Math.max(0, limit)) } catch { return [] }
+      try { return candidates().sort((a, b) => b.tsMs - a.tsMs).slice(0, Math.max(0, limit)).map((e) => e.row) } catch { return [] }
     },
 
     /**
@@ -282,19 +343,19 @@ export function createRecallContext(options: RecallOptions) {
         const runs = hanRuns(prompt)
         const rows = candidates()
         if (rows.length === 0) return ''
-        const texts = rows.map((row) => String(row.text).toLowerCase())
-        const flats = rows.map((row) => flat(String(row.text)))
+        const avgLen = rows.reduce((sum, r) => sum + r.charLen, 0) / rows.length
+        const nowMs = (options.now ?? Date.now)()
         // Inverse document frequency: a word in every passage says nothing about which one is meant.
-        const df = new Map(query.map((w) => [w, texts.reduce((n, text) => n + (text.includes(w) ? 1 : 0), 0)]))
-        for (const w of extra) df.set(w, flats.reduce((n, text) => n + (text.includes(w) ? 1 : 0), 0))
+        const df = new Map(query.map((w) => [w, rows.reduce((n, r) => n + (r.lower.includes(w) ? 1 : 0), 0)]))
+        for (const w of extra) df.set(w, rows.reduce((n, r) => n + (r.flatText.includes(w) ? 1 : 0), 0))
         const idf = (w: string) => Math.log(1 + rows.length / Math.max(1, df.get(w) ?? 0))
         // A word few passages share; two of them in one passage is very likely the same subject.
         const rare = Math.max(2, Math.ceil(rows.length * 0.02))
         // A related word many passages share widens the search to all of them: only a rare one is kept.
         const widening = extra.filter((w) => (df.get(w) ?? 0) <= rare)
         const ranked = rows
-          .map((row, i) => {
-            const matched = query.filter((w) => texts[i].includes(w))
+          .map((entry) => {
+            const matched = query.filter((w) => entry.lower.includes(w))
             const here = new Set(matched)
             const isRare = (w: string) => (df.get(w) ?? 0) <= rare
             // A Chinese word is one word. Its pairs all match a passage that has it, and one rare word counted as
@@ -316,18 +377,36 @@ export function createRecallContext(options: RecallOptions) {
             }
             const others = matched.filter((w) => !isHanPair(w) && isRare(w)).length
             // Only the best related word counts, and for half: three of them must not outweigh one of the person's own.
-            const widened = widening.filter((w) => flats[i].includes(w)).reduce((best, w) => Math.max(best, idf(w) / 2), 0)
-            return { row, score: matched.reduce((n, w) => n + idf(w), 0) + widened, distinctive: others + spans, widened: widened > 0 }
+            const widened = widening.filter((w) => entry.flatText.includes(w)).reduce((best, w) => Math.max(best, idf(w) / 2), 0)
+            const rawScore = matched.reduce((n, w) => n + idf(w), 0) + widened
+            return {
+              row: entry.row,
+              tokens: entry.tokens,
+              flatText: entry.flatText,
+              score: rawScore > 0 ? rawScore * weightOf(entry, avgLen, nowMs) : 0,
+              distinctive: others + spans,
+              widened: widened > 0,
+              tsMs: entry.tsMs,
+            }
           })
           .filter((hit) => hit.score > 0)
-          .sort((a, b) => b.score - a.score || Number(b.row.ts ?? 0) - Number(a.row.ts ?? 0))
+          .sort((a, b) => b.score - a.score || b.tsMs - a.tsMs)
         // What the model chose comes first: it read the passages, where the ranking only counted shared words. A
-        // passage both chosen and matched is shown once.
+        // passage both chosen and matched is shown once; near-duplicate ranked rows are deduplicated so topN stays diverse.
         const same = (a: RecallRow, b: RecallRow) => a.sessionId === b.sessionId && a.ts === b.ts && a.text === b.text
         // Never every place: the passage that shares the most words keeps one (a model that chose the four newest
         // pushed out the one the words had found).
         const picked = chosen.filter((row, i) => chosen.findIndex((other) => same(other, row)) === i).slice(0, ranked.length > 0 ? Math.max(0, topN - 1) : topN)
-        const shown = [...picked.map((row) => ({ row })), ...ranked.filter((hit) => !picked.some((row) => same(row, hit.row)))].slice(0, topN)
+        const shown: Array<{ row: RecallRow; tokens: Set<string>; flatText: string }> = picked.map((row) => ({
+          row,
+          tokens: new Set(words(String(row.text ?? ''))),
+          flatText: flat(String(row.text ?? '')),
+        }))
+        for (const hit of ranked) {
+          if (shown.length >= topN) break
+          if (shown.some((s) => same(s.row, hit.row) || isNearDuplicate(s, hit))) continue
+          shown.push({ row: hit.row, tokens: hit.tokens, flatText: hit.flatText })
+        }
         if (shown.length === 0) return ''
         // Unprompted — no word pointing at the past — only a strong match is worth the interruption.
         // It used to need a trigger word, so "did anyone say X?" found nothing. (The model chooses only for a message

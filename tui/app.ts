@@ -994,8 +994,8 @@ export class App {
       // A final newline ends the last line: it is not another line in the box, nor in what is sent.
       const text = kept.replace(/\r\n?/g, '\n').replace(/\n$/, '')
       if (cut) this.showToast(t().pasteCut(MAX_PASTE_CHARS.toLocaleString('en-US')))
-      // Over a list with nothing typed, a paste is typed into its filter, as keys are.
-      if (this.picker !== null && this.question === null && this.editor.text === '') { this.picker.type(text.replace(/\s+/g, ' ')); this.terminal.requestRender(true); return }
+      // Over a list with nothing typed (or a modal picker like Command Palette), a paste filters the list.
+      if (this.picker !== null && this.question === null && (this.editor.text === '' || this.picker.spec.modal === true)) { this.picker.type(text.replace(/\s+/g, ' ')); this.terminal.requestRender(true); return }
       this.search = null
       this.find = null
       this.shortcuts = false
@@ -1046,6 +1046,7 @@ export class App {
     if (key.ctrl && key.name === 'char' && key.ch === 'r' && this.view.kind === 'main' && this.question === null && this.picker === null) { this.startSearch(); return }
     if (key.ctrl && key.name === 'char' && key.ch === 'f' && this.question === null && this.picker === null) { this.startFind(); return }
     if (key.ctrl && key.name === 'char' && key.ch === 'y' && this.question === null && this.picker === null) { this.copyLastAnswer(); return }
+    if (key.ctrl && key.name === 'char' && key.ch === 'p' && this.view.kind === 'main' && this.question === null && this.picker === null) { this.openCommandPalette(); return }
     if (this.completion !== null && this.onCompletionKey(key)) return
     if (key.ctrl && key.name === 'char') {
       switch (key.ch) {
@@ -1058,7 +1059,10 @@ export class App {
         case 'a': this.editor.home(); break
         case 'e': this.editor.end(); break
         case 'u': this.editor.killLine(); break
-        case 'k': this.editor.killToEnd(); break
+        case 'k':
+          if (this.editor.text === '' && this.view.kind === 'main' && this.question === null && this.picker === null) { this.openCommandPalette(); return }
+          this.editor.killToEnd()
+          break
         case 'w': this.editor.killWord(); break
         case 'z': this.suspend(); return
         case 'l': this.terminal.invalidate(); break
@@ -1107,6 +1111,7 @@ export class App {
       case 'home': if (key.ctrl) this.pane.toTop(); else this.editor.home(); break
       case 'end': if (key.ctrl) this.pane.toBottom(); else this.editor.end(); break
       case 'up':
+        if (key.alt) { this.pane.scroll(-3); break }
         // The messages waiting here come back to an empty box once the gateway has withdrawn them (withdrawn);
         // the turn goes on. Not while a question, a list or a choice has the keys.
         if (this.editor.text === '' && this.pending.length > 0 && this.view.kind === 'main' && this.question === null && this.picker === null && this.choice === null) {
@@ -1116,7 +1121,10 @@ export class App {
         }
         this.editor.up(width)
         break
-      case 'down': this.editor.down(width); break
+      case 'down':
+        if (key.alt) { this.pane.scroll(3); break }
+        this.editor.down(width)
+        break
       // Half a screen, as Claude Code's fullscreen goes: what was at the edge stays in view.
       case 'pageup': this.pane.scroll(-Math.max(1, Math.floor(this.geometry.transcriptHeight / 2))); break
       case 'pagedown': this.pane.scroll(Math.max(1, Math.floor(this.geometry.transcriptHeight / 2))); break
@@ -1260,8 +1268,8 @@ export class App {
   private onPickerKey(key: KeyEvent): boolean {
     const p = this.picker!
     // Opened over text being typed (it opens when the gateway answers): every key but esc is the text's,
-    // until the box is empty again.
-    if (this.editor.text !== '') {
+    // until the box is empty again — unless this picker is modal (Command Palette), which keeps the draft safe.
+    if (this.editor.text !== '' && p.spec.modal !== true) {
       if (key.name === 'escape' && !key.ctrl) { this.closePicker(); return true }
       return false
     }
@@ -1322,6 +1330,32 @@ export class App {
   private unchipped(text: string): string {
     for (const [chip, pasted] of this.pastes) text = text.split(chip).join(pasted)
     return text
+  }
+
+  /** Open the fuzzy-searchable command palette over all registered slash commands (`Ctrl+P`, or `Ctrl+K` on empty box). */
+  openCommandPalette(): void {
+    const list = typeof this.o.commands === 'function' ? this.o.commands() : this.o.commands ?? []
+    if (list.length === 0) return
+    this.openPicker({
+      title: t().commandPalette,
+      modal: true,
+      rows: list.map((cmd) => ({
+        label: `/${cmd.name}${cmd.usage ? ` ${cmd.usage}` : ''}`,
+        detail: cmd.hint,
+      })),
+      onPick: (i) => {
+        const cmd = list[i]
+        if (cmd === undefined) return
+        if (cmd.args) {
+          this.editor.set(`/${cmd.name} `)
+          this.focus = 'editor'
+          this.refreshCompletion()
+          this.terminal.requestRender(true)
+        } else {
+          this.o.intercept?.(`/${cmd.name}`)
+        }
+      },
+    })
   }
 
   private startFind(): void {
@@ -1695,8 +1729,9 @@ export class App {
     const shortcutLines = this.shortcuts ? this.shortcutLines(cols, rows - (headerRows + stripRows) - 1 - (pendingRows + 1 + 1 + panelShown + 1)) : []
     // A choice on screen (a picker, a question's options, an approval) takes the input box's place while
     // nothing is typed, as in Claude Code: one keystroke of text brings the box back.
-    const boxHidden = this.editor.text === '' && this.search === null
-      && ((this.picker !== null && this.question === null) || (this.question !== null && !this.question.typing) || (this.choice !== null && this.question === null) || this.shortcuts)
+    const boxHidden = (this.picker !== null && this.question === null && this.picker.spec.modal === true)
+      || (this.editor.text === '' && this.search === null
+        && ((this.picker !== null && this.question === null) || (this.question !== null && !this.question.typing) || (this.choice !== null && this.question === null) || this.shortcuts))
     const boxRows = boxHidden ? 0 : editorRows + 2
     let fixedBelow = pendingRows + 1 /* divider */ + 1 /* status */ + panelShown + choiceRows + completionLines.length + shortcutLines.length + boxRows + 1 /* hint */
     // An approval on a short pane, within what is left after a row of transcript: its title gives way first (the
@@ -1900,7 +1935,15 @@ export class App {
         }
       }
       screen.put(0, editorTop + 1 + editorRows, `╰${'─'.repeat(Math.max(0, cols - 2))}╯`, boxBorder)
-      if (below > 0) { const tag = ` ${t().moreBelow(below)} `; if (cols >= stringWidth(tag) + 6) screen.put(cols - 2 - stringWidth(tag), editorTop + 1 + editorRows, tag, s(theme.muted)) }
+      if (below > 0) {
+        const tag = ` ${t().moreBelow(below)} `
+        if (cols >= stringWidth(tag) + 6) screen.put(cols - 2 - stringWidth(tag), editorTop + 1 + editorRows, tag, s(theme.muted))
+      } else if (this.search === null && (editor.rows.length >= 2 || this.editor.text.length >= 200)) {
+        const lineCount = this.editor.text.split('\n').length
+        const charCount = [...this.editor.text].length
+        const tag = t().draftBadge(lineCount, charCount)
+        if (cols >= stringWidth(tag) + 12) screen.put(cols - 2 - stringWidth(tag), editorTop + 1 + editorRows, tag, s(theme.dim))
+      }
       // A placeholder in the empty box, when it is for a message: not a search's, not a question's answer.
       if (this.editor.text === '' && this.focus === 'editor' && this.view.kind === 'main' && this.search === null && this.question === null) screen.put(4, editorTop + 1, t().placeholder, s(theme.dim), 2 + inner)
       screen.cursor = this.focus === 'editor' ? { x: 4 + editor.cursor.x, y: editorTop + 1 + (editor.cursor.y - first) } : null
@@ -1913,7 +1956,7 @@ export class App {
       // A list longer than its rows says where the highlight is.
       : this.completion !== null ? t().hints.completion(this.completion.items.length > COMPLETION_MAX_ROWS ? this.completion.index + 1 : 0, this.completion.items.length)
       : this.shortcuts ? t().hints.shortcuts
-      : this.picker !== null && this.question === null && this.editor.text === '' ? t().hints.picker(this.picker.hasEfforts)
+      : this.picker !== null && this.question === null && (this.editor.text === '' || this.picker.spec.modal === true) ? t().hints.picker(this.picker.hasEfforts)
       : this.choice !== null && this.question === null && this.editor.text === '' ? t().hints.choice(this.choice.options.length, noOption(this.choice) !== -1)
       : this.question?.typing ? t().hints.typing
       : this.question !== null ? t().hints.question(this.question.current?.multiSelect === true, this.questionFolded ? this.questionWhole === `${this.question.id}:${this.question.index}` ? 'less' : 'more' : null)

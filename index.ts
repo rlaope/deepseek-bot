@@ -59,7 +59,7 @@ import { createCompositeTransport } from './transports/composite.js'
 import { safeFileName } from './transports/attachments.js'
 import { classifyAnswer, MARKS_MODES, NOT_ADDRESSED, OWN_MARKER, REACTIONS, saysNothing } from './shared/markers.js'
 import { atomicWriteFileSync, createStateStore } from './core/state.js'
-import { forgetMemory, inspectMemory, pruneExpiredNotes } from './core/memory.js'
+import { forgetMemory, inspectMemory, pruneExpiredNotes, rememberMemory, searchNotes } from './core/memory.js'
 import {
   allowlistHost, CREDENTIAL_FILES, evaluateAskTool, evaluateDestructiveCommand, evaluateEnvFileWrite,
   evaluateFetch, evaluateReadScope, readRootsFor,
@@ -74,7 +74,7 @@ import { LANGUAGES, languageOf } from './i18n.js'
 import { defaultWords, messages } from './messages.js'
 import { markInstructionRoot, mkdirInside, resolvesInside, writeInside } from './safeWrite.js'
 import { createUsageTracker, emptyUsageStore } from './usage.js'
-import { createRecallContext, recallIndexPath } from './recallContext.js'
+import { createRecallContext, recallIndexPath, recallStats } from './recallContext.js'
 import { analyzeNotes } from './notes.js'
 import { guardFetchedText } from './injection.js'
 import { createResolver, isMetadataHost, requestHost, startPolicyProxy, type PolicyProxy } from './netPolicy.js'
@@ -2624,6 +2624,10 @@ export function apply(ctx, config) {
         personaFile: cfg.personaFile, userFile: cfg.userFile, factsFile: cfg.factsFile,
         maxPersonaChars: cfg.maxPersonaChars, maxUserChars: cfg.maxUserChars, maxFactsChars: cfg.maxFactsChars,
       })
+      const rStats = recallStats(recallIndexPath(home))
+      const healthNotes: string[] = []
+      if (report.duplicateFacts > 0) healthNotes.push(`${report.duplicateFacts} duplicate line(s) in ${cfg.factsFile}`)
+      if (report.undatedFacts > 0) healthNotes.push(`${report.undatedFacts} undated line(s)`)
       const lines = [
         `workspace: ${report.home}`,
         ...report.core.map((f) => {
@@ -2634,11 +2638,21 @@ export function apply(ctx, config) {
         ...(report.notes.length === 0
           ? ['  memory/*.md    (none)']
           : report.notes.map((f) => `  ${f.name.padEnd(14)} ${f.chars} chars · ${f.lines} lines`)),
+        `recall index: ${rStats.rows} passage(s)${rStats.tombstones > 0 ? ` · ${rStats.tombstones} forgotten` : ''}`,
+        ...(healthNotes.length > 0 ? [`hygiene: ${healthNotes.join(' · ')}`] : []),
       ]
       return lines.join('\n')
     },
+    rememberMemory: async (key: string, fact: string) => {
+      const home = await cwdFor(key)
+      const r = rememberMemory(home, fact, { factsFile: cfg.factsFile, maxFactsChars: cfg.maxFactsChars })
+      if (!r.ok) return `could not remember: ${r.error ?? 'write failed'}`
+      if (r.duplicate) return `already in ${r.file}: ${r.line}`
+      return `saved to ${r.file}: ${r.line}${r.overBudget ? ' (OVER budget — consider tidying)' : ''}`
+    },
     searchRecall: async (key: string, query: string) => {
       const home = await cwdFor(key)
+      const noteHits = searchNotes(home, query, { limit: 4, userFile: cfg.userFile, factsFile: cfg.factsFile })
       const rc = createRecallContext({
         indexPath: recallIndexPath(home),
         channel: LOCAL_CHANNEL,
@@ -2648,8 +2662,18 @@ export function apply(ctx, config) {
         },
       })
       const hits = rc.search(query, 8)
-      if (hits.length === 0) return `no recall matches for "${query}" in this workspace`
-      return hits.map((h, i) => `${i + 1}. [${h.ts || '?'} · ${h.role}] ${h.text}`).join('\n')
+      if (noteHits.length === 0 && hits.length === 0) return `no matches for "${query}" in notes or recall`
+      const out: string[] = []
+      if (noteHits.length > 0) {
+        out.push('[notes]')
+        for (let i = 0; i < noteHits.length; i++) out.push(`${i + 1}. [${noteHits[i].file}] ${noteHits[i].line}`)
+      }
+      if (hits.length > 0) {
+        if (out.length > 0) out.push('')
+        if (noteHits.length > 0) out.push('[past sessions]')
+        for (let i = 0; i < hits.length; i++) out.push(`${i + 1}. [${hits[i].ts || '?'} · ${hits[i].role}] ${hits[i].text}`)
+      }
+      return out.join('\n')
     },
     forgetMemory: async (key: string, query: string) => {
       const home = await cwdFor(key)
@@ -2689,11 +2713,29 @@ export function apply(ctx, config) {
         } catch { /* ignore */ }
       }
       if (entries.length === 0) return 'no watches configured (host ~/.dsh/watches.json or <workspace>/watches/*.json)'
+      const alertsFile = process.env.DEEPBOT_WATCH_ALERTS_LOG ?? join(stateDir, 'watch-alerts.jsonl')
+      const alertCounts = new Map<string, number>()
+      if (existsSync(alertsFile)) {
+        try {
+          const st = lstatSync(alertsFile)
+          if (st.isFile() && st.size <= 512 * 1024) {
+            for (const line of readFileSync(alertsFile, 'utf8').split('\n')) {
+              if (line.trim() === '') continue
+              try {
+                const row = JSON.parse(line)
+                if (typeof row?.watchId === 'string') alertCounts.set(row.watchId, (alertCounts.get(row.watchId) ?? 0) + 1)
+              } catch { /* skip malformed ledger line */ }
+            }
+          }
+        } catch { /* best effort */ }
+      }
       return entries.map((w) => {
         const st = watchState[w.id]
         const last = st?.lastRunAt ? `last run ${new Date(st.lastRunAt).toISOString().slice(0, 16).replace('T', ' ')}` : 'never run'
+        const alerts = alertCounts.get(w.id) ?? 0
+        const alertTag = alerts > 0 ? ` · ${alerts} alert${alerts === 1 ? '' : 's'}` : ''
         const err = st?.lastError ? ` · err` : ''
-        return `- ${w.id} (${w.source}, ${w.mode}, every ${w.interval}s → ${w.channel}) · ${last}${err}`
+        return `- ${w.id} (${w.source}, ${w.mode}, every ${w.interval}s → ${w.channel}) · ${last}${alertTag}${err}`
       }).join('\n')
     },
     gatewayStatus: () => {
@@ -3019,6 +3061,29 @@ export function apply(ctx, config) {
       log(`usage requested in ${key}`)
       await transport.post({ channel, threadTs }, usageTracker.summary(key, say))
       return
+    }
+
+    // Remember command (explicit colon syntax only so ordinary messages are never hijacked):
+    // pins a dated fact directly into MEMORY.md without spending a model turn.
+    if (!quiet) {
+      const trimmed = prompt.trim()
+      const rem = /^(?:remember|기억해줘|기억해|메모해줘|记住)\s*[:：]\s*(.*)$/is.exec(trimmed)
+      if (rem !== null) {
+        const fact = rem[1].trim()
+        if (fact.length < 2) {
+          await transport.post({ channel, threadTs }, say.nothingToRemember)
+          return
+        }
+        const home = await cwdFor(key)
+        const outcome = rememberMemory(home, fact, { factsFile: cfg.factsFile, maxFactsChars: cfg.maxFactsChars })
+        log(`remember in ${key}: ok=${outcome.ok} dup=${outcome.duplicate} file=${outcome.file}`)
+        if (!outcome.ok) {
+          await transport.post({ channel, threadTs }, say.runFailed(withoutHome(outcome.error ?? 'write failed').slice(0, 300)))
+        } else {
+          await transport.post({ channel, threadTs }, outcome.duplicate ? say.alreadyRemembered(outcome.file) : say.remembered(outcome.file, outcome.overBudget))
+        }
+        return
+      }
     }
 
     // Forget command: remove matching lines from mutable notes and tombstone matching recall passages.

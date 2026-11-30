@@ -40,6 +40,7 @@ export type ClientFrame =
   | { type: 'sessions' }
   | { type: 'history' }
   | { type: 'memory' }
+  | { type: 'remember'; fact: string }
   | { type: 'recall'; query: string }
   | { type: 'forget'; query: string }
   | { type: 'watches' }

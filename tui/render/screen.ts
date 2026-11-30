@@ -45,9 +45,23 @@ export class Screen {
    * Returns the column after the last cell written.
    */
   put(x: number, y: number, text: string, style = '', maxX = this.cols, link?: string): number {
-    if (y < 0 || y >= this.rows) return x
+    if (y < 0 || y >= this.rows || text.length === 0) return x
     const limit = Math.min(maxX, this.cols)
     let col = x
+    // Printable ASCII fast path: every character is width 1 with no combining marks, skipping
+    // Intl.Segmenter allocation and graphemeWidth regex checks across hot chrome/code/English runs.
+    if (/^[\x20-\x7e]+$/.test(text)) {
+      const rowOffset = y * this.cols
+      for (let i = 0; i < text.length; i++) {
+        if (col >= limit) break
+        if (col >= 0) {
+          this.release(y, col)
+          this.cells[rowOffset + col] = link === undefined ? { ch: text[i], style } : { ch: text[i], style, link }
+        }
+        col++
+      }
+      return col
+    }
     for (const g of graphemes(text)) {
       const w = graphemeWidth(g)
       if (w === 0) continue

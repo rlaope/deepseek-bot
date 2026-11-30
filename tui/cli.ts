@@ -163,7 +163,7 @@ export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
 }
 
 /** The /commands the terminal handles itself. Anything else — "/Users/me/x" included — is sent as text. */
-export const COMMANDS = ['new', 'sessions', 'resume', 'tenant', 'interview', 'memory', 'recall', 'forget', 'watches', 'status', 'export', 'attach', 'theme', 'compact', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
+export const COMMANDS = ['new', 'sessions', 'resume', 'tenant', 'interview', 'memory', 'remember', 'recall', 'forget', 'watches', 'status', 'export', 'attach', 'theme', 'compact', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
 export type CommandName = (typeof COMMANDS)[number]
 
 export function parseCommand(text: string): { name: CommandName; args: string } | null {
@@ -175,7 +175,7 @@ export function parseCommand(text: string): { name: CommandName; args: string } 
 /** Which commands need an argument. /tenant, /model and /theme take one they can do without: chosen from the list, they run. */
 const TAKES_ARGS: Record<CommandName, boolean> = {
   new: false, sessions: false, resume: true, tenant: false, interview: true,
-  memory: false, recall: true, forget: true, watches: false, status: false, export: false, attach: true,
+  memory: false, remember: true, recall: true, forget: true, watches: false, status: false, export: false, attach: true,
   theme: false, compact: false, copy: false,
   usage: false, clear: false, help: false, quit: false, exit: false, model: false,
 }
@@ -332,6 +332,10 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           break
         case 'memory':
           send({ type: 'memory' })
+          break
+        case 'remember':
+          if (args.length < 2) { app.notice(t().rememberUsage, 'error'); break }
+          send({ type: 'remember', fact: args })
           break
         case 'recall':
           if (args === '') { app.notice(t().recallUsage, 'error'); break }

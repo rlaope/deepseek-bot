@@ -8,7 +8,8 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { resolvesInside, writeInside } from '../safeWrite.js'
-import { recallTombstonePath } from '../recallContext.js'
+import { recallTombstonePath, stem, words } from '../recallContext.js'
+import { analyzeNotes } from '../notes.js'
 
 export interface MemoryFileReport {
   name: string
@@ -24,6 +25,10 @@ export interface MemoryInspection {
   core: MemoryFileReport[]
   notes: MemoryFileReport[]
   totalChars: number
+  /** Duplicate lines detected in the main facts file (`MEMORY.md`) via `analyzeNotes()`. */
+  duplicateFacts: number
+  /** Undated bullet lines in `MEMORY.md` (helpful when `memoryRetentionDays` or hygiene matters). */
+  undatedFacts: number
 }
 
 export function inspectMemory(
@@ -63,7 +68,132 @@ export function inspectMemory(
     } catch { /* unreadable notes dir */ }
   }
   const totalChars = [...core, ...notes].reduce((sum, item) => sum + item.chars, 0)
-  return { home, core, notes, totalChars }
+  let duplicateFacts = 0
+  let undatedFacts = 0
+  const factsPath = join(home, budgets.factsFile ?? 'MEMORY.md')
+  if (existsSync(factsPath)) {
+    try {
+      if (lstatSync(factsPath).isFile() && resolvesInside(home, factsPath)) {
+        const factsText = readFileSync(factsPath, 'utf8')
+        duplicateFacts = analyzeNotes(factsText, { budgetChars: budgets.maxFactsChars ?? 4000 }).duplicates.length
+        for (const line of factsText.split('\n')) {
+          const s = line.trim()
+          if (s.startsWith('- ') && !/\b20\d{2}-\d{2}-\d{2}\b/.test(s)) undatedFacts++
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  return { home, core, notes, totalChars, duplicateFacts, undatedFacts }
+}
+
+export interface RememberResult {
+  ok: boolean
+  duplicate: boolean
+  file: string
+  line: string
+  overBudget: boolean
+  error?: string
+}
+
+/**
+ * Pin a dated fact line into `MEMORY.md` (via symlink-safe `writeInside`), deduplicating against
+ * existing lines (ignoring leading date stamps and whitespace) so repeated pins never bloat memory.
+ */
+export function rememberMemory(
+  home: string,
+  fact: string,
+  opts: { factsFile?: string; maxFactsChars?: number; now?: number } = {},
+): RememberResult {
+  const file = opts.factsFile ?? 'MEMORY.md'
+  const clean = fact.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 400)
+  if (clean.length < 2) {
+    return { ok: false, duplicate: false, file, line: '', overBudget: false, error: 'fact must be at least 2 characters' }
+  }
+  const full = join(home, file)
+  if (lstatSync(full, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+    return { ok: false, duplicate: false, file, line: '', overBudget: false, error: 'refusing to write symlink' }
+  }
+  let existing = ''
+  if (existsSync(full)) {
+    try {
+      if (!lstatSync(full).isFile() || !resolvesInside(home, full)) {
+        return { ok: false, duplicate: false, file, line: '', overBudget: false, error: 'facts file is not a regular file inside workspace' }
+      }
+      existing = readFileSync(full, 'utf8')
+    } catch (e: any) {
+      return { ok: false, duplicate: false, file, line: '', overBudget: false, error: String(e?.message ?? e) }
+    }
+  }
+  const stripMeta = (line: string) => line.trim().replace(/^-\s*/, '').replace(/^\[?20\d{2}-\d{2}-\d{2}\]?\s*[-:]?\s*/, '').replace(/\s+/g, ' ').toLowerCase()
+  const needle = stripMeta(clean)
+  if (needle.length < 2) {
+    return { ok: false, duplicate: false, file, line: '', overBudget: false, error: 'fact must contain at least 2 characters beyond a date stamp' }
+  }
+  for (const line of existing.split('\n')) {
+    const s = line.trim()
+    if (s === '' || s.startsWith('#') || s.startsWith('<!--')) continue
+    if (stripMeta(line) === needle) {
+      return { ok: true, duplicate: true, file, line: s, overBudget: existing.length > (opts.maxFactsChars ?? 4000) }
+    }
+  }
+  const date = new Date(opts.now ?? Date.now()).toISOString().slice(0, 10)
+  const entry = `- ${date} ${clean}`
+  const base = existing.trim() === '' ? '# Memory\n' : existing.endsWith('\n') ? existing : `${existing}\n`
+  const next = `${base}${entry}\n`
+  try {
+    writeInside(home, full, next)
+    return { ok: true, duplicate: false, file, line: entry, overBudget: next.length > (opts.maxFactsChars ?? 4000) }
+  } catch (e: any) {
+    return { ok: false, duplicate: false, file, line: entry, overBudget: false, error: String(e?.message ?? e) }
+  }
+}
+
+export interface NoteHit {
+  file: string
+  line: string
+  score: number
+}
+
+/**
+ * Search mutable semantic memory files (`USER.md`, `MEMORY.md`, `memory/*.md`) for matching fact
+ * lines so `/recall <query>` surfaces both pinned notes and episodic past sessions together.
+ */
+export function searchNotes(
+  home: string,
+  query: string,
+  opts: { limit?: number; userFile?: string; factsFile?: string } = {},
+): NoteHit[] {
+  const terms = [...new Set(words(query).map(stem))]
+  if (terms.length === 0) return []
+  const targets: string[] = [opts.userFile ?? 'USER.md', opts.factsFile ?? 'MEMORY.md']
+  const notesDir = join(home, 'memory')
+  if (existsSync(notesDir)) {
+    try {
+      for (const entry of readdirSync(notesDir).sort()) {
+        if (entry.endsWith('.md')) targets.push(join('memory', entry))
+      }
+    } catch { /* ignore */ }
+  }
+  const hits: NoteHit[] = []
+  const needle = query.trim().toLowerCase()
+  for (const rel of targets) {
+    const full = join(home, rel)
+    if (!existsSync(full)) continue
+    try {
+      if (!lstatSync(full).isFile() || !resolvesInside(home, full)) continue
+      const text = readFileSync(full, 'utf8')
+      for (const raw of text.split('\n')) {
+        const s = raw.trim()
+        if (s === '' || s.startsWith('#') || s.startsWith('<!--')) continue
+        const low = s.toLowerCase()
+        const matched = terms.filter((w) => low.includes(w)).length
+        if (matched === 0) continue
+        const phraseBonus = needle.length >= 3 && low.includes(needle) ? 0.5 : 0
+        hits.push({ file: rel, line: s.replace(/^-\s*/, '').slice(0, 220), score: matched + phraseBonus })
+      }
+    } catch { /* skip unreadable note */ }
+  }
+  return hits.sort((a, b) => b.score - a.score).slice(0, Math.max(1, opts.limit ?? 5))
 }
 
 export interface ForgetResult {
