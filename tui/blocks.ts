@@ -482,6 +482,10 @@ export function infoCardBlock(title: string, body: string, kind: NoticeKind, mod
             { text: hit[3], style: textStyle },
           ]
         }
+        // Section header inside a card: "[notes]", "[past sessions]"
+        if (/^\[[a-z0-9 _-]{2,28}\]$/i.test(raw.trim())) return [{ text: raw.trim(), style: titleStyle }]
+        // Hygiene / warning row: "hygiene: ..."
+        if (/^hygiene:/i.test(raw)) return [{ text: raw, style: warnStyle }]
         // Status / health lines with connected: yes/no or down/err
         if (/connected:\s*no\b|down\s*\(|·\s*err\b|OVER \+/i.test(raw)) return [{ text: raw, style: dangerStyle }]
         if (/connected:\s*yes\b|:\s*up\b/.test(raw)) return [{ text: raw, style: okStyle }]

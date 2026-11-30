@@ -86,7 +86,9 @@ interface LocalHost {
   conversationHistory?: (channel: string, conversation: string) => Promise<Array<{ role: 'user' | 'assistant'; text: string }>>
   /** TUI `/memory`: formatted summary of persona & memory file budgets. */
   inspectMemory?: (key: string) => Promise<string>
-  /** TUI `/recall <query>`: formatted search hits from this workspace's recall index. */
+  /** TUI `/remember <fact>`: pin a dated fact line into `MEMORY.md`. */
+  rememberMemory?: (key: string, fact: string) => Promise<string>
+  /** TUI `/recall <query>`: formatted search hits from notes + workspace recall index. */
   searchRecall?: (key: string, query: string) => Promise<string>
   /** TUI `/forget <phrase>`: forget matching notes & recall passages. */
   forgetMemory?: (key: string, query: string) => Promise<string>
@@ -470,6 +472,14 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
         const key = `${LOCAL_CHANNEL}:${client.conversation}`
         const body = await (host.inspectMemory?.(key) ?? Promise.resolve('memory inspection unavailable')).catch((e) => String((e as Error)?.message ?? e))
         send(client, { type: 'info', title: 'memory', body, kind: 'info' })
+        return
+      }
+      case 'remember': {
+        if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
+        if (typeof frame.fact !== 'string' || frame.fact.trim().length < 2) return refuse(client, 'bad-frame', 'remember needs at least 2 characters')
+        const key = `${LOCAL_CHANNEL}:${client.conversation}`
+        const body = await (host.rememberMemory?.(key, frame.fact.trim()) ?? Promise.resolve('remember unavailable')).catch((e) => String((e as Error)?.message ?? e))
+        send(client, { type: 'info', title: 'remember', body, kind: 'ok' })
         return
       }
       case 'recall': {
