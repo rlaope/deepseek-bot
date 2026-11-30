@@ -67,11 +67,10 @@ dsh
 
 **Just type `dsh`, and the agent remembers.**
 
-A real session: it reads a file, saves a fact, recalls it in a new conversation, and asks before deleting.<br>
-<sub>Recorded on the optional OpenGateway route; DeepSeek's own API is the default.</sub>
+Live `dsh` TUI output: editing a file with inline diffs, inspecting `/memory` budgets, checking cache hit ratio in `/stats`, and filtering pinned `/sessions`.
 
 <p align="center">
-  <img src="docs/dsh-demo.gif" alt="dsh: the agent reads todo.md, saves 'I only deploy on Thursdays' to USER.md, recalls it after /new, and asks before rm; the answer is Deny" width="900">
+  <img src="docs/dsh-demo.gif" alt="dsh terminal UI showing live file edit diffs, /memory budgets, /stats cache-hit dashboard, and /sessions picker with pinned conversations, framed with pixel-art DeepSeek whale mascots" width="900">
 </p>
 
 > [!TIP]
