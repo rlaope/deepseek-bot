@@ -36,6 +36,12 @@ the caveat about version numbers is at the bottom.
   - `recall/deepbot-recall.ts` filters `[quiet]`, `[SILENT]`, and `NO_REPLY` control messages out of the index.
   - Persisted active background jobs (`state.backgroundJobs` → `state.restartLostJobs`) so restarts (including graceful
     unloads) notify conversations whose background jobs were interrupted; woken-turn token usage is recorded on release.
+- **Session pinning, pre-filtered `/sessions`, standalone HTML export, `dsh gateway env` & `core/answer.ts` (v0.9)**:
+  - Added `/pin [on|off]` persisted in `state.pinned` (`core/state.ts`, `tui/protocol.ts`, `transports/local.ts`, `index.ts`, `tui/cli.ts`), sorting pinned conversations first in `/sessions` with a `★` marker and pruning expired entries cleanly.
+  - Added `/sessions [query]` pre-filtered session search (`PickerSpec.initialQuery` in `tui/picker.ts`).
+  - Added `/export --html [file]` (`renderTranscriptHtml` / `exportTranscriptHtml` in `tui/transcript-tools.ts`): standalone dark/light responsive HTML export with full HTML escaping, `http(s)`-only link sanitization, symlink/directory refusal, and `writeInside` workspace confinement.
+  - Added `dsh gateway env [check] [--profile <name>] [--json]` (`service/gateway.ts`) to audit platform, model, and MCP credential sources, token format validity, app-store shadowing, and `.env` `0o600` permissions without ever printing secret values.
+  - Extracted pure turn-delivery planning (`planTurnDelivery`) and an anchored sliding-window rate limiter (`createAnchoredRateLimiter`) into `core/answer.ts`, fixing the calendar-minute boundary double-burst bug in `commandNetwork` refusal logging.
 - **Opt-in DM pairing, visual `/stats`, `/memory edit` & ingress gate extraction (v0.8)**:
   - Added opt-in DM pairing codes (`pairing: true`, off by default) via `core/pairing.ts` and `dsh gateway pair [list | approve <CODE> | reject <CODE>]` (`service/gateway.ts`): unambiguous 6-character codes with 15-minute expiry, per-(platform, user) deduplication (one reply per TTL, no spam), 50-entry queue cap, symlink-safe atomic `0o600` persistence, and profile-safe approval that never consumes a code on profile write failure.
   - Added `/stats` visual token & cache-efficiency dashboard (`usage.ts` `dashboard()`, `tui/protocol.ts`, `transports/local.ts`, `tui/cli.ts`) displaying `[overall]`, `[this conversation]`, and `[top conversations]` with `▰▱` cache-hit and share meters and `/rename` custom titles.

@@ -23,6 +23,8 @@ export interface PickerRow {
 export interface PickerSpec {
   title: string
   rows: PickerRow[]
+  /** Optional initial filter query applied immediately when the picker opens (e.g. `/sessions <keyword>`). */
+  initialQuery?: string
   /** When true (e.g. Command Palette), picker owns keyboard/paste even if the editor already holds draft text. */
   modal?: boolean
   /** The row picked, with the effort chosen for it (null: none, the model's default). */
@@ -43,6 +45,10 @@ export class Picker {
     this.cursor = Math.max(0, spec.rows.findIndex((r) => r.current === true))
     this.efforts = spec.rows.map((r) => (r.effort != null && (r.efforts ?? []).includes(r.effort) ? r.effort : null))
     this.matches = spec.rows.map((_, i) => i)
+    if (typeof spec.initialQuery === 'string' && spec.initialQuery.trim() !== '') {
+      this.query = spec.initialQuery.trim()
+      this.refilter()
+    }
   }
 
   /** The rows shown, by their index in the list. */

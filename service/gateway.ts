@@ -41,7 +41,7 @@ import { approvePairing, isValidPairingUser, listPairing, PAIRING_CODE_RE, pairi
 
 export { envSet, envValue, mergeIds, parseIds, readProfile, storeRefs, writeProfile, type DeepbotLists }
 
-export const GATEWAY_COMMANDS = new Set(['setup', 'remove', 'start', 'stop', 'restart', 'status', 'manifest', 'mcp', 'doctor', 'logs', 'pair'])
+export const GATEWAY_COMMANDS = new Set(['setup', 'remove', 'start', 'stop', 'restart', 'status', 'manifest', 'mcp', 'doctor', 'logs', 'pair', 'env'])
 const GATEWAY_LABEL = 'ai.deepbot.gateway'
 const HEALTH_LABEL = 'ai.deepbot.health'
 const PLUTIL = '/usr/bin/plutil'
@@ -388,6 +388,7 @@ const ALLOWED: Record<string, string[]> = {
   doctor: ['--profile', '--fix', '--json'],
   logs: ['--errors', '--watch', '--recall', '--health', '-n', '--lines'],
   pair: ['--profile', '--no-restart'],
+  env: ['--profile', '--json'],
   manifest: [],
   mcp: ['--profile', '--no-restart', '--env', '--url', '--bearer', '--ask', '--no-ask'],
 }
@@ -433,6 +434,7 @@ const GATEWAY_USAGE = `dsh gateway — connect the bot to a messenger, and run i
   dsh gateway doctor [--fix] [--json] [--profile <name>]
   dsh gateway logs [--errors] [--watch|--recall|--health] [-n <lines>]
   dsh gateway pair [list | approve <CODE> | reject <CODE>] [--profile <name>] [--no-restart]
+  dsh gateway env [check] [--profile <name>] [--json]
   dsh gateway manifest slack
   dsh gateway mcp add <name> [--env NAME[=value]]... [--ask <tool>]... [--no-ask] [--profile <name>] [--no-restart] -- <command> [args...]
   dsh gateway mcp add <name> --url <url> [--bearer NAME] [--ask <tool>]... [--no-ask] [--profile <name>] [--no-restart]
@@ -1059,6 +1061,102 @@ async function pair(io: GatewayIO, p: Paths, o: Options): Promise<number> {
   return 2
 }
 
+interface EnvAuditItem {
+  key: string
+  group: 'platform' | 'model' | 'mcp'
+  required: boolean
+  source: 'process.env' | 'app-store' | 'env-file' | 'missing'
+  shadowed: boolean
+  formatOk: boolean | null
+  note?: string
+}
+
+function envCheck(io: GatewayIO, p: Paths, o: Options): number {
+  const sub = o.positional[0] ?? 'check'
+  if (sub !== 'check') {
+    io.err(`env: unknown subcommand ${sub} (use: dsh gateway env [check] [--profile <name>] [--json])`)
+    return 2
+  }
+  const profile = loadProfile(io, p, o.profile)
+  if ('error' in profile) { io.err(profile.error); return profile.code }
+
+  const envText = readText(p.env)
+  const held = new Set(storeRefs(readText(p.store)))
+  const warnings: string[] = []
+  if (process.platform !== 'win32' && existsSync(p.env)) {
+    try {
+      const mode = statSync(p.env).mode & 0o777
+      if ((mode & 0o077) !== 0) {
+        warnings.push(`${tilde(io, p.env)} is mode ${mode.toString(8)} (should be 600 — chmod 600 ${tilde(io, p.env)})`)
+      }
+    } catch { /* ignore */ }
+  }
+
+  const items: EnvAuditItem[] = []
+  const seenKeys = new Set<string>()
+  const inspectKey = (key: string, group: EnvAuditItem['group'], required: boolean, shape?: RegExp, expect?: string) => {
+    if (seenKeys.has(key)) return
+    seenKeys.add(key)
+    const fromProc = typeof io.env[key] === 'string' && io.env[key].trim() !== '' ? io.env[key].trim() : null
+    const fromStore = held.has(key)
+    const fromFileRaw = envValue(envText, key)
+    const fromFile = typeof fromFileRaw === 'string' && fromFileRaw.trim() !== '' ? fromFileRaw.trim() : null
+    const source: EnvAuditItem['source'] = fromProc !== null ? 'process.env'
+      : fromStore ? 'app-store'
+      : fromFile !== null ? 'env-file'
+      : 'missing'
+    const shadowed = fromStore && fromFile !== null
+    const rawVal = fromProc ?? (fromStore ? null : fromFile)
+    let formatOk: boolean | null = null
+    let note: string | undefined
+    if (shape !== undefined && rawVal !== null) {
+      formatOk = shape.test(rawVal)
+      if (!formatOk) note = `unexpected format (expected ${expect ?? 'valid token'})`
+    } else if (shadowed) {
+      note = `present in ${tilde(io, p.env)} but shadowed by ${tilde(io, p.store)}`
+    }
+    items.push({ key, group, required, source, shadowed, formatOk, ...(note !== undefined ? { note } : {}) })
+  }
+
+  for (const plat of profile.lists.platform) {
+    if (!isPlatform(plat)) continue
+    for (const tok of PLATFORMS[plat].tokens) {
+      inspectKey(tok.key, 'platform', true, tok.shape, tok.expect)
+    }
+  }
+  const routed = routeKeys(profile.text)
+  for (const key of routed.length > 0 ? routed : ['DEEPSEEK_API_KEY']) {
+    inspectKey(key, 'model', false)
+  }
+  for (const row of mcpRows(profile.text)) {
+    for (const key of row.reads) {
+      inspectKey(key, 'mcp', true)
+    }
+  }
+
+  const ok = items.every((item) => (!item.required || item.source !== 'missing') && item.formatOk !== false)
+  if (o.json) {
+    io.out(JSON.stringify({ ok, profile: profile.name, envFile: tilde(io, p.env), warnings, credentials: items }, null, 2))
+    return ok ? 0 : 1
+  }
+  io.out(`profile ${profile.name} — credential audit (values are never printed):`)
+  for (const item of items) {
+    const srcLabel = item.source === 'app-store' ? 'app store (~/.dsh/.credentials.yaml)'
+      : item.source === 'env-file' ? tilde(io, p.env)
+      : item.source
+    const icon = (item.source === 'missing' && item.required) || item.formatOk === false
+      ? '✕'
+      : item.source === 'missing' || item.shadowed
+        ? '⚠'
+        : '✓'
+    const detail = item.note ? ` — ${item.note}` : ''
+    io.out(`  ${icon}  ${item.key.padEnd(22)} [${item.group}] ${srcLabel}${detail}`)
+  }
+  for (const w of warnings) io.out(`  ⚠  ${w}`)
+  if (items.length === 0) io.out('  (no credentials required by this profile)')
+  return ok ? 0 : 1
+}
+
 /** `dsh gateway <argv>`: the exit status. */
 export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
   const [command, ...rest] = argv
@@ -1073,7 +1171,7 @@ export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
     io.out(JSON.stringify(slackManifest(), null, 2))
     return 0
   }
-  if (o.positional.length > (command === 'mcp' || command === 'pair' ? 2 : command === 'setup' || command === 'remove' ? 1 : 0)) { io.err(`${command}: unexpected ${o.positional.join(' ')}\n\n${GATEWAY_USAGE}`); return 2 }
+  if (o.positional.length > (command === 'mcp' || command === 'pair' ? 2 : command === 'setup' || command === 'remove' || command === 'env' ? 1 : 0)) { io.err(`${command}: unexpected ${o.positional.join(' ')}\n\n${GATEWAY_USAGE}`); return 2 }
   // The services, the probe and the runner read ~/.dsh; tokens and profiles anywhere else would not be read.
   if (io.env.DSH_HOME && resolve(io.env.DSH_HOME) !== join(io.home, '.dsh')) {
     io.err(`DSH_HOME=${io.env.DSH_HOME} is not supported: the services read ${join(io.home, '.dsh')}`)
@@ -1094,6 +1192,7 @@ export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
       return readGatewayLogs(io, { source, lines, errorsOnly: o.errors })
     }
     case 'pair': return pair(io, p, o)
+    case 'env': return envCheck(io, p, o)
     case 'mcp': return mcp(io, p, o)
     case 'stop': return stop(io, p)
   }

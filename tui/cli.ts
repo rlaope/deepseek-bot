@@ -9,7 +9,7 @@ import type { App } from './app.js'
 import { NAME, type ClientFrame, type ConversationItem, type InlineAttachment, type ModelChoice, type ModelItem, type ServerFrame } from './protocol.js'
 import { interviewPrompt } from './interview.js'
 import { expandPromptTemplate, loadCustomPrompts } from './prompts.js'
-import { exportTranscriptMarkdown, loadLocalImageAttachment } from './transcript-tools.js'
+import { exportTranscriptHtml, exportTranscriptMarkdown, loadLocalImageAttachment } from './transcript-tools.js'
 import type { CommandInfo } from './complete.js'
 import type { PickerSpec } from './picker.js'
 import { fit, stringWidth } from './render/width.js'
@@ -164,7 +164,7 @@ export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
 }
 
 /** The /commands the terminal handles itself. Anything else — "/Users/me/x" included — is sent as text. */
-export const COMMANDS = ['new', 'sessions', 'resume', 'rename', 'tenant', 'interview', 'prompts', 'memory', 'remember', 'recall', 'forget', 'watches', 'status', 'stats', 'export', 'attach', 'edit', 'theme', 'compact', 'bell', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
+export const COMMANDS = ['new', 'sessions', 'resume', 'rename', 'pin', 'tenant', 'interview', 'prompts', 'memory', 'remember', 'recall', 'forget', 'watches', 'status', 'stats', 'export', 'attach', 'edit', 'theme', 'compact', 'bell', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
 export type CommandName = (typeof COMMANDS)[number]
 
 export function parseCommand(text: string): { name: CommandName; args: string } | null {
@@ -175,7 +175,7 @@ export function parseCommand(text: string): { name: CommandName; args: string } 
 
 /** Which commands need an argument. /tenant, /model and /theme take one they can do without: chosen from the list, they run. */
 const TAKES_ARGS: Record<CommandName, boolean> = {
-  new: false, sessions: false, resume: true, rename: true, tenant: false, interview: true, prompts: false,
+  new: false, sessions: false, resume: true, rename: true, pin: false, tenant: false, interview: true, prompts: false,
   memory: false, remember: true, recall: true, forget: true, watches: false, status: false, stats: false, export: false, attach: true, edit: false,
   theme: false, compact: false, bell: false, copy: false,
   usage: false, clear: false, help: false, quit: false, exit: false, model: false,
@@ -273,6 +273,7 @@ export interface Commands {
 export function createCommands(app: App, link: ConversationLink, options: { now?: () => number; resumeOnStart?: boolean } = {}): Commands {
   const now = options.now ?? (() => Date.now())
   let listed: ConversationItem[] = []
+  let sessionFilter = ''
   let models: ModelItem[] = []
   /** The model picker this terminal opened last, so a change under it can close it. */
   let modelPicker: PickerSpec | null = null
@@ -327,7 +328,8 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           app.notice(args === '' ? `${t().newConversation} · ${t().defaultWorkspace}` : `${t().newConversation} · tenant ${args}`, 'info')
           break
         case 'sessions':
-          if (!link.send({ type: 'sessions' })) offline()
+          sessionFilter = args
+          if (!link.send({ type: 'sessions' })) { sessionFilter = ''; offline() }
           break
         case 'resume': {
           const n = Number(args)
@@ -339,6 +341,14 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           if (args === '') { app.notice(t().renameUsage, 'error'); break }
           send({ type: 'rename', title: args })
           break
+        case 'pin': {
+          const val = args.toLowerCase()
+          if (val === '') { send({ type: 'pin' }); break }
+          if (val === 'on' || val === 'true') { send({ type: 'pin', pinned: true }); break }
+          if (val === 'off' || val === 'false') { send({ type: 'pin', pinned: false }); break }
+          app.notice(t().pinUsage, 'error')
+          break
+        }
         case 'model': {
           // /model lists; /model <n|provider/model> [effort] switches this conversation; /model default goes back.
           if (args === '') { if (!link.send({ type: 'models' })) offline(); break }
@@ -435,7 +445,12 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           send({ type: 'stats' })
           break
         case 'export': {
-          const exported = exportTranscriptMarkdown(app.exportMarkdown(), app.status.workspace, link.conversation ?? app.status.session, args)
+          const htmlFlag = /^--html(?:\s+(.*))?$/is.exec(args)
+          const isHtml = htmlFlag !== null
+          const targetArg = isHtml ? (htmlFlag[1] ?? '').trim() : args
+          const exported = isHtml
+            ? exportTranscriptHtml(app.exportMarkdown(), app.status.workspace, link.conversation ?? app.status.session, targetArg)
+            : exportTranscriptMarkdown(app.exportMarkdown(), app.status.workspace, link.conversation ?? app.status.session, targetArg)
           if ('error' in exported) app.notice(t().exportFailed(exported.error), 'error')
           else app.notice(t().exportedTo(exported.path, exported.lines), 'ok')
           break
@@ -521,14 +536,20 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
     },
     listed(items) {
       listed = items
+      const initialQuery = sessionFilter
+      sessionFilter = ''
       if (items.length === 0) { app.notice(t().noSessions, 'info'); return }
       app.openPicker({
         title: t().pickSession,
-        rows: items.map((item) => ({
-          label: item.title === '' ? t().untitled : item.title,
-          detail: t().sessionDetail(ago(item.lastAt, now()), t().turns(item.turns), item.tenant, item.conversation),
-          current: item.conversation === link.conversation,
-        })),
+        ...(initialQuery !== '' ? { initialQuery } : {}),
+        rows: items.map((item) => {
+          const base = item.title === '' ? t().untitled : item.title
+          return {
+            label: item.pinned ? `★ ${base}` : base,
+            detail: t().sessionDetail(ago(item.lastAt, now()), t().turns(item.turns), item.tenant, item.conversation),
+            current: item.conversation === link.conversation,
+          }
+        }),
         onPick: (i) => { const item = items[i]; if (item !== undefined) resume(item.conversation, item.tenant ?? undefined) },
       })
     },

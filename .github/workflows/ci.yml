@@ -56,6 +56,7 @@ jobs:
       - run: node test/v06-flagship.test.ts
       - run: node test/v07-ops-power.test.ts
       - run: node test/v08-pairing-stats.test.ts
+      - run: node test/v09-sessions-env-answer.test.ts
       - run: node test/secrets.test.ts .
       # The scenario harness (test/run-scenario.ts) boots a real profile and is
       # deliberately NOT run here: it needs a harness installation and a model
@@ -117,4 +118,5 @@ jobs:
       - run: node test/v06-flagship.test.ts
       - run: node test/v07-ops-power.test.ts
       - run: node test/v08-pairing-stats.test.ts
+      - run: node test/v09-sessions-env-answer.test.ts
       - run: node test/secrets.test.ts .

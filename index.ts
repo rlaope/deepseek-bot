@@ -65,6 +65,7 @@ import {
   classifyApprovalReply, isChannelAllowed, isMutedForMessage, isUserAllowed, isWordlessText,
   matchForgetCommand, matchRememberCommand, shouldHearQuiet,
 } from './core/gates.js'
+import { createAnchoredRateLimiter, planTurnDelivery } from './core/answer.js'
 import {
   allowlistHost, CREDENTIAL_FILES, evaluateAskTool, evaluateDestructiveCommand, evaluateEnvFileWrite,
   evaluateFetch, evaluateReadScope, readRootsFor,
@@ -617,8 +618,9 @@ export function apply(ctx, config) {
         lastAt: Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? 0),
         turns: conversations[key]?.turns ?? 0,
         tenant: tenantOf(key),
+        pinned: state.pinned?.[key] !== undefined,
       }))
-      .sort((a, b) => b.lastAt - a.lastAt)
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastAt - a.lastAt)
       .slice(0, limit)
     const titles = new Map<string, string>()
     // A tenant refused its directory has no titles to give, and must not take the rest of the list with it.
@@ -775,14 +777,11 @@ export function apply(ctx, config) {
     try { const pid = JSON.parse(readFileSync(file, 'utf8'))?.pid; return typeof pid === 'number' ? pid : null } catch { return null }
   }
   // At most so many refusals a minute reach the log: a command that keeps trying would fill it.
-  let refusalsMinute = 0
-  let refusalsLogged = 0
+  const refusalRate = createAnchoredRateLimiter(20, 60_000)
   const logRefusal = (line: string) => {
-    const minute = Math.floor(Date.now() / 60_000)
-    if (minute !== refusalsMinute) { refusalsMinute = minute; refusalsLogged = 0 }
-    refusalsLogged++
-    if (refusalsLogged <= 20) log(`command network: ${line}`)
-    else if (refusalsLogged === 21) log('command network: more refusals this minute are not logged')
+    const decision = refusalRate.take()
+    if (decision === 'allow') log(`command network: ${line}`)
+    else if (decision === 'suppress-notice') log('command network: more refusals this minute are not logged')
   }
   async function startCommandNetwork() {
     const home = await sessionCwd()
@@ -2641,6 +2640,19 @@ export function apply(ctx, config) {
       log(`renamed ${key} to "${clean}"`)
       return `renamed conversation to "${clean}"`
     },
+    pinConversation: (key: string, explicit?: boolean) => {
+      const current = state.pinned?.[key] !== undefined
+      const next = explicit ?? !current
+      if (next) {
+        state.pinned = { ...(state.pinned ?? {}), [key]: Date.now() }
+        state.touched[key] = Date.now()
+      } else if (state.pinned) {
+        delete state.pinned[key]
+      }
+      saveStateNow()
+      log(`${next ? 'pinned' : 'unpinned'} ${key}`)
+      return next ? 'pinned conversation (shown first in /sessions)' : 'unpinned conversation'
+    },
     conversationHistory: (channel: string, conversation: string) => conversationHistory(channel, conversation),
     inspectMemory: async (key: string, action?: 'compact') => {
       const home = await cwdFor(key)
@@ -3279,10 +3291,6 @@ export function apply(ctx, config) {
       const replyTarget = { channel, threadTs }
       let restoreRequester: (() => void) | null = null
       let ticking: { stop: () => void; ran: () => number } = { stop: () => {}, ran: () => 0 }
-      // The model's reaction to put on the message (`[react:👍]`), when its answer had one this platform can put.
-      let reaction: string | null = null
-      // What its completed answer is (classifyAnswer); null for a turn that did not complete.
-      let answer: ReturnType<typeof classifyAnswer> | null = null
       // How long the turn ran, waits for an approval left out: what a typical turn is learned from.
       let ran = 0
       // How it ended, on the person's message: none for one that did not mention it.
@@ -3409,19 +3417,6 @@ export function apply(ctx, config) {
             return historyText
           }
           r = await withTimeout(runTurn(prompt, existing, { channel, threadTs, user: message.user, ...(quiet ? { quiet: true } : {}) }, historyText, attachmentText, key, attachmentImages, onGone), backstopMs)
-          // What the answer is, read once before anything is said with it (classifyAnswer has the order); the
-          // model's reaction comes off it.
-          if (r.reason?.kind === 'completed' && typeof r.text === 'string') {
-            const part = via(replyTarget)
-            answer = classifyAnswer(r.text, { quietTurn: quiet, reactions: typeof part.react === 'function' && Array.isArray(part.reactions) ? part.reactions : null, canMute: channel !== LOCAL_CHANNEL })
-            reaction = answer.reaction
-            if (answer.named !== undefined && reaction === null) log(`reaction ${answer.named}: ${answer.kind === 'quiet' ? 'dropped — the answer is [quiet]' : answer.kind === 'silent' ? 'not one it can put here, and a turn it was not named in says nothing' : 'not one it can put here — said as text'}`)
-            r = { ...r, text: answer.text }
-          }
-          // Said with the answer, so it reads before it and keeps the platform's working status (a message of its own
-          // ended Slack's). Only with text: a reaction alone says it on its own, below; muting and silence say nothing.
-          // A quiet turn says nothing: it may answer nothing at all.
-          if (r.sessionLost === true && !quiet && answer?.kind === 'text' && r.text !== '') r = { ...r, text: `${say.sessionLost}\n\n${r.text}` }
           // Advance the thread pointer only after the turn succeeded, so a failed
           // turn does not swallow messages it never delivered.
           if (historyLastTs !== null && r.reason?.kind === 'completed') {
@@ -3440,6 +3435,18 @@ export function apply(ctx, config) {
           ran = ticking.ran()
         }
         if (r.sessionId && r.sessionId !== state.sessions[key]) { state.sessions[key] = r.sessionId; saveState() }
+        // What the answer is, planned once before anything is said with it (classifyAnswer + sessionLost prefix + branch).
+        const part = via(replyTarget)
+        const plan = planTurnDelivery({
+          reason: r.reason,
+          rawText: r.text,
+          sessionLost: r.sessionLost === true,
+          quiet,
+          isLocal: channel === LOCAL_CHANNEL,
+          reactions: typeof part.react === 'function' && Array.isArray(part.reactions) ? part.reactions : null,
+          say,
+        })
+        if ('reactionNote' in plan && plan.reactionNote !== undefined) log(plan.reactionNote)
         // The answer takes the progress message's place, so a slow turn leaves one
         // message that changed rather than a stale "working on it" plus an answer.
         // A quiet turn puts up no working message: one under the key is a waiting message's, and stays its — unless no
@@ -3452,10 +3459,9 @@ export function apply(ctx, config) {
           if (!quiet && streamsTo(replyTarget)) via(replyTarget).stream(replyTarget, { kind: 'reset' })
           if (placeholderTs !== null) await takeDown(replyTarget, placeholderTs)
         }
-        const ok = r.reason?.kind === 'completed'
         // Asked to stay out, the model answers "[quiet]" alone: nothing is posted, the conversation is muted, and the
         // message that asked gets the salute — a message that did not mention it too, as its only mark.
-        if (answer?.kind === 'quiet') {
+        if (plan.kind === 'quiet') {
           state.muted = { ...(state.muted ?? {}), [key]: Date.now() }
           saveStateNow()
           log(`quiet: the model asked to stay out of ${key} — muted${r.sessionLost === true ? '; its session was lost, not said' : ''}`)
@@ -3463,51 +3469,49 @@ export function apply(ctx, config) {
           await withdrawAnswer()
           markOf(replyTarget, ts, { kind: 'quiet' })
           unmarkInflight(key, ts)
-        } else if (answer?.kind === 'react' && reaction !== null) {
+        } else if (plan.kind === 'react') {
           // A reaction alone is the answer: nothing is posted, and what was streamed of it and a working message come
           // down. A turn that did not mention it may answer so too, as a person would to a message they saw.
           await withdrawAnswer()
-          via(replyTarget).react(replyTarget, ts, reaction)
+          via(replyTarget).react(replyTarget, ts, plan.reaction)
           if (quiet) { state.touched[key] = Date.now(); saveState() }
           health.answered++
           writeHealth()
-          log(`answered channel=${channel} with the reaction ${reaction} ${Date.now() - started}ms`)
+          log(`answered channel=${channel} with the reaction ${plan.reaction} ${Date.now() - started}ms`)
           if (!quiet) typical.record(ran)
           ended('done')
           // What text would have carried is said on its own, where it was named: the lost session, then a stopped job.
           if (!quiet && r.sessionLost === true) await transport.post(replyTarget, say.sessionLost).catch((e) => log(`session lost notice failed: ${String((e as Error)?.message ?? e)}`))
           if (!quiet && r.jobsStopped !== undefined) await transport.post(replyTarget, r.jobsStopped).catch((e) => log(`background job notice failed: ${String((e as Error)?.message ?? e)}`))
-        } else if (quiet && (ok ? answer?.kind !== 'text' : !(r.reason?.kind === 'cancelled' && r.reason.cause === 'user'))) {
+        } else if (plan.kind === 'silent') {
           // A message that did not mention it gets an answer or nothing: not "[no reply]", and not a failure, a timeout
           // or an empty answer, in a thread where nobody asked it. A stop said to it with a mention is reported.
-          log(`kept quiet channel=${channel} ${ok ? 'no reply' : String(r.reason?.kind ?? 'unknown')} ${Date.now() - started}ms`)
+          log(`kept quiet channel=${channel} ${plan.reasonLabel} ${Date.now() - started}ms`)
           if (placeholderTs !== null) await takeDown(replyTarget, placeholderTs)
-        } else if (ok && r.text) {
+        } else if (plan.kind === 'text') {
           // A reply of its own keeps it listening in the thread.
           if (quiet) { state.touched[key] = Date.now(); saveState() }
           health.answered++
           writeHealth()
-          log(`answered channel=${channel} len=${r.text.length} ${Date.now() - started}ms`)
+          log(`answered channel=${channel} len=${plan.text.length} ${Date.now() - started}ms`)
           // The check once the answer is out: a refused post is a cross. Only an answer that went out is a typical
           // turn, timed without the waits for an approval.
-          const out = await replyInPlaceOf(replyTarget, r.text, placeholderTs, true, ts)
+          const out = await replyInPlaceOf(replyTarget, plan.text, placeholderTs, true, ts)
           // Only with an answer that went out: a refused one ends with a cross, and a 👍 beside it would say otherwise.
-          if (out && reaction !== null) via(replyTarget).react(replyTarget, ts, reaction)
+          if (out && plan.reaction !== null) via(replyTarget).react(replyTarget, ts, plan.reaction)
           if (out && !quiet) typical.record(ran)
           ended(out ? 'done' : 'failed')
           // After the answer, which may have promised to tell them when the job finishes.
           if (out && r.jobsStopped !== undefined) await transport.post(replyTarget, r.jobsStopped).catch((e) => log(`background job notice failed: ${String((e as Error)?.message ?? e)}`))
-          await deliverDocuments(key, replyTarget, r.text, started)
+          await deliverDocuments(key, replyTarget, plan.text, started)
             .catch((e) => log(`documents: delivery failed: ${String((e as Error)?.message ?? e)}`))
-        } else if (r.reason?.kind === 'cancelled') {
-          ended(r.reason.cause === 'user' ? 'stopped' : 'failed')
-          const why = r.reason.cause === 'timed out' ? say.timedOut : say.stopped
-          log(`turn cancelled cause=${String(r.reason.cause ?? '-')}${r.reported === true ? ' (already reported)' : ''}`)
+        } else if (plan.kind === 'cancelled') {
+          ended(plan.mark)
+          log(`turn cancelled cause=${plan.cause}${r.reported === true ? ' (already reported)' : ''}`)
           // A quiet word says nothing: what was streamed of the answer comes down now, not when the stream goes idle.
           if (r.silent === true && !quiet && streamsTo(replyTarget)) via(replyTarget).stream(replyTarget, { kind: 'reset' })
           // The terminal marks a turn the person stopped itself ("⎿ Interrupted"); any other end it is told.
-          const marked = replyTarget.channel === LOCAL_CHANNEL && r.reason.cause === 'user'
-          if (r.reported !== true && !marked) await replyInPlaceOf(replyTarget, why, placeholderTs)
+          if (r.reported !== true && !plan.terminalSelfMarked) await replyInPlaceOf(replyTarget, plan.message, placeholderTs)
           // Already reported: a working message put up since (the turn's own, when slow) is removed, not
           // turned into a second report — edited only where the platform cannot delete, and never for a quiet word.
           else if (placeholderTs !== null) {
@@ -3516,13 +3520,13 @@ export function apply(ctx, config) {
             const gone = hasRemove && await remover.remove(replyTarget, placeholderTs).catch(() => false)
             if (gone !== true && r.silent === true) log(`working message ${placeholderTs} in ${channel} left as it is: the delete was refused, and a quiet word says nothing`)
             else if (gone !== true && hasRemove) log(`working message ${placeholderTs} in ${channel} left as it is: the delete was refused, and the stop was already reported`)
-            else if (gone !== true) await transport.post(replyTarget, why, { replace: placeholderTs })
+            else if (gone !== true) await transport.post(replyTarget, plan.message, { replace: placeholderTs })
           }
         } else {
           log(`turn ended abnormally reason=${JSON.stringify(r.reason)}`)
           ended('failed')
           // In the voice the bot speaks, and with no path on the host: the log is the operator's to read.
-          await replyInPlaceOf(replyTarget, say.unfinished(r.reason?.kind ?? say.unknownReason), placeholderTs)
+          await replyInPlaceOf(replyTarget, plan.message, placeholderTs)
         }
       } catch (e) {
         log('turn failed', String(e?.stack ?? e))
