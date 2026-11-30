@@ -394,8 +394,54 @@ root_above() {
 }
 
 if [ "$print_only" -eq 1 ]; then
-  profile
-  exit 0
+  if [ "${DEEPBOT_SANDBOX_BACKEND:-}" = "bwrap" ] || { [ "$(uname -s)" = "Linux" ] && [ ! -x /usr/bin/sandbox-exec ]; }; then
+    print_bwrap_args=1
+  else
+    profile
+    exit 0
+  fi
+fi
+
+# Linux bubblewrap (`bwrap`) backend: used on Linux when macOS Seatbelt (`sandbox-exec`) is absent,
+# or when DEEPBOT_SANDBOX_BACKEND=bwrap is forced for profile inspection.
+if [ "${DEEPBOT_SANDBOX_BACKEND:-}" = "bwrap" ] || { [ "$(uname -s)" = "Linux" ] && [ ! -x /usr/bin/sandbox-exec ]; }; then
+  BWRAP="${DEEPBOT_BWRAP:-$(command -v bwrap 2>/dev/null || true)}"
+  bwrap_args=(--ro-bind / / --dev /dev --proc /proc --die-with-parent --unshare-pid)
+  if [ "$mode" = "workspace-write" ] && [ -n "$workspace_root" ]; then
+    bwrap_args+=(--tmpfs /tmp --bind "$workspace_root" "$workspace_root")
+  fi
+  # Mask harness home (keeping dsh-runtimes readable when present) and credential paths.
+  dsh_dir="${DSH_HOME:-$HOME/.dsh}"
+  if [ -d "$dsh_dir" ]; then
+    bwrap_args+=(--tmpfs "$dsh_dir")
+    if [ -d "$dsh_dir/dsh-runtimes" ]; then
+      bwrap_args+=(--ro-bind "$dsh_dir/dsh-runtimes" "$dsh_dir/dsh-runtimes")
+    fi
+  fi
+  for rel in "${credential_files[@]}"; do
+    cred="$HOME/$rel"
+    if [ -d "$cred" ]; then bwrap_args+=(--tmpfs "$cred")
+    elif [ -f "$cred" ]; then bwrap_args+=(--ro-bind /dev/null "$cred")
+    fi
+  done
+  if [ -n "${DEEPBOT_DENY_READ:-}" ]; then
+    IFS=':' read -r -a extra_deny <<< "$DEEPBOT_DENY_READ"
+    for deny_p in "${extra_deny[@]}"; do
+      [ -n "$deny_p" ] || continue
+      if [ -d "$deny_p" ]; then bwrap_args+=(--tmpfs "$deny_p")
+      elif [ -f "$deny_p" ]; then bwrap_args+=(--ro-bind /dev/null "$deny_p")
+      fi
+    done
+  fi
+  if [ "${print_bwrap_args:-0}" -eq 1 ]; then
+    printf '%s\n' "${bwrap_args[@]}"
+    exit 0
+  fi
+  if [ -z "$BWRAP" ] || [ ! -x "$BWRAP" ]; then
+    echo "confined-runner: neither sandbox-exec nor bwrap is available; refusing to run unconfined" >&2
+    exit 70
+  fi
+  exec "$BWRAP" "${bwrap_args[@]}" -- "${command[@]}"
 fi
 
 if [ ! -x /usr/bin/sandbox-exec ]; then

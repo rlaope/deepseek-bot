@@ -95,8 +95,13 @@ function main(): void {
     env: process.env,
     platform: process.platform,
     backend: {
-      send(text, id) {
-        const frame: ClientFrame = { type: 'message', text, ...(id !== undefined ? { id } : {}) }
+      send(text, id, attachments) {
+        const frame: ClientFrame = {
+          type: 'message',
+          text,
+          ...(id !== undefined ? { id } : {}),
+          ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}),
+        }
         const sent = connection?.send(frame) === true
         if (!sent) app.notice(tooLarge(frame) ?? t().notSent, 'error')
         return sent

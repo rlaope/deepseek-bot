@@ -19,8 +19,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createBridge, type Services } from '../tui/bridge.js'
 import { t } from '../tui/strings.js'
-import { discoveryDir, encode, FrameReader, MAX_FRAME_BYTES, NAME, PROTOCOL_VERSION, type ConversationItem, type ModelChoice, type ModelItem, type ServerFrame } from '../tui/protocol.js'
-import type { ActionButton, ActionEvent, InboundMessage, PostedMessage, QuestionAnswer, QuestionItem, StreamFrame, Target, Transport, TransportStatus } from '../types/transport.js'
+import { discoveryDir, encode, FrameReader, MAX_FRAME_BYTES, NAME, PROTOCOL_VERSION, type ConversationItem, type InlineAttachment, type ModelChoice, type ModelItem, type ServerFrame } from '../tui/protocol.js'
+import type { ActionButton, ActionEvent, AttachmentManifest, InboundMessage, PostedMessage, QuestionAnswer, QuestionItem, StreamFrame, Target, Transport, TransportStatus } from '../types/transport.js'
+import { safeFileName, writeAttachments } from './attachments.js'
 
 /** The id a terminal gives a message (and names in a withdraw): echoed to every terminal on the conversation. */
 const MESSAGE_ID = /^[\w-]{1,64}$/
@@ -83,6 +84,16 @@ interface LocalHost {
   validTenant?: (name: string) => boolean
   /** A conversation's last messages, for a terminal that resumes it. */
   conversationHistory?: (channel: string, conversation: string) => Promise<Array<{ role: 'user' | 'assistant'; text: string }>>
+  /** TUI `/memory`: formatted summary of persona & memory file budgets. */
+  inspectMemory?: (key: string) => Promise<string>
+  /** TUI `/recall <query>`: formatted search hits from this workspace's recall index. */
+  searchRecall?: (key: string, query: string) => Promise<string>
+  /** TUI `/forget <phrase>`: forget matching notes & recall passages. */
+  forgetMemory?: (key: string, query: string) => Promise<string>
+  /** TUI `/watches`: summary of configured host and agent watches. */
+  listWatches?: (key: string) => Promise<string>
+  /** TUI `/status`: formatted gateway health and platform summary. */
+  gatewayStatus?: () => string
 }
 
 export interface LocalTransport extends Transport {
@@ -350,6 +361,17 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
         const given: unknown = frame.type === 'message' ? frame.id : undefined
         if (given !== undefined && (typeof given !== 'string' || !MESSAGE_ID.test(given))) return refuse(client, 'bad-frame', say.badMessageId)
         const id = typeof given === 'string' ? given : undefined
+        const ALLOWED_IMAGES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+        let attachments: InlineAttachment[] = []
+        if (frame.type === 'message' && frame.attachments !== undefined) {
+          if (!Array.isArray(frame.attachments) || frame.attachments.length > 4) return refuse(client, 'bad-frame', 'attachments must be an array of at most 4 images')
+          for (const item of frame.attachments as any[]) {
+            if (!item || typeof item.name !== 'string' || !ALLOWED_IMAGES.has(item.mediaType) || typeof item.base64 !== 'string' || item.base64.length > 750_000) {
+              return refuse(client, 'bad-frame', 'invalid image attachment')
+            }
+            attachments.push({ name: safeFileName(item.name), mediaType: item.mediaType, base64: item.base64 })
+          }
+        }
         handlers?.onMessage({
           eventId: `local-${randomUUID()}`,
           target: { channel: LOCAL_CHANNEL, threadTs: client.conversation },
@@ -357,8 +379,8 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
           text,
           user: 'local',
           addressed: true,
-          files: [],
-          raw: frame,
+          files: attachments.map((a, i) => ({ id: `local-att-${i}`, name: a.name, mimetype: a.mediaType, size: Math.floor(a.base64.length * 0.75) })),
+          raw: { ...frame, attachments },
           ...(id !== undefined ? { clientId: id } : {}),
         })
         return
@@ -437,6 +459,41 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
         if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
         const items = await (host.conversationHistory?.(LOCAL_CHANNEL, client.conversation) ?? Promise.resolve([])).catch(() => [])
         send(client, { type: 'history', items })
+        return
+      }
+      case 'memory': {
+        if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
+        const key = `${LOCAL_CHANNEL}:${client.conversation}`
+        const body = await (host.inspectMemory?.(key) ?? Promise.resolve('memory inspection unavailable')).catch((e) => String((e as Error)?.message ?? e))
+        send(client, { type: 'info', title: 'memory', body, kind: 'info' })
+        return
+      }
+      case 'recall': {
+        if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
+        if (typeof frame.query !== 'string' || frame.query.trim() === '') return refuse(client, 'bad-frame', 'recall needs a query')
+        const key = `${LOCAL_CHANNEL}:${client.conversation}`
+        const body = await (host.searchRecall?.(key, frame.query.trim()) ?? Promise.resolve('recall search unavailable')).catch((e) => String((e as Error)?.message ?? e))
+        send(client, { type: 'info', title: `recall · ${frame.query.trim()}`, body, kind: 'info' })
+        return
+      }
+      case 'forget': {
+        if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
+        if (typeof frame.query !== 'string' || frame.query.trim().length < 2) return refuse(client, 'bad-frame', 'forget needs at least 2 characters')
+        const key = `${LOCAL_CHANNEL}:${client.conversation}`
+        const body = await (host.forgetMemory?.(key, frame.query.trim()) ?? Promise.resolve('forget unavailable')).catch((e) => String((e as Error)?.message ?? e))
+        send(client, { type: 'info', title: 'forget', body, kind: 'ok' })
+        return
+      }
+      case 'watches': {
+        if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
+        const key = `${LOCAL_CHANNEL}:${client.conversation}`
+        const body = await (host.listWatches?.(key) ?? Promise.resolve('watch listing unavailable')).catch((e) => String((e as Error)?.message ?? e))
+        send(client, { type: 'info', title: 'watches', body, kind: 'info' })
+        return
+      }
+      case 'status': {
+        const body = host.gatewayStatus?.() ?? 'gateway status unavailable'
+        send(client, { type: 'info', title: 'gateway status', body, kind: 'info' })
         return
       }
       case 'action': {
@@ -631,7 +688,29 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
 
     // The conversation is the session: there is no platform history the agent has not seen.
     async fetchHistory() { return { text: '', lastTs: null } },
-    async fetchAttachments() { return { text: '' } },
+    async fetchAttachments(message: InboundMessage, stampStr: string): Promise<AttachmentManifest> {
+      const inline = (message.raw as { attachments?: InlineAttachment[] } | undefined)?.attachments
+      if (!Array.isArray(inline) || inline.length === 0) return { text: '' }
+      if (cfg.downloadAttachments === false) return { text: '' }
+      const key = `${LOCAL_CHANNEL}:${message.target.threadTs ?? ''}`
+      const cwd = await (host.workspaceFor?.(key) ?? host.sessionCwd())
+      return writeAttachments(
+        inline.map((a) => ({
+          name: a.name,
+          mimetype: a.mediaType,
+          size: Buffer.byteLength(a.base64, 'base64'),
+          fetchBytes: async () => Buffer.from(a.base64, 'base64'),
+        })),
+        {
+          dir: typeof cfg.attachmentsDir === 'string' && cfg.attachmentsDir !== '' ? cfg.attachmentsDir : 'attachments',
+          cwd,
+          stamp: stampStr,
+          maxBytes: Number(cfg.maxAttachmentBytes) > 0 ? Number(cfg.maxAttachmentBytes) : 10 * 1024 * 1024,
+          inlineChars: Number(cfg.attachmentInlineChars) > 0 ? Number(cfg.attachmentInlineChars) : 4000,
+          maxImageBytes: Number(cfg.maxImageBytes) > 0 ? Number(cfg.maxImageBytes) : 5 * 1024 * 1024,
+        },
+      )
+    },
 
     async close() {
       if (server === null) return false

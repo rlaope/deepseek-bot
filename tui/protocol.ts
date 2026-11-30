@@ -23,9 +23,15 @@ export function discoveryDir(env: Record<string, string | undefined> = process.e
 /** A frame larger than this is refused: a line that never ends must not grow a buffer forever. */
 export const MAX_FRAME_BYTES = 1024 * 1024
 
+export interface InlineAttachment {
+  name: string
+  mediaType: string
+  base64: string
+}
+
 export type ClientFrame =
   | { type: 'hello'; version: number; conversation?: string; tenant?: string }
-  | { type: 'message'; text: string; id?: string }
+  | { type: 'message'; text: string; id?: string; attachments?: InlineAttachment[] }
   | { type: 'action'; id: string }
   | { type: 'cancel' }
   /** Take back the messages waiting behind the running turn, which goes on. */
@@ -33,6 +39,11 @@ export type ClientFrame =
   | { type: 'usage' }
   | { type: 'sessions' }
   | { type: 'history' }
+  | { type: 'memory' }
+  | { type: 'recall'; query: string }
+  | { type: 'forget'; query: string }
+  | { type: 'watches' }
+  | { type: 'status' }
   | { type: 'view'; kind: 'main' | 'agent' | 'job'; id?: string; owner?: string }
   | { type: 'agent.send'; id: string; text: string }
   | { type: 'agent.interrupt'; id: string }
@@ -59,6 +70,7 @@ export type ServerFrame =
   | { type: 'withdrawn'; ids: string[]; asked?: string[]; stop?: boolean }
   | { type: 'sessions'; items: ConversationItem[] }
   | { type: 'history'; items: Array<{ role: 'user' | 'assistant'; text: string }> }
+  | { type: 'info'; title: string; body: string; kind?: 'info' | 'ok' | 'error' }
   | { type: 'panel'; agents: AgentItem[]; jobs: JobItem[]; usage: Usage }
   | { type: 'question'; id: string; questions: QuestionItem[] }
   | { type: 'question.close'; id: string }

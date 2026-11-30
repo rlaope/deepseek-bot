@@ -32,10 +32,11 @@ import { currentFrame, setFrame, shimmer } from './render/motion.js'
 import { Terminal, type TerminalIO } from './render/terminal.js'
 import { Transcript, type Block } from './render/transcript.js'
 import { expandTabs, fit, graphemes, stringWidth, stripControls } from './render/width.js'
+import type { InlineAttachment } from './protocol.js'
 
 export interface Backend {
   /** A message, with the id this terminal gave it (so ↑ can take it back while it waits); false when it was not sent. */
-  send(text: string, id?: string): boolean | void
+  send(text: string, id?: string, attachments?: InlineAttachment[]): boolean | void
   cancel(): void
   /** Ask the gateway to take back the messages waiting here, by their ids; false when it could not be asked.
    * The gateway answers with `withdrawn`, the turn going on. */
@@ -249,6 +250,8 @@ export class App {
   private mark: string | null = null
   /** The keys on show (? on an empty box), in the input box's place. */
   private shortcuts = false
+  /** In-transcript incremental find state (Ctrl+F). */
+  private find: { query: string; matches: number[]; index: number } | null = null
   /** Messages sent while a turn runs: shown above the input until their turn starts. */
   private pending: Array<{ text: string; id: string }> = []
   /** For the ids of the messages this terminal sends: unique among the terminals on a conversation. */
@@ -537,10 +540,15 @@ export class App {
   }
 
   /** Send a message shown as `display` (a command's short form) rather than as its full text. */
-  sendAs(display: string, text: string): void {
+  sendAs(display: string, text: string, attachments?: InlineAttachment[]): void {
     const id = this.messageId()
-    if (this.o.backend.send(text, id) === false) return
+    if (this.o.backend.send(text, id, attachments) === false) return
     this.said(display, id)
+  }
+
+  /** Export the current conversation transcript as plain Markdown text (for `/export`). */
+  exportMarkdown(): string {
+    return this.transcript.exportText(Math.max(40, this.o.io.columns()))
   }
 
   private messageId(): string {
@@ -960,11 +968,13 @@ export class App {
     if (this.question !== null && this.onQuestionKey(key)) return
     if (this.picker !== null && this.onPickerKey(key)) return
     if (this.focus === 'panel' && this.onPanelKey(key)) return
+    if (this.find !== null && this.onFindKey(key)) return
     if (this.search !== null && this.onSearchKey(key)) return
     // A list is for the text it was made from: anything that changed the box since (Ctrl+C, a
     // command that set it) leaves it stale, and Tab or Enter must not act on a stale one.
     if (this.completion !== null && this.completion.text !== this.editor.text) this.refreshCompletion()
     if (key.ctrl && key.name === 'char' && key.ch === 'r' && this.view.kind === 'main' && this.question === null && this.picker === null) { this.startSearch(); return }
+    if (key.ctrl && key.name === 'char' && key.ch === 'f' && this.question === null && this.picker === null) { this.startFind(); return }
     if (this.completion !== null && this.onCompletionKey(key)) return
     if (key.ctrl && key.name === 'char') {
       switch (key.ch) {
@@ -1241,6 +1251,53 @@ export class App {
   private unchipped(text: string): string {
     for (const [chip, pasted] of this.pastes) text = text.split(chip).join(pasted)
     return text
+  }
+
+  private startFind(): void {
+    this.find = { query: '', matches: [], index: 0 }
+    this.terminal.requestRender(true)
+  }
+
+  private onFindKey(key: KeyEvent): boolean {
+    const f = this.find
+    if (f === null) return false
+    const update = () => {
+      const pane = this.view.kind === 'main' ? this.transcript : this.side
+      f.matches = pane.findLines(f.query, this.o.io.columns())
+      f.index = f.matches.length > 0 ? f.matches.length - 1 : 0
+      if (f.matches.length > 0) pane.scrollToLine(f.matches[f.index])
+    }
+    const step = (delta: number) => {
+      if (f.matches.length === 0) return
+      const pane = this.view.kind === 'main' ? this.transcript : this.side
+      f.index = (f.index + delta + f.matches.length) % f.matches.length
+      pane.scrollToLine(f.matches[f.index])
+    }
+    if (key.name === 'escape' || (key.ctrl && key.name === 'char' && key.ch === 'c')) {
+      this.find = null
+      this.terminal.requestRender(true)
+      return true
+    }
+    if (key.name === 'enter' || (key.ctrl && key.name === 'char' && key.ch === 'f')) {
+      step(-1)
+      this.terminal.requestRender(true)
+      return true
+    }
+    if (key.name === 'up') { step(-1); this.terminal.requestRender(true); return true }
+    if (key.name === 'down') { step(1); this.terminal.requestRender(true); return true }
+    if (key.name === 'backspace') {
+      f.query = [...f.query].slice(0, -1).join('')
+      update()
+      this.terminal.requestRender(true)
+      return true
+    }
+    if (key.name === 'char' && !key.ctrl && !key.alt && key.ch) {
+      f.query += key.ch
+      update()
+      this.terminal.requestRender(true)
+      return true
+    }
+    return true
   }
 
   private submit(): void {
@@ -1722,7 +1779,9 @@ export class App {
 
     // Hint line: what the keys do here.
     const search = this.search
-    const hint = search !== null ? t().hints.search(search.query, search.found)
+    const find = this.find
+    const hint = find !== null ? t().findHint(find.query, find.index, find.matches.length)
+      : search !== null ? t().hints.search(search.query, search.found)
       // A list longer than its rows says where the highlight is.
       : this.completion !== null ? t().hints.completion(this.completion.items.length > COMPLETION_MAX_ROWS ? this.completion.index + 1 : 0, this.completion.items.length)
       : this.shortcuts ? t().hints.shortcuts

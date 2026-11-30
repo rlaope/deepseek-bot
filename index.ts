@@ -2603,6 +2603,84 @@ export function apply(ctx, config) {
     workspaceFor: (key: string) => cwdFor(key),
     listConversations: (channel: string) => listConversations(channel),
     conversationHistory: (channel: string, conversation: string) => conversationHistory(channel, conversation),
+    inspectMemory: async (key: string) => {
+      const home = await cwdFor(key)
+      const report = inspectMemory(home, {
+        personaFile: cfg.personaFile, userFile: cfg.userFile, factsFile: cfg.factsFile,
+        maxPersonaChars: cfg.maxPersonaChars, maxUserChars: cfg.maxUserChars, maxFactsChars: cfg.maxFactsChars,
+      })
+      const lines = [
+        `workspace: ${report.home}`,
+        ...report.core.map((f) => {
+          const pct = f.budget ? Math.round((f.chars / f.budget) * 100) : 0
+          const status = !f.exists ? 'missing' : f.overflow > 0 ? `${f.chars}/${f.budget} chars (OVER +${f.overflow})` : `${f.chars}/${f.budget} chars (${pct}%)`
+          return `  ${f.name.padEnd(14)} ${status}`
+        }),
+        ...(report.notes.length === 0
+          ? ['  memory/*.md    (none)']
+          : report.notes.map((f) => `  ${f.name.padEnd(14)} ${f.chars} chars · ${f.lines} lines`)),
+      ]
+      return lines.join('\n')
+    },
+    searchRecall: async (key: string, query: string) => {
+      const home = await cwdFor(key)
+      const rc = createRecallContext({ indexPath: recallIndexPath(home), channel: LOCAL_CHANNEL })
+      const hits = rc.search(query, 8)
+      if (hits.length === 0) return `no recall matches for "${query}" in this workspace`
+      return hits.map((h, i) => `${i + 1}. [${h.ts || '?'} · ${h.role}] ${h.text}`).join('\n')
+    },
+    forgetMemory: async (key: string, query: string) => {
+      const home = await cwdFor(key)
+      const r = forgetMemory(home, recallIndexPath(home), query, { channel: LOCAL_CHANNEL, userFile: cfg.userFile, factsFile: cfg.factsFile })
+      return r.linesRemoved > 0
+        ? `removed ${r.linesRemoved} line(s) from ${r.filesTouched.join(', ')} and hid matching recall passages`
+        : 'hid matching recall passages (no note lines matched)'
+    },
+    listWatches: async (key: string) => {
+      const home = await cwdFor(key)
+      const dsh = process.env.DSH_HOME || join(homedir(), '.dsh')
+      const stateFile = process.env.DEEPBOT_WATCH_STATE ?? join(dsh, 'watch-state.json')
+      const watchState = (() => { try { return JSON.parse(readFileSync(stateFile, 'utf8'))?.watches ?? {} } catch { return {} } })()
+      const entries: Array<{ id: string; name: string; source: string; mode: string; interval: number; channel: string }> = []
+      const readList = (file: string, source: string) => {
+        try {
+          if (!existsSync(file)) return
+          const raw = JSON.parse(readFileSync(file, 'utf8'))
+          const list = Array.isArray(raw?.watches) ? raw.watches : typeof raw?.id === 'string' ? [raw] : []
+          for (const w of list) {
+            if (typeof w?.id !== 'string') continue
+            entries.push({ id: w.id, name: String(w.name ?? w.id), source, mode: String(w.mode ?? 'change'), interval: Number(w.intervalSeconds ?? 300), channel: String(w.channel ?? '-') })
+          }
+        } catch { /* ignore broken watch file */ }
+      }
+      readList(process.env.DEEPBOT_WATCH_CONFIG ?? join(dsh, 'watches.json'), 'host')
+      const agentWatchDir = join(home, 'watches')
+      if (existsSync(agentWatchDir)) {
+        try {
+          for (const f of readdirSync(agentWatchDir).sort()) if (f.endsWith('.json')) readList(join(agentWatchDir, f), 'agent')
+        } catch { /* ignore */ }
+      }
+      if (entries.length === 0) return 'no watches configured (host ~/.dsh/watches.json or <workspace>/watches/*.json)'
+      return entries.map((w) => {
+        const st = watchState[w.id]
+        const last = st?.lastRunAt ? `last run ${new Date(st.lastRunAt).toISOString().slice(0, 16).replace('T', ' ')}` : 'never run'
+        const err = st?.lastError ? ` · err` : ''
+        return `- ${w.id} (${w.source}, ${w.mode}, every ${w.interval}s → ${w.channel}) · ${last}${err}`
+      }).join('\n')
+    },
+    gatewayStatus: () => {
+      const pEntries = Object.entries(health.platforms ?? {}) as Array<[string, { connected: boolean; lastError: string | null }]>
+      const pText = pEntries.length > 0
+        ? pEntries.map(([name, st]) => `${name}: ${st.connected ? 'up' : `down${st.lastError ? ` (${st.lastError})` : ''}`}`).join(', ')
+        : platforms.join(', ')
+      return [
+        `pid: ${health.pid} · connected: ${health.connected ? 'yes' : 'no'} · active turns: ${runningTurns.size + wokenTurns.size}`,
+        `platforms: ${pText}`,
+        `accepted: ${health.accepted} · answered: ${health.answered} · delivered: ${health.delivered}`,
+        `sessions mapped: ${Object.keys(state.sessions).length} · kept background agents: ${keptAgents.size}`,
+        `sandbox network: ${cfg.commandNetwork} · read scope: ${cfg.readScope ? cfg.readOutside : 'off'}`,
+      ].join('\n')
+    },
     model: (key?: string) => { try { return key === undefined ? String(ctx.get('agentDefaultModel')?.currentSelection?.()?.model ?? '') : modelFor(key).model ?? '' } catch { return '' } },
     effortOf: (key: string) => shownEffort(key),
     modelChoice: async (key: string) => { const m = modelFor(key); const efforts = await effortsOf(m.provider, m.model); return { provider: m.provider ?? '', model: m.model ?? '', effort: shownEffort(key), efforts } },
