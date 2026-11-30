@@ -48,7 +48,7 @@ const until = async (fn: () => boolean, ms = 3000) => {
   return fn()
 }
 const dir = mkdtempSync(join(tmpdir(), 'deepbot-v11-'))
-const listenPath = (stateDir: string) => {
+const listenPath = () => {
   const discDir = discoveryDir(process.env)
   const info = JSON.parse(readFileSync(join(discDir, 'v11.json'), 'utf8'))
   return info.socket as string
@@ -64,6 +64,8 @@ const listenPath = (stateDir: string) => {
     JSON.stringify(parsed))
   const emptyVal = parseArgs(['--resume='])
   check('parseArgs() rejects empty --resume=', 'error' in emptyVal, JSON.stringify(emptyVal))
+  const protoFlag = parseArgs(['constructor=1'])
+  check('parseArgs() rejects prototype keys like constructor=1', 'error' in protoFlag, JSON.stringify(protoFlag))
 
   const envTilde = { DSH_HOME: '~/my-dsh' }
   const expectedHome = join(homedir(), 'my-dsh')
@@ -73,8 +75,11 @@ const listenPath = (stateDir: string) => {
     && historyFile(envTilde).startsWith(expectedHome)
     && draftsFile(envTilde).startsWith(expectedHome))
 
-  check('parseCommand rejects multiline / trailing prose on no-arg commands like /quit',
-    parseCommand('/quit\nkeep writing') === null && parseCommand('/clear something') === null)
+  check('parseCommand rejects multiline / trailing prose on no-arg commands and newline after command name',
+    parseCommand('/quit\nkeep writing') === null
+    && parseCommand('/clear something') === null
+    && parseCommand('/tenant\nacme') === null
+    && parseCommand('/resume\nlast') === null)
   check('parseCommand handles uppercase command names cleanly',
     parseCommand('/HELP')?.name === 'help' && parseCommand('/RESUME last')?.args === 'last')
   check('resumeHint includes optional /rename title',
@@ -110,10 +115,31 @@ const listenPath = (stateDir: string) => {
 
   let observeCalls = 0
   let disposedLease = 0
+  let turn1Started = false
+  let releaseTurn1: (() => void) | null = null
+  const turn1Done = new Promise<void>((r) => { releaseTurn1 = r })
   const disposers: Array<() => unknown> = []
   const stubs: Record<string, unknown> = {
     agents: {
-      create: async () => { throw new Error('not needed') },
+      create: async (opts: any) => {
+        const events: any[] = []
+        return {
+          agent: {
+            session: { header: { id: opts?.sessionId ?? 'live-turn1-sess' }, get seq() { return events.length }, eventAt: (i: number) => events[i] },
+            followup: () => {
+              turn1Started = true
+              events.push(
+                { type: 'turn/start' },
+                { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'done' }] } } },
+                { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+              )
+            },
+            whenIdle: async () => { await turn1Done },
+            cancel: () => { releaseTurn1?.() },
+          },
+          dispose: async () => {},
+        }
+      },
       resume: async () => { throw new Error('not needed') },
     },
     sessions: { flush: async () => {} },
@@ -123,6 +149,10 @@ const listenPath = (stateDir: string) => {
         if (id !== 'sess-1') return { events: [], [Symbol.dispose]() { disposedLease++ } }
         return {
           events: [
+            { type: 'user/message', data: { message: { source: { kind: 'agent-instructions' }, content: [{ type: 'text', text: 'SYSTEM INSTRUCTIONS' }] } } },
+            { type: 'user/message', data: { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'Current runtime context.' }] } },
+            { type: 'user/message', data: { content: [{ type: 'text', text: 'Time sampled while preparing the current turn.' }] } },
+            { type: 'user/message', data: { content: [{ type: 'text', text: '<system-reminder>hidden</system-reminder>' }] } },
             { type: 'user/message', data: { content: [{ type: 'text', text: '[this conversation]\nchannel=tui\n[user message]\ncheck deploy status' }] } },
             { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Deploy is green on staging.' }] } } },
             { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '[no reply]' }] } } },
@@ -147,7 +177,7 @@ const listenPath = (stateDir: string) => {
   apply(ctx, { platform: 'local', targetChannels: ['*'], tuiName: 'v11', stateDir, autoIndex: false })
   const discFile = join(discoveryDir(process.env), 'v11.json')
   await until(() => { try { readFileSync(discFile, 'utf8'); return true } catch { return false } })
-  const sockPath = listenPath(stateDir)
+  const sockPath = listenPath()
 
   const sendRaw = async (frames: Array<Record<string, unknown>>, expectCount: number): Promise<ServerFrame[]> => {
     const sock = connect(sockPath)
@@ -212,34 +242,74 @@ const listenPath = (stateDir: string) => {
     stAfterMeta.touched['tui:548075aa-1111'] === oldTs1 && stAfterMeta.titles['tui:548075aa-1111'] === 'Updated Checklist',
     `touched=${stAfterMeta.touched['tui:548075aa-1111']} expected=${oldTs1}`)
 
-  // `/sessions` with server-side `query` filters matching conversations.
+  // `/sessions` with server-side multi-word `query` and Unicode NFC/NFD normalization.
   const rQuery = await sendRaw([
     { type: 'hello', version: 1 },
-    { type: 'sessions', query: 'incident' },
+    { type: 'sessions', query: 'incident 9999aa' },
   ], 2)
   const sessFrame = rQuery.find((f) => f.type === 'sessions') as Extract<ServerFrame, { type: 'sessions' }> | undefined
-  check('/sessions with query filters conversations server-side',
+  check('/sessions with multi-word query matches across title and conversation id',
     sessFrame?.items.length === 1 && sessFrame.items[0].conversation === '9999aaaa-3333', JSON.stringify(sessFrame?.items))
 
-  // Recovery from initial `hello` refusal on the same open socket (U-C2)!
+  // Unicode NFD Korean title matches NFC query on `/resume` and `/sessions`.
+  const koreanNfd = '배포 체크리스트'.normalize('NFD')
+  const koreanNfc = '배포 체크리스트'.normalize('NFC')
+  await sendRaw([
+    { type: 'hello', version: 1, conversation: '9999aaaa-3333' },
+    { type: 'rename', title: koreanNfd },
+  ], 2)
+  const rNfcResume = await sendRaw([{ type: 'hello', version: 1, conversation: koreanNfc, resume: true }], 1)
+  check('Unicode NFD/NFC normalized titles resolve cleanly on --resume',
+    rNfcResume[0]?.type === 'ready' && rNfcResume[0].conversation === '9999aaaa-3333', JSON.stringify(rNfcResume[0]))
+
+  // Resuming an active turn-1 conversation (busy before state.sessions persistence) succeeds.
+  const liveSock = connect(sockPath)
+  liveSock.setEncoding('utf8')
+  const liveReader = new FrameReader()
+  const liveFrames: ServerFrame[] = []
+  liveSock.on('data', (chunk: string) => { for (const r of liveReader.push(chunk)) if (r.frame) liveFrames.push(r.frame as unknown as ServerFrame) })
+  await new Promise<void>((r) => liveSock.on('connect', () => r()))
+  liveSock.write(encode({ type: 'hello', version: 1, conversation: 'turn1-live' }))
+  await until(() => liveFrames.some((f) => f.type === 'ready'))
+  liveSock.write(encode({ type: 'message', text: 'first turn in flight' }))
+  await until(() => turn1Started, 2000)
+  const rLiveResume = await sendRaw([{ type: 'hello', version: 1, conversation: 'turn1-live', resume: true }], 1)
+  check('hello resume=<active turn-1 conversation> succeeds before state.sessions is persisted',
+    rLiveResume[0]?.type === 'ready' && rLiveResume[0].conversation === 'turn1-live' && rLiveResume[0].busy >= 1,
+    JSON.stringify(rLiveResume[0]))
+  releaseTurn1?.()
+  liveSock.destroy()
+
+  // Recovery from initial `hello` refusal on the same open socket (U-C2) + pre-ready `/sessions` + live `/rename` title sync!
   const connStates: Array<[string, string | undefined]> = []
+  const connFrames: ServerFrame[] = []
   const conn = new Connection({
     socketPath: sockPath,
     conversation: 'totally-missing-id',
     resume: true,
-    onFrame: () => {},
+    onFrame: (f) => connFrames.push(f),
     onState: (s, d) => connStates.push([s, d]),
   })
   conn.start()
   await until(() => connStates.some(([s, d]) => s === 'disconnected' && /refused/.test(d ?? '')))
   check('Connection reports refusal on invalid initial --resume without crashing',
     conn.connected === false && conn.hasBeenReady === false)
+  // Pre-ready `/sessions` succeeds on the still-open socket so the user can pick a real session!
+  const preReadySent = conn.send({ type: 'sessions' })
+  await until(() => connFrames.some((f) => f.type === 'sessions'))
+  check('Connection.send({ type: "sessions" }) works after initial --resume refusal before ready',
+    preReadySent === true && connFrames.some((f) => f.type === 'sessions' && f.items.length >= 3))
   // Now recover via switchTo(null) on the STILL-OPEN socket!
   conn.switchTo(null)
   await until(() => conn.connected === true)
   check('Connection.switchTo() recovers cleanly after initial hello refusal without deadlock',
     conn.connected === true && conn.hasBeenReady === true && typeof conn.conversation === 'string',
     `connected=${conn.connected} conv=${conn.conversation}`)
+  // `/rename` updates `conn.title` immediately via info.conversationTitle.
+  conn.send({ type: 'rename', title: 'Live Renamed' })
+  await until(() => conn.title === 'Live Renamed')
+  check('/rename updates Connection.title immediately for exit resumeHint',
+    conn.title === 'Live Renamed', `title=${JSON.stringify(conn.title)}`)
   conn.close()
 
   for (const fn of disposers) { try { fn() } catch { /* ignore */ } }
@@ -330,6 +400,7 @@ const listenPath = (stateDir: string) => {
   let exited = false
   const copied: string[] = []
   const sentFrames: any[] = []
+  const savedDrafts = new Map<string, string>()
   const app = new App({
     io: term.io,
     clock,
@@ -337,6 +408,8 @@ const listenPath = (stateDir: string) => {
     platform: 'darwin',
     copy: (txt) => { copied.push(txt); return 'osc52' },
     intercept: (txt) => cmds.intercept(txt),
+    saveDraft: (session, text) => { savedDrafts.set(session, text) },
+    loadDraft: (session) => savedDrafts.get(session) ?? '',
     backend: {
       send: (text) => { if (!online) return false; sentFrames.push({ type: 'message', text }); return true },
       cancel: () => {},
@@ -359,6 +432,7 @@ const listenPath = (stateDir: string) => {
 
   // Chronological history prepend: kept reply arrives BEFORE history(), history inserts ABOVE it and preserves newer lastAnswerText!
   app.message('ts-kept', 'newest kept reply', null, true)
+  check('answer message() alone sets hasConversationActivity=true', app.hasConversationActivity === true)
   app.history([
     { role: 'user', text: 'older question' },
     { role: 'assistant', text: 'older answer' },
@@ -412,22 +486,34 @@ const listenPath = (stateDir: string) => {
     app.status.tokens === 0 && app.status.contextPct === null && !app.editor.canUndo && app.hasConversationActivity === false,
     JSON.stringify({ tokens: app.status.tokens, pct: app.status.contextPct, undo: app.editor.canUndo, act: app.hasConversationActivity }))
 
-  // Modal picker (/sessions, /theme) protects an existing draft from /, Backspace, Ctrl+U/W/K/D!
+  // Modal picker (/sessions, /theme) protects an existing draft from /, Backspace, Ctrl+U/W/K/D/J/_!
   app.editor.set('important unsent draft')
+  app.editor.insert('!')
   cmds.intercept('/theme')
   term.type('\x7f') // Backspace on empty filter
   term.type('/')    // Slash on empty filter
   term.type('\x15') // Ctrl+U
   term.type('\x17') // Ctrl+W
+  term.type('\x1b[106;5u') // Ctrl+J (CSI u)
+  term.type('\x1b[127;5u') // Ctrl+Backspace (CSI u)
+  term.type('\x1f') // Ctrl+_ (undo)
   term.type('\x04') // Ctrl+D
-  check('modal /theme picker protects hidden draft from Backspace, /, Ctrl+U/W/D and does not exit',
-    app.picker !== null && app.editor.text === 'important unsent draft' && exited === false,
+  check('modal /theme picker protects hidden draft from Backspace, /, Ctrl+U/W/J/Backspace/_/D and does not exit',
+    app.picker !== null && app.editor.text === 'important unsent draft!' && exited === false,
     `picker=${app.picker !== null} draft=${JSON.stringify(app.editor.text)} exited=${exited}`)
   term.type('\x1b') // Esc closes picker
   clock.advance(ESCAPE_MS + 10)
-  check('Esc closes modal picker with hidden draft intact', app.picker === null && app.editor.text === 'important unsent draft')
+  check('Esc closes modal picker with hidden draft intact', app.picker === null && app.editor.text === 'important unsent draft!')
 
-  // /resume empty opens /sessions; /resume 1 before listing refuses cleanly (never switches to "1").
+  // Ctrl+D during Ctrl+R history search does not exit dsh even when box is empty.
+  app.editor.set('')
+  term.type('\x12') // Ctrl+R
+  term.type('\x04') // Ctrl+D while searching
+  check('Ctrl+D during Ctrl+R search does not exit dsh', exited === false)
+  term.type('\x1b')
+  clock.advance(ESCAPE_MS + 10)
+
+  // /resume empty opens /sessions; /resume 1 before listing refuses cleanly; /resume 9999 (4-digit UUID prefix) resolves server-side.
   sentFrames.length = 0
   app.editor.set('')
   cmds.intercept('/resume')
@@ -437,6 +523,11 @@ const listenPath = (stateDir: string) => {
   cmds.intercept('/resume 1')
   check('/resume 1 before /sessions refuses cleanly instead of creating conversation "1"',
     sentFrames.length === 0 && app.exportMarkdown().includes('run /sessions first'),
+    JSON.stringify(sentFrames))
+  sentFrames.length = 0
+  cmds.intercept('/resume 9999')
+  check('/resume 9999 (4+ digit numeric UUID prefix) routes to server-side resume instead of failing list index',
+    sentFrames.length === 1 && sentFrames[0].type === 'switchTo' && sentFrames[0].conv === '9999' && sentFrames[0].resume === true,
     JSON.stringify(sentFrames))
 
   // Offline /interview does not stick interview banner and restores command text; offline /remember restores too.
@@ -462,6 +553,24 @@ const listenPath = (stateDir: string) => {
     countTenant(afterTenantReady) - countTenant(beforeTenantReady) === 1,
     `delta=${countTenant(afterTenantReady) - countTenant(beforeTenantReady)}`)
 
+  // Re-selecting the current conversation via /resume does not send duplicate { type: 'history' }.
+  sentFrames.length = 0
+  cmds.intercept('/resume c-tenant')
+  sentFrames.length = 0
+  bind(app, { type: 'ready', version: 1, conversation: 'c-tenant', workspace: '/w', tenant: 'acme', model: 'm', busy: 0 }, cmds)
+  check('re-selecting the current conversation does not request duplicate history',
+    !sentFrames.some((f) => f.type === 'history'), JSON.stringify(sentFrames))
+
+  // Switching conversations with a paste chip in editor saves the unchipped pasted text to prevSession draft!
+  app.editor.set('')
+  const longPaste = Array.from({ length: 12 }, (_, i) => `pasted line ${i + 1}`).join('\n')
+  term.type(`\x1b[200~${longPaste}\x1b[201~`)
+  const hadChip = app.pasteChips >= 1 && !app.editor.text.includes('pasted line 1')
+  bind(app, { type: 'ready', version: 1, conversation: 'c-other', workspace: '/w', tenant: 'acme', model: 'm', busy: 0 }, cmds)
+  check('switching conversations unchips paste chips when saving the previous session draft',
+    hadChip && savedDrafts.get('c-tenant') === longPaste && app.pasteChips === 0,
+    `hadChip=${hadChip} saved=${JSON.stringify((savedDrafts.get('c-tenant') ?? '').slice(0, 40))} chips=${app.pasteChips}`)
+
   // Ctrl+F: grapheme backspace does not split ZWJ emoji, and escStops() is false while find bar is open.
   app.turnStarted()
   term.type('\x06') // Ctrl+F
@@ -486,7 +595,7 @@ const listenPath = (stateDir: string) => {
   app.stop(0)
 }
 
-rmSync(dir, { recursive: true, force: true })
+try { rmSync(dir, { recursive: true, force: true }) } catch { /* Windows EBUSY */ }
 const failed = results.filter((r) => !r.ok)
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`)
 process.exit(failed.length === 0 ? 0 : 1)

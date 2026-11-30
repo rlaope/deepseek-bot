@@ -101,7 +101,11 @@ export class Connection {
   /** Send a frame; false when there is no connection to send it on, or it is too large to be read (`tooLarge`). */
   send(frame: ClientFrame): boolean {
     const line = encode(frame)
-    if (!this.ready || this.socket === null || Buffer.byteLength(line) > MAX_FRAME_BYTES) return false
+    if (this.socket === null || this.socket.destroyed || this.socket.connecting || Buffer.byteLength(line) > MAX_FRAME_BYTES) return false
+    // The gateway accepts `sessions` and `status` before `ready` so a terminal whose initial `--resume`
+    // was refused can still list sessions or check status on the open socket.
+    const preReadyOk = frame.type === 'sessions' || frame.type === 'status'
+    if (!this.ready && !preReadyOk) return false
     this.socket.write(line)
     return true
   }
@@ -176,6 +180,8 @@ export class Connection {
           this.title = frame.title ?? ''
           this.pending = null
           this.o.onState('connected')
+        } else if (frame.type === 'info' && typeof frame.conversationTitle === 'string') {
+          this.title = frame.conversationTitle
         } else if (frame.type === 'error' && frame.hello === true) {
           this.stopHelloTimer()
           if (this.pending !== null) {

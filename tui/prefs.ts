@@ -5,9 +5,9 @@
  * or crashing on an unreadable file.
  */
 import { existsSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { atomicWriteFileSync } from '../core/state.js'
+import { expandDshHome } from './protocol.js'
 import { isThemeName, type ThemeName } from './render/style.js'
 
 export interface TuiPrefs {
@@ -17,9 +17,7 @@ export interface TuiPrefs {
 }
 
 export function prefsFile(env: Record<string, string | undefined> = process.env): string {
-  const configured = env.DSH_HOME !== undefined && env.DSH_HOME.trim() !== '' ? env.DSH_HOME.trim() : join(homedir(), '.dsh')
-  const home = configured === '~' ? homedir() : configured.startsWith('~/') || configured.startsWith('~\\') ? join(homedir(), configured.slice(2)) : configured
-  return join(home, 'tui-prefs.json')
+  return join(expandDshHome(env), 'tui-prefs.json')
 }
 
 export function loadTuiPrefs(file: string, env: Record<string, string | undefined> = process.env): TuiPrefs {

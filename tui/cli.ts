@@ -3,10 +3,9 @@
  * the tests can import them without starting a terminal.
  */
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join, resolve, win32 } from 'node:path'
 import type { App } from './app.js'
-import { NAME, type ClientFrame, type ConversationItem, type InlineAttachment, type ModelChoice, type ModelItem, type ServerFrame } from './protocol.js'
+import { expandDshHome, NAME, type ClientFrame, type ConversationItem, type InlineAttachment, type ModelChoice, type ModelItem, type ServerFrame } from './protocol.js'
 import { interviewPrompt } from './interview.js'
 import { expandPromptTemplate, loadCustomPrompts } from './prompts.js'
 import { exportTranscriptHtml, exportTranscriptMarkdown, loadLocalImageAttachment } from './transcript-tools.js'
@@ -30,14 +29,14 @@ export function parseArgs(argv: string[]): Args | { error: string } {
     if (eq !== -1) {
       const flag = raw.slice(0, eq)
       const val = raw.slice(eq + 1)
-      const key = (VALUE_FLAGS as Record<string, keyof Omit<Args, 'help'> | undefined>)[flag]
+      const key = Object.hasOwn(VALUE_FLAGS, flag) ? VALUE_FLAGS[flag as keyof typeof VALUE_FLAGS] : undefined
       if (key === undefined) return { error: t().unknownOption(raw) }
       if (val === '') return { error: t().needsValue(flag) }
       args[key] = val
       continue
     }
     const value = argv[i + 1]
-    const key = (VALUE_FLAGS as Record<string, keyof Omit<Args, 'help'> | undefined>)[raw]
+    const key = Object.hasOwn(VALUE_FLAGS, raw) ? VALUE_FLAGS[raw as keyof typeof VALUE_FLAGS] : undefined
     if (key === undefined) return { error: t().unknownOption(raw) }
     if (value === undefined || value.startsWith('--')) return { error: t().needsValue(raw) }
     args[key] = value
@@ -65,9 +64,7 @@ const isOwnFlag = (arg: string): boolean => {
  * harness finds it: a blank `DSH_HOME` is unset, a leading `~` is the home directory, and the result is absolute.
  */
 export function harnessProfile(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  const configured = env.DSH_HOME !== undefined && env.DSH_HOME.trim() !== '' ? env.DSH_HOME : join(homedir(), '.dsh')
-  const home = configured === '~' ? homedir() : configured.startsWith('~/') || configured.startsWith('~\\') ? join(homedir(), configured.slice(2)) : configured
-  return existsSync(join(resolve(home), 'profiles', name, 'package.json'))
+  return existsSync(join(resolve(expandDshHome(env)), 'profiles', name, 'package.json'))
 }
 
 /**
@@ -187,7 +184,8 @@ const NO_ARG_COMMANDS = new Set<CommandName>(['new', 'prompts', 'watches', 'stat
 
 export function parseCommand(text: string): { name: CommandName; args: string } | null {
   const trimmed = text.trim()
-  const m = /^\/([a-z]+)(?:\s+(.*))?$/is.exec(trimmed)
+  // Require horizontal whitespace (space/tab) after a command name so `/tenant\nacme` is sent as prose, not a command.
+  const m = /^\/([a-z]+)(?:[ \t]+(.*))?$/is.exec(trimmed)
   if (m === null) return null
   const name = m[1].toLowerCase()
   if (!(COMMANDS as readonly string[]).includes(name)) return null
@@ -316,6 +314,7 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
     }
     // Defer clearing the screen until the gateway confirms the new conversation on `ready`,
     // so a refused switch (`rolledBack`) never destroys an active turn's UI.
+    pendingSwitchNotice = null
     link.switchTo(clean, tenant, true)
     // Asked for on ready: sent now it would reach the old conversation, and a refusal would show it twice.
     wantHistory = true
@@ -352,12 +351,14 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
       const { name, args } = command
       switch (name) {
         case 'new':
+          wantHistory = false
           pendingSwitchNotice = `${t().newConversation}${link.tenant !== undefined ? ` · tenant ${link.tenant}` : ''}`
           link.switchTo(null, link.tenant)
           break
         case 'tenant':
           // A conversation's workspace is fixed when it starts (a session resumes in the directory it
           // was created in), so changing tenant means a new conversation there.
+          wantHistory = false
           pendingSwitchNotice = args === '' ? `${t().newConversation} · ${t().defaultWorkspace}` : `${t().newConversation} · tenant ${args}`
           link.switchTo(null, args === '' ? undefined : args)
           break
@@ -371,7 +372,8 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
             if (!link.send({ type: 'sessions' })) offline()
             break
           }
-          if (/^\d+$/.test(args)) {
+          // List indices are 1..50; leave 4+ digit numeric strings for server-side UUID-prefix resolution.
+          if (/^\d{1,3}$/.test(args)) {
             if (listed.length === 0) { app.notice(t().resumeListFirst, 'error'); break }
             const n = Number(args)
             if (!Number.isInteger(n) || n < 1 || n > listed.length) {
@@ -664,9 +666,13 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
       if (tenant !== null && (conv !== lastConversation || tenant !== lastTenant)) {
         app.notice(t().tenantTalking(tenant), 'info')
       }
+      // Only fetch history on initial connect (`lastConversation === null`) or when switching to a
+      // different conversation; re-selecting the current one must not stack duplicate history blocks.
+      const needHistory = wantHistory && (lastConversation === null || changed)
+      if (wantHistory && !needHistory) wantHistory = false
       if (conv !== null) lastConversation = conv
       lastTenant = tenant
-      if (wantHistory && link.send({ type: 'history' })) wantHistory = false
+      if (needHistory && link.send({ type: 'history' })) wantHistory = false
     },
     rolledBack(message) {
       sessionFilter = ''

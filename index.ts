@@ -607,7 +607,7 @@ export function apply(ctx, config) {
    * case-insensitive `/rename` title) against persisted conversations on `channel`.
    */
   function resolveConversation(channel: string, rawQuery: string, tenant?: string | null): { conversation: string } | { error: string } {
-    const query = rawQuery.trim()
+    const query = rawQuery.normalize('NFC').trim()
     if (query === '') return { error: 'no conversation specified' }
     const prefix = `${channel}:`
     const conversations = (state.usage?.conversations ?? {}) as Record<string, { turns?: number; lastAt?: number }>
@@ -618,7 +618,7 @@ export function apply(ctx, config) {
         conversation: key.slice(prefix.length),
         lastAt: Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? 0),
         tenant: tenantOf(key),
-        title: (state.titles?.[key] ?? '').trim(),
+        title: (state.titles?.[key] ?? '').normalize('NFC').trim(),
       }))
     // Exact conversation ID always wins (even across tenants, so boundTenant can report tenantMismatch).
     const exact = all.find((item) => item.conversation === query)
@@ -669,7 +669,7 @@ export function apply(ctx, config) {
   async function listConversations(channel: string, limit = 50, query?: string) {
     const prefix = `${channel}:`
     const conversations = (state.usage?.conversations ?? {}) as Record<string, { turns?: number; lastAt?: number }>
-    const q = (query ?? '').trim().toLowerCase()
+    const q = (query ?? '').normalize('NFC').trim().toLowerCase()
     const all = Object.entries(state.sessions as Record<string, string>)
       .filter(([key]) => key.startsWith(prefix))
       .map(([key, sessionId]) => ({
@@ -696,11 +696,11 @@ export function apply(ctx, config) {
     }
     const mapped = items.map(({ key, ...item }) => ({ ...item, title: state.titles?.[key] ?? titles.get(item.sessionId) ?? '' }))
     if (q === '') return mapped
-    return mapped.filter((item) =>
-      item.conversation.toLowerCase().includes(q)
-      || item.title.toLowerCase().includes(q)
-      || (item.tenant ?? '').toLowerCase().includes(q),
-    ).slice(0, limit)
+    const words = q.split(/\s+/).filter(Boolean)
+    return mapped.filter((item) => {
+      const haystack = `${item.conversation} ${item.title.normalize('NFC')} ${item.tenant ?? ''}`.toLowerCase()
+      return words.every((w) => haystack.includes(w))
+    }).slice(0, limit)
   }
 
   /**
@@ -720,7 +720,18 @@ export function apply(ctx, config) {
     } finally { lines.close(); input.destroy() }
   }
 
-  /** Extract visible text from a DSH session event content field, stripping adapter prompt framing for user turns. */
+  // Harness-injected boilerplate messages that arrive as `user/message` with no `source.kind`
+  // (matches recall/deepbot-recall.ts BOILERPLATE_PREFIXES).
+  const SESSION_BOILERPLATE_PREFIXES = [
+    'Time sampled while preparing',
+    'Current runtime context.',
+    'The approval policy changed',
+    'You are a delegated subagent',
+    '<system-reminder>',
+    'Background subagent ',
+  ]
+
+  /** Extract visible text from a DSH session event content field, skipping harness boilerplate and stripping prompt framing. */
   function extractSessionText(content: unknown, role: 'user' | 'assistant'): string {
     let raw = ''
     if (typeof content === 'string') {
@@ -734,6 +745,7 @@ export function apply(ctx, config) {
     raw = raw.trim()
     if (raw === '') return ''
     if (role === 'user') {
+      if (SESSION_BOILERPLATE_PREFIXES.some((prefix) => raw.startsWith(prefix))) return ''
       const idx = raw.lastIndexOf('[user message]')
       if (idx !== -1) raw = raw.slice(idx + '[user message]'.length).trim()
     } else {
@@ -752,11 +764,11 @@ export function apply(ctx, config) {
       lease = await query.observeSession(sessionId, { projectionMode: 'none' })
       const rows: Array<{ role: 'user' | 'assistant'; text: string }> = []
       for (const event of lease?.events ?? []) {
-        const speaker = event?.data?.speaker ?? event?.data?.message?.speaker
-        if (event?.type === 'user/message' && (speaker === undefined || speaker === 'user')) {
+        const sourceKind: string | null = event?.data?.message?.source?.kind ?? event?.data?.source?.kind ?? event?.data?.kind ?? null
+        if (event?.type === 'user/message' && (sourceKind === null || sourceKind === 'user')) {
           const text = extractSessionText(event.data?.content ?? event.data?.message?.content, 'user')
           if (text !== '') rows.push({ role: 'user', text: text.length > 8000 ? `${text.slice(0, 8000)}… ${say.charsLeftOut(text.length - 8000)}` : text })
-        } else if (event?.type === 'assistant/message' && (speaker === undefined || speaker === 'model')) {
+        } else if (event?.type === 'assistant/message' && (sourceKind === null || sourceKind === 'model')) {
           const text = extractSessionText(event.data?.message?.content ?? event.data?.content, 'assistant')
           if (text !== '') rows.push({ role: 'assistant', text: text.length > 8000 ? `${text.slice(0, 8000)}… ${say.charsLeftOut(text.length - 8000)}` : text })
         }
@@ -2828,9 +2840,11 @@ export function apply(ctx, config) {
     resolveConversation: (channel: string, query: string, tenant?: string | null) => resolveConversation(channel, query, tenant),
     titleOf: (key: string) => state.titles?.[key] ?? '',
     renameConversation: (key: string, rawTitle: string) => {
-      const clean = rawTitle.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80)
+      const clean = rawTitle.normalize('NFC').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80)
       if (clean === '') return 'could not rename: title must not be empty'
       state.titles = { ...(state.titles ?? {}), [key]: clean }
+      // Preserve an existing touched timestamp, while giving pre-first-turn titles a timestamp so abandoned ones expire.
+      if (state.touched[key] === undefined) state.touched[key] = Date.now()
       saveStateNow()
       log(`renamed ${key} to "${clean}"`)
       const hasSession = Object.hasOwn(state.sessions, key)

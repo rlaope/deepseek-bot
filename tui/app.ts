@@ -389,6 +389,8 @@ export class App {
     if ('session' in patch && this.status.session !== prevSession) {
       if (prevSession) {
         this.o.saveDraft?.(prevSession, this.unchipped(this.editor.text))
+        this.pastes.clear()
+        this.sentChips.clear()
         const restored = this.status.session ? (this.o.loadDraft?.(this.status.session) ?? '') : ''
         this.editor.set(restored)
         this.editor.clearUndo()
@@ -460,6 +462,10 @@ export class App {
     }
     if (n === 0) {
       this.choice = null
+      this.panel = { agents: [], jobs: [] }
+      this.panelIndex = 0
+      this.focus = 'editor'
+      if (this.panelTimer !== null) { this.clock.clearTimer(this.panelTimer); this.panelTimer = null }
       if (this.pending.length > 0) {
         this.backToBox(this.pending.splice(0).map((p) => p.text))
       }
@@ -792,7 +798,7 @@ export class App {
    */
   message(ts: string, text: string, replace: string | null, answer = false): void {
     this.noteInterview(text)
-    if (answer && text.trim() !== '') this.lastAnswerText = text
+    if (answer && text.trim() !== '') { this.lastAnswerText = text; this.hasActivity = true }
     const known = this.posted.get(replace ?? ts)
     const streamed = this.answer ?? this.turnBlock
     if (known !== undefined) {
@@ -1091,7 +1097,10 @@ export class App {
       this.choice = null
       this.lastAnswerText = ''
       this.hasActivity = false
-      this.pastes.clear()
+      // Keep paste chips still referenced in the current draft until setStatus() unchips & saves it.
+      for (const chip of [...this.pastes.keys()]) {
+        if (!this.editor.text.includes(chip)) this.pastes.delete(chip)
+      }
       this.sentChips.clear()
       this.editor.clearUndo()
     }
@@ -1105,6 +1114,7 @@ export class App {
   history(items: Array<{ role: 'user' | 'assistant'; text: string }>): void {
     if (items.length === 0) return
     this.hasActivity = true
+    this.gapped = false
     const blocks: Block[] = [noticeBlock(t().earlier(items.length), 'info', this.mode)]
     let histLastAnswer = ''
     for (const item of items) {
@@ -1493,6 +1503,7 @@ export class App {
   private onSearchKey(key: KeyEvent): boolean {
     const s = this.search!
     if (key.ctrl && key.name === 'char' && key.ch === 'r') { s.skip++; this.showSearchMatch(); return true }
+    if (key.ctrl && key.name === 'char' && key.ch === 'd') return true
     const cancel = key.name === 'escape' || (key.ctrl && key.name === 'char' && (key.ch === 'g' || key.ch === 'c'))
     if (cancel) { this.editor.set(s.original); this.search = null; this.terminal.requestRender(true); return true }
     if (key.name === 'enter' && !key.alt && !key.shift) {
@@ -1556,8 +1567,11 @@ export class App {
     }
     if (key.ctrl) {
       if (key.name === 'char' && key.ch === 'c') { this.closePicker(); return true }
-      // Modal pickers shield the hidden draft and prevent accidental Ctrl+D exit or Ctrl+U/W/K draft deletion.
-      if (p.spec.modal === true && key.name === 'char' && ['d', 'u', 'w', 'k'].includes(key.ch ?? '')) return true
+      // Modal pickers shield the hidden draft and prevent accidental Ctrl+D exit or Ctrl+U/W/K/J/_/Backspace draft mutation.
+      if (p.spec.modal === true) {
+        if (key.name === 'backspace') return true
+        if (key.name === 'char' && ['d', 'u', 'w', 'k', 'j', '_', '-'].includes(key.ch ?? '')) return true
+      }
       return false
     }
     switch (key.name) {

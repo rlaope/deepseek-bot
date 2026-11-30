@@ -298,11 +298,14 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
           if (rawAsked === null || rawAsked === '' || rawAsked.length > 80 || /[\x00-\x1f\x7f-\x9f]/.test(rawAsked)) {
             return refuse(client, 'bad-frame', 'resume requires a conversation id, prefix, "last", or title', true)
           }
+          const liveKey = `${LOCAL_CHANNEL}:${rawAsked}`
           const live = NAME.test(rawAsked) && (
             tenants.has(rawAsked)
             || kept.has(rawAsked)
             || [...clients].some((c) => c.conversation === rawAsked)
             || [...questions.values()].some((q) => q.conversation === rawAsked)
+            || (host.busy?.(liveKey) ?? 0) > 0
+            || host.sessionFor?.(liveKey) != null
           )
           if (!live && host.resolveConversation !== undefined) {
             const resolved = host.resolveConversation(LOCAL_CHANNEL, rawAsked, tenant)
@@ -498,13 +501,16 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
       case 'rename': {
         if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
         if (typeof frame.title !== 'string' || frame.title.trim() === '') return refuse(client, 'bad-frame', 'rename needs a non-empty title')
-        const key = `${LOCAL_CHANNEL}:${client.conversation}`
+        const conv = client.conversation
+        const key = `${LOCAL_CHANNEL}:${conv}`
         let failed = false
         const body = await Promise.resolve(host.renameConversation?.(key, frame.title.trim()) ?? 'could not rename: rename unavailable').catch((e) => {
           failed = true
           return `could not rename: ${String((e as Error)?.message ?? e)}`
         })
-        send(client, { type: 'info', title: 'rename', body, kind: failed || body.startsWith('could not rename:') ? 'error' : 'ok' })
+        const isErr = failed || body.startsWith('could not rename:')
+        const conversationTitle = !isErr ? (host.titleOf?.(key) ?? '') : undefined
+        send(client, { type: 'info', title: 'rename', body, kind: isErr ? 'error' : 'ok', ...(conversationTitle ? { conversationTitle } : {}) })
         return
       }
       case 'pin': {
@@ -521,7 +527,9 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
       }
       case 'history': {
         if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
-        const items = await (host.conversationHistory?.(LOCAL_CHANNEL, client.conversation) ?? Promise.resolve([])).catch(() => [])
+        const asked = client.conversation
+        const items = await (host.conversationHistory?.(LOCAL_CHANNEL, asked) ?? Promise.resolve([])).catch(() => [])
+        if (client.conversation !== asked) return
         send(client, { type: 'history', items })
         return
       }

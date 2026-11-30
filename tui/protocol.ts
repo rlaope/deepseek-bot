@@ -82,7 +82,7 @@ export type ServerFrame =
   | { type: 'withdrawn'; ids: string[]; asked?: string[]; stop?: boolean }
   | { type: 'sessions'; items: ConversationItem[] }
   | { type: 'history'; items: Array<{ role: 'user' | 'assistant'; text: string }> }
-  | { type: 'info'; title: string; body: string; kind?: 'info' | 'ok' | 'error' }
+  | { type: 'info'; title: string; body: string; kind?: 'info' | 'ok' | 'error'; conversationTitle?: string }
   | { type: 'panel'; agents: AgentItem[]; jobs: JobItem[]; usage: Usage }
   | { type: 'question'; id: string; questions: QuestionItem[] }
   | { type: 'question.close'; id: string }
