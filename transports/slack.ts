@@ -28,20 +28,27 @@ import { numberedParts } from './parts.js'
 import { reactionMarks, type MarkOutcome } from './marks.js'
 import { LATER_NOT_SHOWN, OWN_MARKER, OWN_NOTE, deltaLines, pointerAfter, quoted } from './history.js'
 
-export function createSlackApi({ cfg, log, sessionCwd }) {
+export function createSlackApi({ cfg, log, sessionCwd, signal }: { cfg: any; log: any; sessionCwd: any; signal?: AbortSignal }) {
+  const HTTP_TIMEOUT_MS = Number(cfg?.httpTimeoutMs) > 0 ? Number(cfg.httpTimeoutMs) : 20_000
+  const TRANSFER_TIMEOUT_MS = Number(cfg?.transferTimeoutMs) > 0 ? Number(cfg.transferTimeoutMs) : 60_000
+  const reqSignal = (ms: number): AbortSignal => {
+    const t = AbortSignal.timeout(ms)
+    return signal !== undefined ? AbortSignal.any([t, signal]) : t
+  }
   // ── Slack Web API (built-in fetch) ────────────────────────────────────────
-  async function slackPost<T extends SlackResponse = SlackResponse>(token: string, method: string, body: Record<string, unknown>): Promise<T> {
+  async function slackPost<T extends SlackResponse = SlackResponse>(token: string, method: string, body: Record<string, unknown>, overrideSignal?: AbortSignal): Promise<T> {
     const res = await fetch(`https://slack.com/api/${method}`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify(body ?? {}),
+      signal: overrideSignal ?? reqSignal(HTTP_TIMEOUT_MS),
     })
     return (await res.json()) as T
   }
   async function slackGet<T extends SlackResponse = SlackResponse>(token: string, method: string, params: Record<string, string> = {}): Promise<T> {
     const url = new URL(`https://slack.com/api/${method}`)
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v)
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: reqSignal(HTTP_TIMEOUT_MS) })
     return (await res.json()) as T
   }
 
@@ -236,7 +243,7 @@ export function createSlackApi({ cfg, log, sessionCwd }) {
       fetchBytes: async () => {
         const url = file.url_private_download ?? file.url_private
         if (!url) throw new Error('no download url on this file')
-        const res = await fetch(url, { headers: { Authorization: `Bearer ${botToken}` } })
+        const res = await fetch(url, { headers: { Authorization: `Bearer ${botToken}` }, signal: reqSignal(TRANSFER_TIMEOUT_MS) })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         return Buffer.from(await res.arrayBuffer())
       },
@@ -368,13 +375,19 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
 
   let stopped = false
   let connected = false
+  let connecting = false
+  let connGen = 0
   let backoff = 1000
   let attempts = 0
   let failures = 0
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let watchdogTimer: ReturnType<typeof setInterval> | null = null
+  let openTimer: ReturnType<typeof setTimeout> | null = null
+  const shutdownAbort = new AbortController()
+  const TRANSFER_TIMEOUT_MS = Number(cfg?.transferTimeoutMs) > 0 ? Number(cfg.transferTimeoutMs) : 60_000
+  const HANDSHAKE_TIMEOUT_MS = Number(cfg?.handshakeTimeoutMs) > 0 ? Number(cfg.handshakeTimeoutMs) : 20_000
 
-  const api = createSlackApi({ cfg, log, sessionCwd: host.sessionCwd })
+  const api = createSlackApi({ cfg, log, sessionCwd: host.sessionCwd, signal: shutdownAbort.signal })
 
   /**
    * Resolve the credentials. Explicit, never lazy: a scenario or self-test run has
@@ -502,11 +515,11 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       reconnectTimer = null
       if (stopped) return
       connectInternal().catch((e) => {
+        if (stopped) return
         failures++
         attempts++
         onHealth({ connectAttempts: attempts, consecutiveFailures: failures, lastError: String(e?.message ?? e) })
         log(`reconnect failed (${failures} in a row): ${String(e?.message ?? e)} — still trying`)
-        backoff = Math.min(backoff * 2, 60000)
         scheduleReconnect()
       })
     }, delay)
@@ -519,7 +532,7 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     if (watchdogTimer !== null) return
     watchdogTimer = setInterval(() => {
       if (stopped) return
-      if (!connected && reconnectTimer === null) {
+      if (!connected && !connecting && reconnectTimer === null) {
         log('watchdog: not connected and nothing scheduled — re-arming')
         scheduleReconnect(0)
       }
@@ -535,11 +548,52 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
 
   async function connectInternal(): Promise<void> {
     if (stopped) return
-    const url = await openConnection()
-    const socket = new WebSocketImpl(url as string)
+    connecting = true
+    const gen = ++connGen
+    let url: string
+    try {
+      url = await openConnection()
+    } catch (e) {
+      if (gen === connGen) connecting = false
+      throw e
+    }
+    if (stopped || gen !== connGen) {
+      if (gen === connGen) connecting = false
+      return
+    }
+    const prev = ws
+    if (openTimer !== null) { clearTimeout(openTimer); openTimer = null }
+    let socket: WebSocket
+    try {
+      socket = new WebSocketImpl(url as string)
+    } catch (e) {
+      if (gen === connGen) connecting = false
+      throw e
+    }
     ws = socket
+    if (prev !== null && prev !== socket) {
+      try { prev.close() } catch { /* ignore */ }
+    }
+    const handshakeTimeoutMs = Number(cfg.handshakeTimeoutMs) > 0 ? Number(cfg.handshakeTimeoutMs) : HANDSHAKE_TIMEOUT_MS
+    openTimer = setTimeout(() => {
+      openTimer = null
+      if (stopped || ws !== socket || connected) return
+      connecting = false
+      ws = null
+      connected = false
+      log('Socket Mode handshake timed out — reconnecting')
+      try { socket.close() } catch { /* ignore */ }
+      onHealth({ connected: false, disconnectedAt: Date.now(), lastError: 'Socket Mode handshake timed out' })
+      scheduleReconnect()
+    }, handshakeTimeoutMs)
 
     socket.addEventListener('open', () => {
+      if (stopped || ws !== socket) {
+        try { socket.close() } catch { /* ignore */ }
+        return
+      }
+      if (openTimer !== null) { clearTimeout(openTimer); openTimer = null }
+      connecting = false
       connected = true
       backoff = 1000
       failures = 0
@@ -549,6 +603,7 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     })
 
     socket.addEventListener('message', (msg: MessageEvent) => {
+      if (stopped || ws !== socket) return
       let env: SlackEnvelope
       try { env = JSON.parse(String(msg.data)) } catch { return }
       // Every envelope must be acknowledged within 3 seconds.
@@ -583,6 +638,10 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     })
 
     socket.addEventListener('close', () => {
+      if (ws !== socket) return
+      if (openTimer !== null) { clearTimeout(openTimer); openTimer = null }
+      connecting = false
+      ws = null
       if (stopped) return
       connected = false
       onHealth({ connected: false, disconnectedAt: Date.now() })
@@ -591,6 +650,8 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     })
 
     socket.addEventListener('error', (e: Event) => {
+      if (stopped || ws !== socket) return
+      connecting = false
       connected = false
       const detail = String((e as { message?: string }).message ?? '') || 'WebSocket error'
       onHealth({ connected: false, lastError: detail })
@@ -691,7 +752,11 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
         log(`upload failed at getUploadURLExternal: ${started.error ?? 'no url'}`)
         return false
       }
-      const put = await fetch(started.upload_url, { method: 'POST', body: bytes })
+      const put = await fetch(started.upload_url, {
+        method: 'POST',
+        body: bytes,
+        signal: AbortSignal.any([AbortSignal.timeout(TRANSFER_TIMEOUT_MS), shutdownAbort.signal]),
+      })
       if (put.ok !== true && put.status !== 200) {
         log(`upload failed sending bytes: HTTP ${put.status}`)
         return false
@@ -784,6 +849,7 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
         showing(where, 'sessions')
       } else {
         if (sessions === false) sessionsStatus = false
+        if (over) return
         const assistant = await attempt('assistant.threads.setStatus', workingText, assistantStatus)
         if (assistant === true) {
           assistantStatus = true
@@ -966,7 +1032,8 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
           }
           s.ts = r.ts ?? null
         } else {
-          const r = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.appendStream', { channel, ts: s.ts, markdown_text: text }))
+          const sig = stopped ? AbortSignal.timeout(2500) : undefined
+          const r = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.appendStream', { channel, ts: s.ts, markdown_text: text }, sig))
           if (!r.ok) {
             log(`stream: chat.appendStream failed (${r.error})`)
             if (r.error === 'message_not_in_streaming_state' || r.error === 'stopped_by_user') { s.dead = true; return }
@@ -997,15 +1064,17 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       // spread over a minute, since three tries in one rate window would all be refused together.
       if (!s.stopped && !s.dead) {
         for (let tries = 0; ; tries++) {
-          const r = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.stopStream', { channel, ts: s.ts }))
+          const sig = stopped ? AbortSignal.timeout(2500) : undefined
+          const r = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.stopStream', { channel, ts: s.ts }, sig))
           if (r.ok || r.error === 'message_not_in_streaming_state') break
-          if (tries >= STOP_PAUSES.length) { log(`stream: chat.stopStream failed (${r.error}) — its message is left`); return }
+          if (stopped || tries >= STOP_PAUSES.length) { log(`stream: chat.stopStream failed (${r.error}) — its message is left`); return }
           await new Promise((resolve) => setTimeout(resolve, stopRetryMs * STOP_PAUSES[tries]).unref?.())
         }
         s.stopped = true
       }
       if (how.remove) {
-        const d = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.delete', { channel, ts: s.ts }))
+        const sig = stopped ? AbortSignal.timeout(2500) : undefined
+        const d = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.delete', { channel, ts: s.ts }, sig))
         if (!d.ok) log(`stream: the streamed message could not be deleted (${d.error})`)
       }
     }).catch((e) => log(`stream: ${String((e as Error)?.message ?? e)}`))
@@ -1111,12 +1180,16 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       return api.slackGet<SlackHistoryResponse>(requireToken(), 'conversations.history', { channel, limit: String(limit) })
     },
 
-    /** Whether a socket is open right now, without closing it. */
-    hasSocket(): boolean { return ws !== null },
+    /** Whether a socket is actually open right now, without closing it. */
+    hasSocket(): boolean { return ws !== null && connected },
 
     /** @returns whether a socket was actually open, so the caller can say so. */
     async close(): Promise<boolean> {
       stopped = true
+      connecting = false
+      connGen++
+      shutdownAbort.abort()
+      if (openTimer !== null) { clearTimeout(openTimer); openTimer = null }
       if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null }
       if (watchdogTimer !== null) { clearInterval(watchdogTimer); watchdogTimer = null }
       const hadSocket = ws !== null

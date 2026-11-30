@@ -5,7 +5,7 @@
  * or a full disk (`ENOSPC`) mid-write never leaves a truncated state file behind.
  */
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { emptyUsageStore } from '../usage.js'
 
@@ -15,14 +15,25 @@ const sleepSync = (ms: number) => {
 
 /**
  * Write `data` to `filePath` atomically via a temporary file in the same directory.
- * Cleans up the temporary file if writing or renaming fails.
+ * Flushes (`fsyncSync`) before renaming so a sudden power loss or hard kill does not leave a
+ * zero-length or truncated file, and cleans up the temporary file if writing or renaming fails.
  */
 export function atomicWriteFileSync(filePath: string, data: string, options?: { mode?: number }): void {
   const dir = dirname(filePath)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   const tmp = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
   try {
-    writeFileSync(tmp, data, options?.mode !== undefined ? { mode: options.mode } : undefined)
+    const fd = openSync(tmp, 'w', options?.mode)
+    try {
+      const buf = Buffer.from(data, 'utf8')
+      let written = 0
+      while (written < buf.length) {
+        written += writeSync(fd, buf, written, buf.length - written)
+      }
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
     let attempts = 0
     while (true) {
       try {

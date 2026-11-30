@@ -61,6 +61,17 @@ const ALERT_MIN_MS = Number(process.env.DEEPBOT_ALERT_MIN_MS ?? 30 * 60 * 1000)
 const STATE_FILE = process.env.DEEPBOT_HEALTH_STATE ?? join(DSH_HOME, 'slack-state', 'health-probe.json')
 const CREDENTIALS = join(DSH_HOME, '.env')
 const RECOVERY_WAIT_MS = Number(process.env.DEEPBOT_RECOVERY_WAIT_MS ?? 45000)
+const RESTART_COOLDOWN_MS = Number(process.env.DEEPBOT_RESTART_COOLDOWN_MS ?? 15 * 60 * 1000)
+
+function pidAlive(pid: unknown): boolean {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e: any) {
+    return e?.code === 'EPERM'
+  }
+}
 
 function readHealth() {
   if (!existsSync(HEALTH_FILE)) return { missing: true }
@@ -149,6 +160,7 @@ async function alert(text, slot = 'lastAlertAt') {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
         body: JSON.stringify({ channel: dest, text }),
+        signal: AbortSignal.timeout(15_000),
       })
       const body = (await res.json()) as { ok?: boolean, error?: string }
       if (!body.ok) return `alert failed: ${body.error}`
@@ -157,6 +169,7 @@ async function alert(text, slot = 'lastAlertAt') {
         method: 'POST',
         headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: text.slice(0, 2000), allowed_mentions: { parse: [] } }),
+        signal: AbortSignal.timeout(15_000),
       })
       if (!res.ok) return `alert failed: HTTP ${res.status}`
     } else if (platform === 'telegram') {
@@ -164,6 +177,7 @@ async function alert(text, slot = 'lastAlertAt') {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chat_id: dest, text: text.slice(0, 4096) }),
+        signal: AbortSignal.timeout(15_000),
       })
       const body = (await res.json()) as { ok?: boolean, description?: string }
       if (!body.ok) return `alert failed: ${body.description ?? `HTTP ${res.status}`}`
@@ -252,10 +266,28 @@ if (statusOnly || problem === null) {
 }
 
 console.log(`unhealthy — ${problem}`)
-const restartResult = restartService()
-console.log(`  ${restartResult}`)
-const recovered = await waitForRecovery(RECOVERY_WAIT_MS)
-console.log(recovered ? '  recovered after restart' : '  did NOT recover within the wait window')
+const probeState = loadProbeState()
+const heartbeatFresh = typeof health.updatedAt === 'number' && (Date.now() - health.updatedAt) <= STALE_MS
+const aliveAndRetrying = pidAlive(health.pid) && heartbeatFresh
+const inRestartCooldown = aliveAndRetrying
+  && typeof probeState.lastRestartAttemptAt === 'number'
+  && (Date.now() - probeState.lastRestartAttemptAt) < RESTART_COOLDOWN_MS
+
+let restartResult: string
+let recovered = false
+if (inRestartCooldown) {
+  restartResult = 'restart skipped (cooldown — gateway process alive and retrying)'
+  console.log(`  ${restartResult}`)
+} else {
+  restartResult = restartService()
+  console.log(`  ${restartResult}`)
+  if (!dryRun && restartResult === 'restart requested') {
+    probeState.lastRestartAttemptAt = Date.now()
+    saveProbeState(probeState)
+  }
+  recovered = await waitForRecovery(RECOVERY_WAIT_MS)
+  console.log(recovered ? '  recovered after restart' : '  did NOT recover within the wait window')
+}
 
 if (recovered) {
   const state = loadProbeState(); state.lastRestartAt = Date.now(); saveProbeState(state)
