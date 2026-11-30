@@ -18,7 +18,7 @@ const sleepSync = (ms: number) => {
  * Flushes (`fsyncSync`) before renaming so a sudden power loss or hard kill does not leave a
  * zero-length or truncated file, and cleans up the temporary file if writing or renaming fails.
  */
-export function atomicWriteFileSync(filePath: string, data: string, options?: { mode?: number }): void {
+export function atomicWriteFileSync(filePath: string, data: string, options?: { mode?: number; fsync?: boolean }): void {
   const dir = dirname(filePath)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   const tmp = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
@@ -30,7 +30,7 @@ export function atomicWriteFileSync(filePath: string, data: string, options?: { 
       while (written < buf.length) {
         written += writeSync(fd, buf, written, buf.length - written)
       }
-      fsyncSync(fd)
+      if (options?.fsync !== false) fsyncSync(fd)
     } finally {
       closeSync(fd)
     }
@@ -167,7 +167,7 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
     droppedChannels.add(key.split(':')[0])
     dropped++
   }
-  if (droppedChannels.size > 0 && state.platformOf) {
+  if (state.platformOf) {
     const activeChannels = new Set<string>()
     for (const key of [
       ...Object.keys(state.sessions),
@@ -179,8 +179,10 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
       ...Object.keys(state.routes ?? {}),
       ...Object.keys(conversations),
     ]) activeChannels.add(key.split(':')[0])
-    for (const ch of droppedChannels) {
-      if (!activeChannels.has(ch)) delete state.platformOf[ch]
+    for (const ch of Object.keys(state.platformOf)) {
+      if (droppedChannels.has(ch) || !activeChannels.has(ch)) {
+        if (!activeChannels.has(ch)) delete state.platformOf[ch]
+      }
     }
   }
   for (const [key, choice] of Object.entries(state.models ?? {}) as Array<[string, { at?: number }]>) {
@@ -204,18 +206,20 @@ export function createStateStore(options: {
   log?: (...parts: unknown[]) => void
   debounceMs?: number
 }) {
+  const MAX_SEEN = 10_000
   const state = loadStateFile(options.statePath, options.log)
   const debounceMs = options.debounceMs ?? 500
   let saveTimer: ReturnType<typeof setTimeout> | null = null
+  let pendingPrune = false
 
   function prune() {
     return pruneStateData(state, options.retentionDays, options.log)
   }
 
-  function writeNow(withPrune: boolean) {
+  function writeNow(withPrune: boolean, fsync = true) {
     try {
       if (withPrune) prune()
-      atomicWriteFileSync(options.statePath, JSON.stringify(state, null, 1))
+      atomicWriteFileSync(options.statePath, JSON.stringify(state, null, 1), { fsync })
     } catch (e) {
       options.log?.('state write failed', String(e))
     }
@@ -223,23 +227,41 @@ export function createStateStore(options: {
 
   function saveNow() {
     if (saveTimer !== null) { clearTimeout(saveTimer); saveTimer = null }
-    writeNow(true)
+    pendingPrune = false
+    writeNow(true, true)
+  }
+
+  function scheduleSave(withPrune: boolean) {
+    if (withPrune) pendingPrune = true
+    if (saveTimer !== null) return
+    saveTimer = setTimeout(() => {
+      const doPrune = pendingPrune
+      saveTimer = null
+      pendingPrune = false
+      writeNow(doPrune, true)
+    }, debounceMs)
+    saveTimer.unref?.()
   }
 
   function save() {
-    if (saveTimer !== null) return
-    saveTimer = setTimeout(() => {
-      saveTimer = null
-      writeNow(true)
-    }, debounceMs)
+    scheduleSave(true)
   }
 
   function alreadySeen(eventId: string | undefined): boolean {
     if (!eventId) return false
-    if (state.seen[eventId]) return true
+    if (Object.hasOwn(state.seen, eventId)) return true
     state.seen[eventId] = Date.now()
-    // Not pruned here: a conversation quiet for weeks would lose its rows before this message was answered.
-    writeNow(false)
+    // Bound seen table by timestamp (not Object.keys order, which puts numeric IDs first) in batches of 1,000.
+    const keys = Object.keys(state.seen)
+    if (keys.length > MAX_SEEN) {
+      const target = Math.max(0, MAX_SEEN - 1000)
+      keys.sort((a, b) => (Number(state.seen[a]) || 0) - (Number(state.seen[b]) || 0))
+      const overflow = keys.length - target
+      for (let i = 0; i < overflow; i++) delete state.seen[keys[i]]
+    }
+    // Atomic rename without per-message fsyncSync or mid-turn prune: survives sudden restarts
+    // immediately without stalling the event loop on every inbound event.
+    writeNow(false, false)
     return false
   }
 

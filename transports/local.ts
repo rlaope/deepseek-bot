@@ -822,6 +822,11 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
       if (heartbeat !== null) { clearInterval(heartbeat); heartbeat = null }
       for (const client of clients) client.socket.destroy()
       clients.clear()
+      for (const [, pending] of [...questions]) pending.finish(null)
+      questions.clear()
+      tenants.clear()
+      kept.clear()
+      modelChanges.clear()
       await new Promise<void>((resolve) => s.close(() => resolve()))
       if (socketPath !== null) { try { unlinkSync(socketPath) } catch { /* already gone */ } }
       try {

@@ -19,7 +19,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { basename } from 'node:path'
-import { writeAttachments, type AttachmentSource } from './attachments.js'
+import { readBoundedBytes, writeAttachments, type AttachmentSource } from './attachments.js'
 import { tablesAsLists } from './tables.js'
 import { numberedParts } from './parts.js'
 import { reactionMarks, REACTIONS, type MarkOutcome } from './marks.js'
@@ -100,8 +100,11 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
   let heartbeatAcked = true
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  let handshakeTimer: ReturnType<typeof setTimeout> | null = null
+  let globalRateLimitUntil = 0
   const shutdownAbort = new AbortController()
   const activeTypingStops = new Set<() => void>()
+  const typingByChannel = new Map<string, { refs: number; timer: ReturnType<typeof setInterval> | null; failed: boolean; callbacks: Set<() => void> }>()
   let onMessage: ((message: InboundMessage) => void) | null = null
   let onAction: ((action: ActionEvent) => void) | null = null
 
@@ -111,7 +114,9 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
     return AbortSignal.any(signals)
   }
 
-  /** Discord offers history, so this is only a fallback for a fresh process. */
+  /** Discord offers history, so this is only a fallback for a fresh process (capped LRU). */
+  const MAX_SEEN_CHANNELS = 500
+  const MAX_PARENTS = 5000
   const seenMessages = new Map<string, Array<{ ts: string; who: string; text: string }>>()
 
   async function authenticate(): Promise<void> {
@@ -128,47 +133,96 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
     return token
   }
 
+  const MAX_RATE_LIMIT_RETRIES = 3
+  const MAX_RETRY_AFTER_MS = 10_000
+  const sleepAbort = (ms: number, sig?: AbortSignal | null) => new Promise<void>((resolve, reject) => {
+    if (sig?.aborted) { reject(sig.reason ?? new Error('aborted')); return }
+    const timer = setTimeout(() => { sig?.removeEventListener('abort', onAbort); resolve() }, ms)
+    const onAbort = () => { clearTimeout(timer); reject(sig?.reason ?? new Error('aborted')) }
+    sig?.addEventListener('abort', onAbort, { once: true })
+  })
+
   async function rest<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const res = await doFetch(`${API_BASE}${path}`, {
-      ...init,
-      headers: { Authorization: `Bot ${requireToken()}`, 'Content-Type': 'application/json', ...(init.headers ?? {}) },
-      signal: reqSignal(20_000, init.signal),
-    })
-    if (!res.ok) {
-      const body = await res.text().catch(() => '')
-      throw new Error(`discord ${init.method ?? 'GET'} ${path} failed: HTTP ${res.status} ${body.slice(0, 160)}`)
+    for (let attempt = 0; ; attempt++) {
+      const sig = reqSignal(20_000, init.signal)
+      const globalWait = globalRateLimitUntil - Date.now()
+      if (globalWait > 0) await sleepAbort(Math.min(globalWait, MAX_RETRY_AFTER_MS), sig)
+      const res = await doFetch(`${API_BASE}${path}`, {
+        ...init,
+        headers: { Authorization: `Bot ${requireToken()}`, 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+        signal: sig,
+      })
+      if (res.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
+        const raw = await res.text().catch(() => '')
+        let parsed: { retry_after?: number; global?: boolean } = {}
+        try { parsed = JSON.parse(raw) } catch { /* plain text 429 */ }
+        const hdr = Number(res.headers?.get?.('retry-after') ?? res.headers?.get?.('x-ratelimit-reset-after') ?? NaN)
+        const sec = Number(parsed.retry_after ?? hdr)
+        const waitMs = Number.isFinite(sec) && sec > 0 ? Math.min(Math.ceil(sec * 1000), MAX_RETRY_AFTER_MS) : 1000 * (attempt + 1)
+        if (parsed.global === true || res.headers?.get?.('x-ratelimit-global')?.toLowerCase() === 'true') {
+          globalRateLimitUntil = Math.max(globalRateLimitUntil, Date.now() + waitMs)
+        }
+        await sleepAbort(waitMs, sig)
+        continue
+      }
+      if (!res.ok) {
+        const body = await res.text().catch(() => '')
+        throw new Error(`discord ${init.method ?? 'GET'} ${path} failed: HTTP ${res.status} ${body.slice(0, 160)}`)
+      }
+      if (res.status === 204) return undefined as T
+      return await res.json() as T
     }
-    if (res.status === 204) return undefined as T
-    return await res.json() as T
   }
 
   /**
    * Discord's "is typing…" lasts ten seconds or until the bot posts, so it is re-sent every eight
-   * while a turn runs. A channel the bot may not type in answers 403: that is logged once and the
-   * repetition stops, rather than failing every eight seconds for the length of the turn.
+   * while a turn runs. Refcounted per channel so queued messages share a single interval instead of
+   * spawning N timers per channel.
    */
   function startTyping(target: Target, onUnavailable?: () => void): () => void {
     if (stopped) return () => {}
+    const channel = target.channel
     const intervalMs = Number(cfg.typingIntervalMs) > 0 ? Number(cfg.typingIntervalMs) : 8000
-    let timer: ReturnType<typeof setInterval> | null = null
-    let failed = false
-    const stop = () => {
-      activeTypingStops.delete(stop)
-      if (timer !== null) { clearInterval(timer); timer = null }
+    let state = typingByChannel.get(channel)
+    if (state === undefined) {
+      state = { refs: 0, timer: null, failed: false, callbacks: new Set() }
+      typingByChannel.set(channel, state)
+    }
+    const entry = state
+    entry.refs++
+    if (onUnavailable !== undefined) {
+      if (entry.failed) onUnavailable()
+      else entry.callbacks.add(onUnavailable)
     }
     const send = () => {
-      if (failed || stopped) return
-      rest(`/channels/${target.channel}/typing`, { method: 'POST' }).catch((e) => {
-        if (failed || stopped) return
-        failed = true
-        stop()
+      if (entry.failed || stopped) return
+      rest(`/channels/${channel}/typing`, { method: 'POST' }).catch((e) => {
+        if (entry.failed || stopped) return
+        entry.failed = true
+        if (entry.timer !== null) { clearInterval(entry.timer); entry.timer = null }
         log(`discord typing failed: ${String((e as Error)?.message ?? e)}`)
-        onUnavailable?.()
+        for (const cb of [...entry.callbacks]) cb()
+        entry.callbacks.clear()
       })
     }
+    if (entry.refs === 1) {
+      send()
+      entry.timer = setInterval(send, intervalMs)
+      entry.timer.unref?.()
+    }
+    let released = false
+    const stop = () => {
+      if (released) return
+      released = true
+      activeTypingStops.delete(stop)
+      if (onUnavailable !== undefined) entry.callbacks.delete(onUnavailable)
+      entry.refs = Math.max(0, entry.refs - 1)
+      if (entry.refs === 0) {
+        if (entry.timer !== null) { clearInterval(entry.timer); entry.timer = null }
+        if (typingByChannel.get(channel) === entry) typingByChannel.delete(channel)
+      }
+    }
     activeTypingStops.add(stop)
-    send()
-    timer = setInterval(send, intervalMs)
     return stop
   }
 
@@ -220,7 +274,10 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
   async function reactionCall(method: 'PUT' | 'DELETE', channel: string, ts: string, name: string): Promise<MarkOutcome> {
     for (let tries = 0; ; tries++) {
       if (noReactions.has(channel)) return 'gone'
-      const free = (reactionsFree.get(channel) ?? 0) - Date.now()
+      const now = Date.now()
+      const freeAt = Math.max(reactionsFree.get(channel) ?? 0, globalRateLimitUntil)
+      if (reactionsFree.has(channel) && (reactionsFree.get(channel) ?? 0) <= now) reactionsFree.delete(channel)
+      const free = freeAt - now
       if (free > 2000) return 'failed'
       if (free > 0) await wait(free)
       // Custom guild emoji (`name:id`) must keep `:` unencoded; Unicode emoji must be percent-encoded.
@@ -230,14 +287,19 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
         signal: reqSignal(20_000),
       })
       const header = (key: string) => Number(res.headers?.get?.(key) ?? NaN)
-      if (header('x-ratelimit-remaining') === 0 && header('x-ratelimit-reset-after') > 0) reactionsFree.set(channel, Date.now() + header('x-ratelimit-reset-after') * 1000)
+      if (header('x-ratelimit-remaining') === 0 && header('x-ratelimit-reset-after') > 0) {
+        reactionsFree.set(channel, Date.now() + header('x-ratelimit-reset-after') * 1000)
+        if (reactionsFree.size > 1000) reactionsFree.delete(reactionsFree.keys().next().value!)
+      }
       if (res.ok) return 'ok'
       const text = await res.text().catch(() => '')
-      let body: { code?: number; retry_after?: number } = {}
+      let body: { code?: number; retry_after?: number; global?: boolean } = {}
       try { body = JSON.parse(text) } catch { /* not JSON */ }
       if (res.status === 429 && tries < 3) {
         const after = Number(body.retry_after ?? header('retry-after'))
-        reactionsFree.set(channel, Date.now() + (after > 0 ? after * 1000 : 250))
+        const until = Date.now() + (after > 0 ? Math.min(after * 1000, MAX_RETRY_AFTER_MS) : 250)
+        if (body.global === true || res.headers?.get?.('x-ratelimit-global')?.toLowerCase() === 'true') globalRateLimitUntil = Math.max(globalRateLimitUntil, until)
+        reactionsFree.set(channel, until)
         continue
       }
       if (res.status === 401) return 'refused'
@@ -308,7 +370,9 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
     const ring = seenMessages.get(channel) ?? []
     ring.push({ ts, who, text: text.replace(/\n+/g, ' ').slice(0, 500) })
     while (ring.length > HISTORY_PER_CHANNEL) ring.shift()
+    seenMessages.delete(channel)
     seenMessages.set(channel, ring)
+    if (seenMessages.size > MAX_SEEN_CHANNELS) seenMessages.delete(seenMessages.keys().next().value!)
   }
 
   /**
@@ -355,7 +419,9 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
   const asking = new Map<string, Promise<string | null | undefined>>()
   function learn(channel: DiscordChannel | undefined): void {
     if (typeof channel?.id !== 'string') return
+    parents.delete(channel.id)
     parents.set(channel.id, THREAD_TYPES.has(Number(channel.type)) && typeof channel.parent_id === 'string' ? channel.parent_id : null)
+    if (parents.size > MAX_PARENTS) parents.delete(parents.keys().next().value!)
   }
   function learnFrom(name: string, data: Record<string, any>): void {
     if (name === 'GUILD_CREATE') for (const channel of [...(data.channels ?? []), ...(data.threads ?? [])]) learn(channel)
@@ -385,12 +451,14 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
     const inGuild = (message.raw as DiscordMessage).guild_id !== undefined
     const hand = (parent: string | null | undefined) => {
       if (onMessage === null) return
-      attempts++
-      onHealth({ connectAttempts: attempts, lastEventAt: Date.now() })
       onMessage(parent === undefined ? { ...message, parentUnknown: true } : parent === null ? message : { ...message, parent })
     }
     const ahead = delivering.get(channel)
-    if (ahead === undefined && (!inGuild || parents.has(channel))) { hand(inGuild ? parents.get(channel) ?? null : null); return }
+    // Skip REST channel-parent lookup for unaddressed guild chatter so busy servers never flood GET /channels/:id.
+    if (ahead === undefined && (!inGuild || parents.has(channel) || !message.addressed)) {
+      hand(inGuild ? parents.get(channel) ?? null : null)
+      return
+    }
     // Asked now, so a message behind one whose lookup is still out shares that lookup and its answer.
     const parent = inGuild ? parentOf(channel) : Promise.resolve(null)
     const run = (ahead ?? Promise.resolve())
@@ -451,12 +519,25 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
     const prev = socket
     socket = null
     if (heartbeatTimer !== null) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+    if (handshakeTimer !== null) { clearTimeout(handshakeTimer); handshakeTimer = null }
     if (prev !== null) { try { prev.close() } catch { /* ignore */ } }
     lastSeq = null
     heartbeatAcked = true
 
     const ws = new WebSocketImpl(GATEWAY_URL)
     socket = ws
+    const handshakeTimeoutMs = Number(cfg.handshakeTimeoutMs) > 0 ? Number(cfg.handshakeTimeoutMs) : 20_000
+    handshakeTimer = setTimeout(() => {
+      handshakeTimer = null
+      if (stopped || gen !== connGen || socket !== ws || connected) return
+      log('discord gateway handshake timed out — reconnecting')
+      socket = null
+      connected = false
+      onHealth({ connected: false, disconnectedAt: Date.now(), lastError: 'discord handshake timed out' })
+      try { ws.close() } catch { /* ignore */ }
+      scheduleReconnect()
+    }, handshakeTimeoutMs)
+    handshakeTimer.unref?.()
 
     ws.addEventListener('message', (event: MessageEvent) => {
       if (stopped || gen !== connGen || socket !== ws) return
@@ -472,7 +553,7 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
         return
       }
       if (frame.op === 10) {
-        // Hello: start heartbeating, then identify.
+        // Hello: start heartbeating, then identify (handshakeTimer stays active until READY/RESUMED).
         const interval = Number(frame.d?.heartbeat_interval ?? 41250)
         heartbeatAcked = true
         if (heartbeatTimer !== null) clearInterval(heartbeatTimer)
@@ -508,12 +589,13 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
         learnFrom(frame.t, frame.d ?? {})
         const message = parseDispatch(frame.t, frame.d ?? {})
         if (message !== null && onMessage !== null) deliver(message)
-        if (frame.t === 'READY') {
+        if (frame.t === 'READY' || frame.t === 'RESUMED') {
+          if (handshakeTimer !== null) { clearTimeout(handshakeTimer); handshakeTimer = null }
           connected = true
           backoff = 2000
           failures = 0
           onHealth({ connected: true, connectedAt: Date.now(), disconnectedAt: null, consecutiveFailures: 0, lastError: null })
-          log('discord gateway ready')
+          log(frame.t === 'READY' ? 'discord gateway ready' : 'discord gateway resumed')
         }
         return
       }
@@ -526,6 +608,7 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
     ws.addEventListener('close', () => {
       if (gen !== connGen || socket !== ws) return
       if (heartbeatTimer !== null) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+      if (handshakeTimer !== null) { clearTimeout(handshakeTimer); handshakeTimer = null }
       socket = null
       if (stopped) return
       connected = false
@@ -586,7 +669,7 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
     if (!attachment.url) throw new Error('no url on this attachment')
     const res = await doFetch(attachment.url, { signal: reqSignal(60_000) })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    return Buffer.from(await res.arrayBuffer())
+    return readBoundedBytes(res, cfg.maxAttachmentBytes)
   }
 
   return {
@@ -786,6 +869,8 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
       shutdownAbort.abort()
       for (const stop of [...activeTypingStops]) stop()
       activeTypingStops.clear()
+      typingByChannel.clear()
+      if (handshakeTimer !== null) { clearTimeout(handshakeTimer); handshakeTimer = null }
       if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null }
       if (heartbeatTimer !== null) { clearInterval(heartbeatTimer); heartbeatTimer = null }
       try { socket?.close() } catch { /* ignore */ }

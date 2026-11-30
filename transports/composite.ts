@@ -37,8 +37,14 @@ export function createCompositeTransport(parts: Part[], options: CompositeOption
   if (parts.length === 0) throw new Error('a composite transport needs at least one part')
   const primary = parts.find((p) => typeof p.claims !== 'function') ?? parts[0]
   const connected = new Set<Part>()
-  /** Learned channel -> part ownership for multi-messenger deployments. */
+  /** Learned channel -> part ownership for multi-messenger deployments (bounded LRU). */
+  const MAX_OWNERS = 2000
   const owners = new Map<string, Part>()
+  function rememberOwner(channel: string, part: Part): void {
+    owners.delete(channel)
+    owners.set(channel, part)
+    if (owners.size > MAX_OWNERS) owners.delete(owners.keys().next().value!)
+  }
   const byName = new Map<string, Part>()
   for (const part of parts) {
     if (typeof part.platformName === 'string' && part.platformName !== '') byName.set(part.platformName, part)
@@ -110,15 +116,15 @@ export function createCompositeTransport(parts: Part[], options: CompositeOption
             ...handlers,
             onMessage: (message: InboundMessage) => {
               if (message?.target?.channel) {
-                owners.set(message.target.channel, part)
-                if (typeof part.platformName === 'string') options.onRoute?.(message.target.channel, part.platformName)
+                rememberOwner(message.target.channel, part)
+                if (typeof part.platformName === 'string' && message.addressed) options.onRoute?.(message.target.channel, part.platformName)
               }
               handlers.onMessage?.(message)
             },
             ...(typeof handlers.onAction === 'function' ? {
               onAction: (action: ActionEvent) => {
                 if (action?.target?.channel) {
-                  owners.set(action.target.channel, part)
+                  rememberOwner(action.target.channel, part)
                   if (typeof part.platformName === 'string') options.onRoute?.(action.target.channel, part.platformName)
                 }
                 handlers.onAction(action)

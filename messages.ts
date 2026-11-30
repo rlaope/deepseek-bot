@@ -52,6 +52,7 @@ const en = {
   usageAll: (n: number) => `All (${n} conversations)`,
   usageNoPrice: 'No cost is shown: the harness does not expose model prices, so this reports tokens only.',
   pairingCode: (code: string, minutes: number) => `You are not on my allowed list yet. Ask the owner to run \`dsh gateway pair approve ${code}\` (expires in ${minutes} min).`,
+  queueBusy: 'Too many messages are already waiting in line — please wait a moment and try again.',
 }
 
 export type Messages = typeof en
@@ -102,6 +103,7 @@ const ko: Messages = {
   usageAll: (n) => `전체 (${n}개 대화)`,
   usageNoPrice: '금액은 하네스가 모델 단가를 노출하지 않아 계산하지 않습니다 — 토큰만 보고합니다.',
   pairingCode: (code, minutes) => `아직 허용 목록에 없어. 관리자에게 \`dsh gateway pair approve ${code}\` 실행을 부탁해 (${minutes}분 뒤 만료).`,
+  queueBusy: '대기 중인 메시지가 너무 많아. 잠시 뒤에 다시 보내줘.',
 }
 
 const zh: Messages = {
@@ -150,6 +152,7 @@ const zh: Messages = {
   usageAll: (n) => `全部（${n} 个对话）`,
   usageNoPrice: '不显示费用：harness 不提供模型单价，因此只报告 token 数。',
   pairingCode: (code, minutes) => `你尚未在允许列表中。请让管理员运行 \`dsh gateway pair approve ${code}\`（${minutes} 分钟后过期）。`,
+  queueBusy: '等待处理的消息太多了，请稍后再试。',
 }
 
 const CATALOG: Record<Language, Messages> = { en, ko, zh }

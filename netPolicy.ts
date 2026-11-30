@@ -211,7 +211,7 @@ export async function startPolicyProxy(allowPrivate: boolean, resolve = createRe
   // Everything it holds open, so that closing it lets the process end: a request the page left waiting on its server
   // kept the tool running for as long as the server held it.
   const sockets = new Set<Socket>()
-  const agent = new Agent({ keepAlive: true })
+  const agent = new Agent({ keepAlive: true, maxTotalSockets: maxTunnels })
   const admit = async (label: string, host: string): Promise<Resolved | null> => {
     const addresses = isMetadataHost(host) ? [] : await resolve(host)
     const why = destinationRefusal(host, addresses.map((a) => a.address), allowPrivate)
@@ -220,62 +220,75 @@ export async function startPolicyProxy(allowPrivate: boolean, resolve = createRe
     return null
   }
   const server = createServer(async (req, res) => {
-    let url: URL
-    try { url = new URL(req.url ?? '') } catch { res.writeHead(400).end(); return }
-    if (url.protocol !== 'http:') { res.writeHead(400).end(); return }
-    const to = await admit(url.href, requestHost(url.hostname))
-    if (to === null) { res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', [REFUSED_HEADER]: '1' }).end('refused by the network policy'); return }
-    if (req.socket.destroyed) return   // gone during the lookup: nothing to fetch for
-    const headers = { ...req.headers }
-    delete headers['proxy-connection']
-    delete headers['proxy-authorization']
-    const outbound = httpRequest({ agent, host: to.address, family: to.family, port: Number(url.port || 80), method: req.method, path: url.pathname + url.search, headers, setHost: false }, (up) => {
-      res.writeHead(up.statusCode ?? 502, up.statusMessage, up.rawHeaders)
-      up.on('error', () => res.destroy())
-      up.on('aborted', () => res.destroy())
-      up.pipe(res)
-    })
-    outbound.setTimeout(idleMs, () => outbound.destroy())
-    outbound.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end() })
-    // The page gave up on it (an aborted fetch, a closed frame): so does the proxy.
-    res.on('close', () => { if (!res.writableFinished) outbound.destroy() })
-    req.pipe(outbound)
+    try {
+      let url: URL
+      try { url = new URL(req.url ?? '') } catch { res.writeHead(400).end(); return }
+      if (url.protocol !== 'http:') { res.writeHead(400).end(); return }
+      const port = Number(url.port || 80)
+      if (!Number.isInteger(port) || port < 1 || port > 65535) { res.writeHead(400).end(); return }
+      const to = await admit(url.href, requestHost(url.hostname))
+      if (to === null) { res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', [REFUSED_HEADER]: '1' }).end('refused by the network policy'); return }
+      if (req.socket.destroyed) return   // gone during the lookup: nothing to fetch for
+      const headers = { ...req.headers }
+      delete headers['proxy-connection']
+      delete headers['proxy-authorization']
+      const outbound = httpRequest({ agent, host: to.address, family: to.family, port, method: req.method, path: url.pathname + url.search, headers, setHost: false }, (up) => {
+        res.writeHead(up.statusCode ?? 502, up.statusMessage, up.rawHeaders)
+        up.on('error', () => res.destroy())
+        up.on('aborted', () => res.destroy())
+        up.pipe(res)
+      })
+      outbound.setTimeout(idleMs, () => outbound.destroy())
+      outbound.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end() })
+      // The page gave up on it (an aborted fetch, a closed frame): so does the proxy.
+      res.on('close', () => { if (!res.writableFinished) outbound.destroy() })
+      req.pipe(outbound)
+    } catch {
+      if (!res.headersSent) { try { res.writeHead(502).end() } catch { /* socket closed */ } }
+      else res.destroy()
+    }
   })
   // HTTPS and sockets arrive as tunnels: CONNECT host:port.
   server.on('connect', async (req, socket: Socket, head: Buffer) => {
-    sockets.add(socket)
-    socket.on('close', () => sockets.delete(socket))
-    socket.on('error', () => socket.destroy())
-    const target = /^(.+):(\d+)$/.exec(req.url ?? '')
-    if (target === null) { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return }
-    const label = `${target[1]}:${target[2]}`
-    if (tunnels >= maxTunnels) { refuse(label, `too many connections open at once (${maxTunnels})`); socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n'); return }
-    // Its place is taken now, before the lookup, and given back when its client goes, whichever way: checked before the
-    // wait and counted after it, a burst all got through (found by review). One that carries nothing for idleMs is closed.
-    tunnels++
-    socket.once('close', () => { tunnels-- })
-    socket.setTimeout(idleMs, () => socket.destroy())
-    const to = await admit(label, requestHost(target[1].toLowerCase()))
-    if (to === null) { socket.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return }
-    if (socket.destroyed) return
-    const join = (other: Socket, rest: Buffer) => {
-      sockets.add(other)
-      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-      if (rest.length > 0) socket.write(rest)
-      if (head.length > 0) other.write(head)
-      other.pipe(socket)
-      socket.pipe(other)
-      other.on('close', () => { sockets.delete(other); socket.destroy() })
-      other.on('error', () => socket.destroy())
+    try {
+      sockets.add(socket)
+      socket.on('close', () => sockets.delete(socket))
+      socket.on('error', () => socket.destroy())
+      socket.setTimeout(idleMs, () => socket.destroy())
+      const target = /^(.+):(\d+)$/.exec(req.url ?? '')
+      if (target === null) { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n', () => socket.destroy()); return }
+      const port = Number(target[2])
+      if (!Number.isInteger(port) || port < 1 || port > 65535) { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n', () => socket.destroy()); return }
+      const label = `${target[1]}:${target[2]}`
+      if (tunnels >= maxTunnels) { refuse(label, `too many connections open at once (${maxTunnels})`); socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n', () => socket.destroy()); return }
+      // Its place is taken now, before the lookup, and given back when its client goes, whichever way: checked before the
+      // wait and counted after it, a burst all got through (found by review). One that carries nothing for idleMs is closed.
+      tunnels++
+      socket.once('close', () => { tunnels-- })
+      const to = await admit(label, requestHost(target[1].toLowerCase()))
+      if (to === null) { socket.end('HTTP/1.1 403 Forbidden\r\n\r\n', () => socket.destroy()); return }
+      if (socket.destroyed) return
+      const join = (other: Socket, rest: Buffer) => {
+        sockets.add(other)
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        if (rest.length > 0) socket.write(rest)
+        if (head.length > 0) other.write(head)
+        other.pipe(socket)
+        socket.pipe(other)
+        other.on('close', () => { sockets.delete(other); socket.destroy() })
+        other.on('error', () => socket.destroy())
+      }
+      const direct = connect({ host: to.address, port, family: to.family }, () => join(direct, Buffer.alloc(0)))
+      sockets.add(direct)
+      direct.on('error', () => socket.destroy())
+      // A client gone, by a reset, an error or the idle time rather than an end the pipe would pass on, takes the far end
+      // with it (what a tunnel carries passes through both, so the client's idle time is the tunnel's), and a far end that
+      // never connected is let go. Left open, each held a socket for good.
+      direct.on('close', () => sockets.delete(direct))
+      socket.on('close', () => direct.destroy())
+    } catch {
+      socket.destroy()
     }
-    const direct = connect({ host: to.address, port: Number(target[2]), family: to.family }, () => join(direct, Buffer.alloc(0)))
-    sockets.add(direct)
-    direct.on('error', () => socket.destroy())
-    // A client gone, by a reset, an error or the idle time rather than an end the pipe would pass on, takes the far end
-    // with it (what a tunnel carries passes through both, so the client's idle time is the tunnel's), and a far end that
-    // never connected is let go. Left open, each held a socket for good.
-    direct.on('close', () => sockets.delete(direct))
-    socket.on('close', () => direct.destroy())
   })
   server.on('clientError', (_e, socket) => socket.destroy())
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
