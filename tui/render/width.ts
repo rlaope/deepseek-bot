@@ -110,19 +110,20 @@ export function expandTabs(text: string, stop: number): string {
 
 /**
  * Apply terminal carriage-return overwrite semantics for lone `\r` (progress bars like
- * `10%\r50%\r100%` → `100%`), while preserving `\r\n` as `\n` and keeping a trailing `\r` from
- * wiping the finished line.
+ * `10%\r50%\r100%` → `100%`), while preserving `\r\n` as `\n` and ignoring segments that hold
+ * only ANSI escape sequences or control characters (e.g. `Done 100%\r\x1b[?25h\n` keeps `Done 100%`).
  */
 export function resolveCarriageReturns(text: string): string {
   if (!text.includes('\r')) return text
-  return text
-    .replace(/\r\n/g, '\n')
+  // Strip ANSI escape sequences first so a trailing `\r\x1b[0m` or `\r\x1b[?25h` does not look non-empty.
+  const cleaned = text.replace(/\r\n/g, '\n').replace(ESCAPES, '')
+  return cleaned
     .split('\n')
     .map((line) => {
       if (!line.includes('\r')) return line
       const parts = line.split('\r')
       for (let i = parts.length - 1; i >= 0; i--) {
-        if (parts[i] !== '') return parts[i]
+        if (parts[i].replace(CONTROLS, '') !== '') return parts[i]
       }
       return ''
     })

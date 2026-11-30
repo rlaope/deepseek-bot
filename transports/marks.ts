@@ -113,7 +113,7 @@ export function reactionMarks(host: MarkHost): Marks {
   }
 
   function react(target: Target, ts: string, emoji: string): void {
-    const name = (host.reactions as Record<string, string | undefined>)[emoji] ?? reactionMap.get(bareEmoji(emoji))
+    const name = (Object.hasOwn(host.reactions, emoji) ? (host.reactions as Record<string, string | undefined>)[emoji] : undefined) ?? reactionMap.get(bareEmoji(emoji))
     if (name === undefined) { log(`reaction ${emoji} not put on ${ts}: not one this platform can put`); return }
     if (refused) { log(`reaction ${emoji} not put on ${ts}: ${host.refusal}`); return }
     const key = `${target.channel}:${ts}`

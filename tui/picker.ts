@@ -83,16 +83,21 @@ export class Picker {
       const text = `${label} ${r.detail ?? ''}`.toLowerCase()
       if (!words.every((w) => text.includes(w))) continue
       const bare = label.replace(/^\//, '').split(/\s+/)[0] ?? label
-      const tier = bare === q || bare.startsWith(q) || label.startsWith(q)
+      const tier = bare === q || label === q
         ? 0
-        : words.every((w) => label.includes(w))
+        : bare.startsWith(q) || label.startsWith(q)
           ? 1
-          : 2
+          : words.every((w) => label.includes(w))
+            ? 2
+            : 3
       scored.push({ i, tier })
     }
     scored.sort((a, b) => a.tier - b.tier || a.i - b.i)
     this.matches = scored.map((s) => s.i)
-    if (!this.matches.includes(this.cursor) && this.matches.length > 0) this.cursor = this.matches[0]
+    if (scored.length > 0) {
+      const cur = scored.find((s) => s.i === this.cursor)
+      if (cur === undefined || cur.tier > scored[0].tier) this.cursor = scored[0].i
+    }
   }
 
   get rows(): PickerRow[] {

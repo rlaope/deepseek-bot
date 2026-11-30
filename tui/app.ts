@@ -1257,10 +1257,16 @@ export class App {
     if (key.ctrl && key.name === 'char' && key.ch === 'r') { s.skip++; this.showSearchMatch(); return true }
     const cancel = key.name === 'escape' || (key.ctrl && key.name === 'char' && (key.ch === 'g' || key.ch === 'c'))
     if (cancel) { this.editor.set(s.original); this.search = null; this.terminal.requestRender(true); return true }
-    if (key.name === 'enter' && !key.alt && !key.shift) { this.search = null; this.terminal.requestRender(true); return true }
+    if (key.name === 'enter' && !key.alt && !key.shift) {
+      if (this.editor.text !== s.original) this.editor.recordUndo(s.original)
+      this.search = null
+      this.terminal.requestRender(true)
+      return true
+    }
     if (key.name === 'backspace') { s.query = graphemes(s.query).slice(0, -1).join(''); s.skip = 0; this.showSearchMatch(); return true }
     if (key.name === 'char' && !key.ctrl && !key.alt) { s.query += key.ch ?? ''; s.skip = 0; this.showSearchMatch(); return true }
     // Anything else keeps the match in the box and is handled as usual.
+    if (this.editor.text !== s.original) this.editor.recordUndo(s.original)
     this.search = null
     return false
   }
@@ -1289,6 +1295,7 @@ export class App {
       case 'enter': if (q.choose() === 'answered') { this.answered(); return true } break
       case 'escape': q.skip(); this.answered(); return true
       case 'char':
+        if (key.alt) return false
         if (key.ch === ' ') { q.toggle(); break }
         // Typing answers in the person's own words.
         q.cursor = q.rows().length - 1

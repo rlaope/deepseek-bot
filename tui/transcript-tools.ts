@@ -48,7 +48,7 @@ export function extractLastCodeBlock(markdown: string): { lang: string; code: st
   let last: { lang: string; code: string } | null = null
   for (const line of lines) {
     if (openFence === null) {
-      const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line)
+      const m = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line)
       if (m !== null) {
         const ch = m[1][0] as '`' | '~'
         const info = m[2].trim()
@@ -58,7 +58,7 @@ export function extractLastCodeBlock(markdown: string): { lang: string; code: st
       }
       continue
     }
-    const close = new RegExp(`^[ \\t]{0,3}${openFence.ch}{${openFence.len},}[ \\t]*$`).test(line)
+    const close = new RegExp(`^ {0,3}${openFence.ch}{${openFence.len},}[ \\t]*$`).test(line)
     if (close) {
       const code = openFence.body.join('\n')
       if (code.trim() !== '') last = { lang: openFence.lang, code }

@@ -126,6 +126,13 @@ export function outputBlock(mode: ColorMode, work?: (lines: number) => void): Bl
         for (const text of stripControls(resolveCarriageReturns(tail.slice(0, end))).split('\n')) { rows.push({ text, lines: null }); chars += text.length + 1 }
         tail = tail.slice(end + 1)
       }
+      // Collapse repeated carriage-return progress frames inside `tail` so long progress bars don't overflow OUTPUT_KEEP.
+      // Leave `tail` untouched if an ANSI escape sequence may still be mid-stream.
+      if (tail.includes('\r') && !/\x1b[^\n]*$/.test(tail)) {
+        const trailingCr = tail.endsWith('\r')
+        const collapsed = resolveCarriageReturns(tail)
+        tail = trailingCr ? `${collapsed}\r` : collapsed
+      }
       let drop = 0
       while (chars > OUTPUT_KEEP && drop < rows.length) chars -= rows[drop++].text.length + 1
       if (drop > 0) { rows = rows.slice(drop); cut = true }

@@ -1197,7 +1197,8 @@ export function apply(ctx, config) {
     for (const [sid] of lostJobs) reportingJobs.add(sid)
     try {
       for (const [sid, rec] of lostJobs) {
-        if (Date.now() - Number(rec.since ?? 0) > 24 * 3600_000 || state.muted?.[rec.key] !== undefined) {
+        const jobMutedAt = state.muted?.[rec.key]
+        if (Date.now() - Number(rec.since ?? 0) > 24 * 3600_000 || (jobMutedAt !== undefined && Number(rec.since ?? 0) <= Number(jobMutedAt))) {
           delete state.restartLostJobs![sid]
           saveStateNow()
           continue

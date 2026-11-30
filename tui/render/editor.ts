@@ -91,6 +91,19 @@ export class Editor {
     this.lastEditKind = 'none'
   }
 
+  /** Record an arbitrary prior text snapshot onto the undo stack (e.g. before accepting a Ctrl+R match). */
+  recordUndo(priorText: string): void {
+    const chars = graphemes(priorText)
+    const top = this.undoStack[this.undoStack.length - 1]
+    const same = top !== undefined && top.chars.length === chars.length && top.chars.every((c, i) => c === chars[i])
+    if (!same) {
+      this.undoStack.push({ chars, pos: chars.length })
+      if (this.undoStack.length > 60) this.undoStack.shift()
+    }
+    this.redoStack = []
+    this.lastEditKind = 'none'
+  }
+
   /** Clear the box while recording an undo snapshot so an accidental Ctrl+C clear is recoverable. */
   clear(): void {
     if (this.chars.length === 0) return
@@ -178,15 +191,18 @@ export class Editor {
   left(): void {
     const atom = this.atomWhere((start, end) => start < this.pos && this.pos <= end)
     this.pos = atom !== null ? atom.start : Math.max(0, this.pos - 1)
+    this.lastEditKind = 'none'
   }
 
   right(): void {
     const atom = this.atomWhere((start, end) => start <= this.pos && this.pos < end)
     this.pos = atom !== null ? atom.end : Math.min(this.chars.length, this.pos + 1)
+    this.lastEditKind = 'none'
   }
 
   /** Back to the start of a word (alt+b, alt+←, ctrl+←): words as ctrl+w takes them, a chip one of them. */
   wordLeft(): void {
+    this.lastEditKind = 'none'
     while (this.pos > 0 && /\s/.test(this.chars[this.pos - 1])) this.pos--
     const atom = this.atomWhere((_, end) => end === this.pos)
     if (atom !== null) { this.pos = atom.start; return }
@@ -196,6 +212,7 @@ export class Editor {
 
   /** On to the end of a word (alt+f, alt+→, ctrl+→). */
   wordRight(): void {
+    this.lastEditKind = 'none'
     while (this.pos < this.chars.length && /\s/.test(this.chars[this.pos])) this.pos++
     const atom = this.atomWhere((start) => start === this.pos)
     if (atom !== null) { this.pos = atom.end; return }
@@ -228,11 +245,13 @@ export class Editor {
 
   /** Start of the current line (Ctrl+A / Home). */
   home(): void {
+    this.lastEditKind = 'none'
     while (this.pos > 0 && this.chars[this.pos - 1] !== '\n') this.pos--
   }
 
   /** End of the current line (Ctrl+E / End). */
   end(): void {
+    this.lastEditKind = 'none'
     while (this.pos < this.chars.length && this.chars[this.pos] !== '\n') this.pos++
   }
 
@@ -312,6 +331,7 @@ export class Editor {
       // Inside an atom going up: to its start, so the next ↑ goes on up (its end may be on the row left).
       const atom = this.atomWhere((start, end) => start < this.pos && this.pos < end)
       if (atom !== null) this.pos = atom.start
+      this.lastEditKind = 'none'
       return true
     }
     if (this.history.length === 0) return false
@@ -325,7 +345,7 @@ export class Editor {
   /** Down a visual row, or forward through history toward the draft. */
   down(width: number): boolean {
     const { cells, cursor, rows } = this.measure(width)
-    if (cursor.y < rows.length - 1) { this.pos = this.nearest(cells, cursor.y + 1, cursor.x); this.outOfAtom(); return true }
+    if (cursor.y < rows.length - 1) { this.pos = this.nearest(cells, cursor.y + 1, cursor.x); this.outOfAtom(); this.lastEditKind = 'none'; return true }
     if (this.browsing === -1) return false
     this.browsing++
     if (this.browsing >= this.history.length) { this.browsing = -1; this.set(this.draft) } else this.set(this.history[this.browsing])
@@ -337,6 +357,7 @@ export class Editor {
     const { cells, rows } = this.measure(width)
     this.pos = this.nearest(cells, Math.max(0, Math.min(row, rows.length - 1)), x)
     this.outOfAtom(before)
+    this.lastEditKind = 'none'
   }
 
   /**

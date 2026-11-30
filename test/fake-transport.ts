@@ -156,7 +156,7 @@ export function createFakeTransport(options: FakeTransportOptions = {}): FakeTra
     async post(target, text, opts = {}) {
       if (options.refuseAnswer === true && opts.answer === true) return null
       posted.push({ target, text, replace: opts.replace ?? null, buttons: opts.buttons ?? null })
-      const ts = `ts-${posted.length}`
+      const ts = opts.replace ?? `ts-${posted.length}`
       // A real post takes time, and the races between a working message and its answer only exist
       // while one is in flight. Recorded first, so the order of requests is still the order of calls.
       if (Number(options.postDelayMs) > 0) await new Promise((r) => setTimeout(r, Number(options.postDelayMs)))

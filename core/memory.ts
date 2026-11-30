@@ -28,7 +28,7 @@ export interface MemoryInspection {
   core: MemoryFileReport[]
   notes: MemoryFileReport[]
   totalChars: number
-  /** Duplicate lines detected in the main facts file (`MEMORY.md`) via `analyzeNotes()`. */
+  /** Duplicate bullet facts detected in the main facts file (`MEMORY.md`) after date-stamp normalization. */
   duplicateFacts: number
   /** Undated bullet lines in `MEMORY.md` (helpful when `memoryRetentionDays` or hygiene matters). */
   undatedFacts: number
@@ -79,10 +79,20 @@ export function inspectMemory(
       if (lstatSync(factsPath).isFile() && resolvesInside(home, factsPath)) {
         const factsText = readFileSync(factsPath, 'utf8')
         const seenFacts = new Set<string>()
+        let inFence: { ch: '`' | '~'; len: number } | null = null
         for (const line of factsText.split('\n')) {
+          const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+          if (fence !== null) {
+            const ch = fence[1][0] as '`' | '~'
+            const len = fence[1].length
+            if (inFence === null) inFence = { ch, len }
+            else if (inFence.ch === ch && len >= inFence.len && /^ {0,3}[`~]+[ \t]*$/.test(line)) inFence = null
+            continue
+          }
+          if (inFence !== null) continue
           const s = line.trim()
-          if (s === '' || s.startsWith('#') || s.startsWith('<!--')) continue
-          if (s.startsWith('- ') && !/\b20\d{2}-\d{2}-\d{2}\b/.test(s)) undatedFacts++
+          if (!/^[-*]\s+/.test(s)) continue
+          if (!/\b20\d{2}-\d{2}-\d{2}\b/.test(s)) undatedFacts++
           const norm = stripFactMeta(s)
           if (norm.length >= 2) {
             if (seenFacts.has(norm)) duplicateFacts++
@@ -192,7 +202,12 @@ export function compactMemory(
     return { ok: false, file, removedDuplicates: 0, removedExpired: 0, beforeChars: 0, afterChars: 0, error: String(e?.message ?? e) }
   }
   const beforeChars = before.length
-  const newestDateOf = (line: string): number => {
+  const leadingDateOf = (line: string): number => {
+    const lead = /^[-*]\s+\[?(20\d{2}-\d{2}-\d{2})\]?\b/.exec(line.trim())
+    if (lead !== null) {
+      const parsed = Date.parse(`${lead[1]}T00:00:00Z`)
+      if (Number.isFinite(parsed)) return parsed
+    }
     const matches = line.match(/\b(20\d{2}-\d{2}-\d{2})\b/g)
     if (matches === null || matches.length === 0) return -1
     let max = -1
@@ -207,14 +222,52 @@ export function compactMemory(
   const trailingNewline = before.endsWith('\n')
   if (trailingNewline) rawLines.pop()
 
-  // First pass: decide which index wins for each normalized fact key (newest date wins, ties keep later line).
+  // Classify each line while respecting fenced code blocks so code/dividers/tables are never touched.
+  const isBullet: boolean[] = new Array(rawLines.length).fill(false)
+  {
+    let inFence: { ch: '`' | '~'; len: number } | null = null
+    for (let i = 0; i < rawLines.length; i++) {
+      const line = rawLines[i]
+      const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+      if (fence !== null) {
+        const ch = fence[1][0] as '`' | '~'
+        const len = fence[1].length
+        if (inFence === null) inFence = { ch, len }
+        else if (inFence.ch === ch && len >= inFence.len && /^ {0,3}[`~]+[ \t]*$/.test(line)) inFence = null
+        continue
+      }
+      if (inFence !== null) continue
+      if (/^[-*]\s+/.test(line.trim())) isBullet[i] = true
+    }
+  }
+
+  // Optional retention pass scoped strictly to `file` BEFORE deduplication so an expired dated copy
+  // never wins over an undated evergreen bullet with the same text.
+  const expiredIdx = new Set<number>()
+  let removedExpired = 0
+  if (typeof opts.retentionDays === 'number' && Number.isFinite(opts.retentionDays) && opts.retentionDays > 0) {
+    const cutoff = (opts.now ?? Date.now()) - opts.retentionDays * 86400_000
+    const dateRe = /\b(20\d{2}-\d{2}-\d{2})\b/g
+    for (let i = 0; i < rawLines.length; i++) {
+      if (!isBullet[i]) continue
+      const dates = [...rawLines[i].matchAll(dateRe)]
+        .map((m) => Date.parse(`${m[1]}T00:00:00Z`))
+        .filter((ms) => Number.isFinite(ms))
+      if (dates.length > 0 && Math.max(...dates) < cutoff) {
+        expiredIdx.add(i)
+        removedExpired++
+      }
+    }
+  }
+
+  // Decide which surviving bullet index wins for each normalized fact key (newest stamp date wins, ties keep later line).
   const winner = new Map<string, { index: number; date: number }>()
   for (let i = 0; i < rawLines.length; i++) {
+    if (!isBullet[i] || expiredIdx.has(i)) continue
     const s = rawLines[i].trim()
-    if (s === '' || s.startsWith('#') || s.startsWith('<!--')) continue
     const key = stripFactMeta(s)
     if (key.length < 2) continue
-    const date = newestDateOf(s)
+    const date = leadingDateOf(s)
     const prev = winner.get(key)
     if (prev === undefined || date >= prev.date) {
       winner.set(key, { index: i, date })
@@ -224,12 +277,12 @@ export function compactMemory(
   let removedDuplicates = 0
   const kept: string[] = []
   for (let i = 0; i < rawLines.length; i++) {
-    const s = rawLines[i].trim()
-    if (s === '' || s.startsWith('#') || s.startsWith('<!--')) {
+    if (expiredIdx.has(i)) continue
+    if (!isBullet[i]) {
       kept.push(rawLines[i])
       continue
     }
-    const key = stripFactMeta(s)
+    const key = stripFactMeta(rawLines[i].trim())
     if (key.length < 2) {
       kept.push(rawLines[i])
       continue
@@ -242,21 +295,12 @@ export function compactMemory(
     kept.push(rawLines[i])
   }
 
-  let next = kept.join('\n') + (trailingNewline ? '\n' : '')
-  if (removedDuplicates > 0) {
+  const next = kept.join('\n') + (trailingNewline ? '\n' : '')
+  if (removedDuplicates > 0 || removedExpired > 0) {
     try {
       writeInside(home, full, next)
     } catch (e: any) {
       return { ok: false, file, removedDuplicates: 0, removedExpired: 0, beforeChars, afterChars: beforeChars, error: String(e?.message ?? e) }
-    }
-  }
-
-  let removedExpired = 0
-  if (typeof opts.retentionDays === 'number' && opts.retentionDays > 0) {
-    const pruned = pruneExpiredNotes(home, opts.retentionDays, { now: opts.now, factsFile: file })
-    removedExpired = pruned.linesRemoved
-    if (removedExpired > 0 && existsSync(full)) {
-      try { next = readFileSync(full, 'utf8') } catch { /* keep computed length */ }
     }
   }
 
