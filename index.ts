@@ -59,7 +59,7 @@ import { createCompositeTransport } from './transports/composite.js'
 import { safeFileName } from './transports/attachments.js'
 import { classifyAnswer, MARKS_MODES, NOT_ADDRESSED, OWN_MARKER, REACTIONS, saysNothing } from './shared/markers.js'
 import { atomicWriteFileSync, createStateStore } from './core/state.js'
-import { forgetMemory, inspectMemory, pruneExpiredNotes, rememberMemory, searchNotes } from './core/memory.js'
+import { compactMemory, forgetMemory, inspectMemory, pruneExpiredNotes, rememberMemory, searchNotes } from './core/memory.js'
 import {
   allowlistHost, CREDENTIAL_FILES, evaluateAskTool, evaluateDestructiveCommand, evaluateEnvFileWrite,
   evaluateFetch, evaluateReadScope, readRootsFor,
@@ -1173,8 +1173,10 @@ export function apply(ctx, config) {
       const target = { channel: record.channel, threadTs: record.threadTs }
       // Their marks end with a cross: a digit left on a message would say it is still being worked on.
       for (const ts of record.marked ?? []) markOf(target, ts, { kind: 'failed' })
-      // Told to stay out of it: nothing is said there, and a working message left behind comes down.
-      if (state.muted?.[key] !== undefined) {
+      // Told to stay out of it: nothing is said there, and a working message left behind comes down —
+      // unless this lost turn began *after* the mute (a mention that woke the conversation back up).
+      const mutedAt = state.muted?.[key]
+      if (mutedAt !== undefined && Number(record.since ?? 0) <= Number(mutedAt)) {
         if (typeof record.placeholder === 'string') await takeDown(target, record.placeholder)
         log(`inflight ${key}: muted, dropped without a notice`)
         forget(key)
@@ -1195,7 +1197,8 @@ export function apply(ctx, config) {
     for (const [sid] of lostJobs) reportingJobs.add(sid)
     try {
       for (const [sid, rec] of lostJobs) {
-        if (Date.now() - Number(rec.since ?? 0) > 24 * 3600_000 || state.muted?.[rec.key] !== undefined) {
+        const jobMutedAt = state.muted?.[rec.key]
+        if (Date.now() - Number(rec.since ?? 0) > 24 * 3600_000 || (jobMutedAt !== undefined && Number(rec.since ?? 0) <= Number(jobMutedAt))) {
           delete state.restartLostJobs![sid]
           saveStateNow()
           continue
@@ -2618,8 +2621,20 @@ export function apply(ctx, config) {
     workspaceFor: (key: string) => cwdFor(key),
     listConversations: (channel: string) => listConversations(channel),
     conversationHistory: (channel: string, conversation: string) => conversationHistory(channel, conversation),
-    inspectMemory: async (key: string) => {
+    inspectMemory: async (key: string, action?: 'compact') => {
       const home = await cwdFor(key)
+      const header: string[] = []
+      if (action === 'compact') {
+        const res = compactMemory(home, {
+          factsFile: cfg.factsFile,
+          retentionDays: cfg.memoryRetentionDays,
+        })
+        if (!res.ok) return `could not compact: ${withoutHome(res.error ?? 'write failed').slice(0, 300)}`
+        const saved = Math.max(0, res.beforeChars - res.afterChars)
+        header.push(res.removedDuplicates === 0 && res.removedExpired === 0
+          ? `already clean: no duplicates or expired facts in ${res.file}`
+          : `compacted ${res.file}: removed ${res.removedDuplicates} duplicate(s)${res.removedExpired > 0 ? `, ${res.removedExpired} expired` : ''}${saved > 0 ? ` · saved ${saved} chars` : ''}`)
+      }
       const report = inspectMemory(home, {
         personaFile: cfg.personaFile, userFile: cfg.userFile, factsFile: cfg.factsFile,
         maxPersonaChars: cfg.maxPersonaChars, maxUserChars: cfg.maxUserChars, maxFactsChars: cfg.maxFactsChars,
@@ -2629,6 +2644,7 @@ export function apply(ctx, config) {
       if (report.duplicateFacts > 0) healthNotes.push(`${report.duplicateFacts} duplicate line(s) in ${cfg.factsFile}`)
       if (report.undatedFacts > 0) healthNotes.push(`${report.undatedFacts} undated line(s)`)
       const lines = [
+        ...header,
         `workspace: ${report.home}`,
         ...report.core.map((f) => {
           const pct = f.budget ? Math.round((f.chars / f.budget) * 100) : 0
@@ -2640,6 +2656,7 @@ export function apply(ctx, config) {
           : report.notes.map((f) => `  ${f.name.padEnd(14)} ${f.chars} chars · ${f.lines} lines`)),
         `recall index: ${rStats.rows} passage(s)${rStats.tombstones > 0 ? ` · ${rStats.tombstones} forgotten` : ''}`,
         ...(healthNotes.length > 0 ? [`hygiene: ${healthNotes.join(' · ')}`] : []),
+        ...(report.duplicateFacts > 0 ? ['tip: run /memory compact to deduplicate'] : []),
       ]
       return lines.join('\n')
     },
@@ -3440,8 +3457,10 @@ export function apply(ctx, config) {
           // turned into a second report — edited only where the platform cannot delete, and never for a quiet word.
           else if (placeholderTs !== null) {
             const remover = via(replyTarget)
-            const gone = typeof remover.remove === 'function' && await remover.remove(replyTarget, placeholderTs).catch(() => false)
+            const hasRemove = typeof remover.remove === 'function'
+            const gone = hasRemove && await remover.remove(replyTarget, placeholderTs).catch(() => false)
             if (gone !== true && r.silent === true) log(`working message ${placeholderTs} in ${channel} left as it is: the delete was refused, and a quiet word says nothing`)
+            else if (gone !== true && hasRemove) log(`working message ${placeholderTs} in ${channel} left as it is: the delete was refused, and the stop was already reported`)
             else if (gone !== true) await transport.post(replyTarget, why, { replace: placeholderTs })
           }
         } else {

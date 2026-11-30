@@ -70,12 +70,34 @@ export class Picker {
   }
 
   private refilter(): void {
-    const words = this.query.toLowerCase().split(/\s+/).filter((w) => w !== '')
-    this.matches = this.spec.rows.flatMap((r, i) => {
-      const text = `${r.label} ${r.detail ?? ''}`.toLowerCase()
-      return words.every((w) => text.includes(w)) ? [i] : []
-    })
-    if (!this.matches.includes(this.cursor) && this.matches.length > 0) this.cursor = this.matches[0]
+    const q = this.query.trim().toLowerCase()
+    const words = q.split(/\s+/).filter((w) => w !== '')
+    if (words.length === 0) {
+      this.matches = this.spec.rows.map((_, i) => i)
+      return
+    }
+    const scored: Array<{ i: number; tier: number }> = []
+    for (let i = 0; i < this.spec.rows.length; i++) {
+      const r = this.spec.rows[i]
+      const label = r.label.toLowerCase()
+      const text = `${label} ${r.detail ?? ''}`.toLowerCase()
+      if (!words.every((w) => text.includes(w))) continue
+      const bare = label.replace(/^\//, '').split(/\s+/)[0] ?? label
+      const tier = bare === q || label === q
+        ? 0
+        : bare.startsWith(q) || label.startsWith(q)
+          ? 1
+          : words.every((w) => label.includes(w))
+            ? 2
+            : 3
+      scored.push({ i, tier })
+    }
+    scored.sort((a, b) => a.tier - b.tier || a.i - b.i)
+    this.matches = scored.map((s) => s.i)
+    if (scored.length > 0) {
+      const cur = scored.find((s) => s.i === this.cursor)
+      if (cur === undefined || cur.tier > scored[0].tier) this.cursor = scored[0].i
+    }
   }
 
   get rows(): PickerRow[] {

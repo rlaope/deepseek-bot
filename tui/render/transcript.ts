@@ -352,6 +352,48 @@ export class Transcript {
   }
 
   /**
+   * Jump to the previous (-1) or next (+1) user prompt block in the transcript.
+   * Returns 1-based `{ index, total }` when at least one prompt exists, else null.
+   */
+  jumpPrompt(direction: -1 | 1, width: number): { index: number; total: number } | null {
+    // Materialize exact span boundaries so estimated resize spans never skew maxTop or target lines.
+    this.layout(Math.max(10, width))
+    const prompts = this.spans.filter((s) => s.block.prompt !== undefined).map((s) => s.from)
+    if (prompts.length === 0) return null
+    const maxTop = Math.max(0, this.flat.length - this.lastHeight)
+    const curTop = this.follow ? maxTop : Math.max(0, Math.min(maxTop, this.top))
+    let targetIdx: number
+    if (direction < 0) {
+      // Find the last prompt strictly above the effective viewport top.
+      let found = -1
+      for (let i = prompts.length - 1; i >= 0; i--) {
+        if (prompts[i] < curTop) { found = i; break }
+      }
+      targetIdx = found >= 0 ? found : 0
+    } else {
+      if (curTop >= maxTop) {
+        this.top = maxTop
+        this.toBottom()
+        return { index: prompts.length, total: prompts.length }
+      }
+      let found = -1
+      for (let i = 0; i < prompts.length; i++) {
+        if (prompts[i] > curTop) { found = i; break }
+      }
+      if (found === -1 || prompts[found] >= maxTop) {
+        this.top = maxTop
+        this.toBottom()
+        return { index: prompts.length, total: prompts.length }
+      }
+      targetIdx = found
+    }
+    this.top = Math.max(0, Math.min(maxTop, prompts[targetIdx]))
+    this.follow = this.top >= maxTop
+    if (this.follow) this.unseen = 0
+    return { index: targetIdx + 1, total: prompts.length }
+  }
+
+  /**
    * While scrolled up, the last prompt whose lines are all above the viewport: what the lines in view
    * answer. Null at the bottom, or when a prompt is itself in view at the top.
    */

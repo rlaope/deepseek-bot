@@ -98,11 +98,15 @@ export function createProgressTracker(options: ProgressOptions) {
       const text = summary(entry)
       if (entry.ts === null) {
         const posted = await options.post(entry.target, text)
-        entry.ts = posted?.ts ?? null
+        entry.ts = typeof posted?.ts === 'string' && posted.ts !== '' ? posted.ts : null
         if (entry.ts !== null) options.onPosted?.(key, entry.ts)
         return
       }
-      await options.post(entry.target, text, { replace: entry.ts })
+      const updated = await options.post(entry.target, text, { replace: entry.ts })
+      if (typeof updated?.ts === 'string' && updated.ts !== '' && updated.ts !== entry.ts) {
+        entry.ts = updated.ts
+        options.onPosted?.(key, entry.ts)
+      }
     })
     // A failed render is the caller's to report; it must not stop the next one.
     entry.chain = run.catch(() => {})

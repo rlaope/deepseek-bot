@@ -331,7 +331,7 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           app.sendAs(`${t().interview}: ${args}`, interviewPrompt(args))
           break
         case 'memory':
-          send({ type: 'memory' })
+          send(args.toLowerCase() === 'compact' ? { type: 'memory', action: 'compact' } : { type: 'memory' })
           break
         case 'remember':
           if (args.length < 2) { app.notice(t().rememberUsage, 'error'); break }
@@ -398,7 +398,8 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           app.toggleCompact()
           break
         case 'copy':
-          app.copyLastAnswer()
+          if (args.toLowerCase() === 'code') app.copyLastCode()
+          else app.copyLastAnswer()
           break
         case 'usage':
           if (!link.send({ type: 'usage' })) offline()

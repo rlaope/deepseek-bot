@@ -237,6 +237,7 @@ export class InputParser {
     if (cp === 9) return key('tab')
     if (cp === 127 || cp === 8) return key('backspace')
     if (cp === 0) return key('char', { ch: ' ', ctrl: true })
+    if (cp === 31) return key('char', { ch: '_', ctrl: true })
     if (cp < 27) return key('char', { ch: String.fromCharCode(cp + 96), ctrl: true })
     return key('char', { ch: String.fromCodePoint(cp) })
   }

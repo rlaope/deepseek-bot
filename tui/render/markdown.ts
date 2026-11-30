@@ -93,8 +93,13 @@ export function inline(text: string, base: string, s: MarkdownStyles): Span[] {
     if (m[6] !== undefined && SHORTCODES[token.slice(1, -1)] === undefined) continue
     push(text.slice(last, at), base)
     if (m[1]) push(token.slice(1, -1), s.code)
-    else if (m[2]) out.push(...inline(token.slice(2, -2), s.bold, s))
-    else if (m[3] || m[4]) out.push(...inline(token.slice(1, -1), m[3] ? s.bold : s.italic, s))
+    else if (m[2]) out.push(...inline(token.slice(2, -2), base === s.italic || base === s.boldItalic ? s.boldItalic : s.bold, s))
+    else if (m[3] || m[4]) {
+      const innerStyle = m[3]
+        ? (base === s.italic || base === s.boldItalic ? s.boldItalic : s.bold)
+        : (base === s.bold || base === s.boldItalic ? s.boldItalic : s.italic)
+      out.push(...inline(token.slice(1, -1), innerStyle, s))
+    }
     else if (m[5]) {
       const label = token.slice(1, token.indexOf(']'))
       const url = token.slice(token.indexOf(']') + 2, -1)

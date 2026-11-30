@@ -22,7 +22,7 @@
  * and let go, never swapped for another.
  */
 import type { ProgressMark, Target } from '../types/transport.js'
-import { MARKS_MODES, REACTIONS, type MarksMode } from '../shared/markers.js'
+import { bareEmoji, MARKS_MODES, REACTIONS, type MarksMode } from '../shared/markers.js'
 
 export { MARKS_MODES, REACTIONS, type MarksMode }
 
@@ -73,9 +73,12 @@ export function reactionMarks(host: MarkHost): Marks {
   const { names, log, remove } = host
   // Unset or empty is the default.
   const mode = host.mode || 'progress'
-  // By the name without U+FE0F, which a platform may write either way (a keycap, ⏹️): the name this sends.
-  const bare = (name: string) => name.replace(/\uFE0F/g, '')
-  const ours = new Map([names.seen, ...names.working, names.done, names.failed, names.stopped, names.quiet].map((n) => [bare(n), n]))
+  // Match emoji consistently with reactionIn (ignoring VS16 and skin-tone modifiers).
+  const ours = new Map([names.seen, ...names.working, names.done, names.failed, names.stopped, names.quiet].map((n) => [bareEmoji(n), n]))
+  const reactionMap = new Map<string, string>()
+  for (const [k, v] of Object.entries(host.reactions)) {
+    if (v !== undefined) reactionMap.set(bareEmoji(k), v)
+  }
   let refused = false
   // `model`: the model's reactions by the name sent, true once on.
   type Marked = { shown: Set<string>; want: string | null; model: Map<string, boolean>; ended: boolean; dead: boolean; running: boolean; read: boolean }
@@ -110,7 +113,7 @@ export function reactionMarks(host: MarkHost): Marks {
   }
 
   function react(target: Target, ts: string, emoji: string): void {
-    const name = (host.reactions as Record<string, string | undefined>)[emoji]
+    const name = (Object.hasOwn(host.reactions, emoji) ? (host.reactions as Record<string, string | undefined>)[emoji] : undefined) ?? reactionMap.get(bareEmoji(emoji))
     if (name === undefined) { log(`reaction ${emoji} not put on ${ts}: not one this platform can put`); return }
     if (refused) { log(`reaction ${emoji} not put on ${ts}: ${host.refusal}`); return }
     const key = `${target.channel}:${ts}`
@@ -146,7 +149,7 @@ export function reactionMarks(host: MarkHost): Marks {
         // Not read: what a lost turn can have left (eyes, a digit) may be there, so each is taken off. Never the mark
         // wanted now, which must still be added.
         for (const n of held ?? [names.seen, ...names.working]) {
-          const own = ours.get(bare(n))
+          const own = ours.get(bareEmoji(n))
           if (own !== undefined && (held !== null || own !== entry.want)) entry.shown.add(own)
         }
       }

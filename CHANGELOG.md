@@ -36,6 +36,12 @@ the caveat about version numbers is at the bottom.
   - `recall/deepbot-recall.ts` filters `[quiet]`, `[SILENT]`, and `NO_REPLY` control messages out of the index.
   - Persisted active background jobs (`state.backgroundJobs` → `state.restartLostJobs`) so restarts (including graceful
     unloads) notify conversations whose background jobs were interrupted; woken-turn token usage is recorded on release.
+- **Flagship TUI UX, memory self-maintenance & core fixes (v0.6)**:
+  - Added `compactMemory()` in `core/memory.ts` (deduplicates repeated bullets keeping the newest date, optionally prunes expired facts, refuses symlinks) wired to `/memory compact` in TUI with actionable hygiene tips in `/memory`.
+  - Added contiguous phrase boost to `recallContext.ts` so exact phrase queries decisively outrank scattered mentions.
+  - Added bounded editor Undo/Redo (`Ctrl+_` / `Alt+Z` undo, `Alt+U` / `Alt+Shift+Z` redo) including accidental `Ctrl+C` clear recovery (`Editor.clear()`), prompt-to-prompt turn jumping (`Ctrl+Up` / `Ctrl+Down`), and `/copy code` (`Alt+Y`) to copy the last fenced code block.
+  - Upgraded TUI Markdown with nested emphasis (`**a _b_ c**` / `_a **b** c_` → bold-italic), terminal progress-bar `\r` overwrite handling (`resolveCarriageReturns`) in tool and shell job outputs, and printable-ASCII fast paths in `wrap()` and `expandTabs()`.
+  - Fixed four documented reliability gaps: `progress.ts` now tracks replacement fallback message IDs, `index.ts` avoids posting a second stop notice when delete fails on an already-reported stop, `recoverInflight` still reports post-mute lost turns (`since > mutedAt`), and `transports/marks.ts` normalizes emoji via shared `bareEmoji()`.
 - **Memory intelligence, feature cohesion, and TUI performance/UX (v0.5)**:
   - Upgraded `recallContext.ts` with precomputed lowercase/flat/token caches per row, BM25-lite length normalization,
     gentle recency weighting, near-duplicate passage suppression (Jaccard >= 0.85), and `recallStats()`.

@@ -86,6 +86,18 @@ export function graphemeWidth(grapheme: string): 0 | 1 | 2 {
  */
 export function expandTabs(text: string, stop: number): string {
   if (!text.includes('\t')) return text
+  // Printable-ASCII + tab/newline fast path: every non-tab/newline byte is width 1.
+  if (/^[\x20-\x7e\t\n]*$/.test(text)) {
+    let out = ''
+    let col = 0
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]
+      if (ch === '\t') { const n = stop - (col % stop); out += ' '.repeat(n); col += n }
+      else if (ch === '\n') { out += ch; col = 0 }
+      else { out += ch; col++ }
+    }
+    return out
+  }
   let out = ''
   let col = 0
   for (const g of graphemes(text)) {
@@ -94,6 +106,28 @@ export function expandTabs(text: string, stop: number): string {
     else { out += g; col += graphemeWidth(g) }
   }
   return out
+}
+
+/**
+ * Apply terminal carriage-return overwrite semantics for lone `\r` (progress bars like
+ * `10%\r50%\r100%` → `100%`), while preserving `\r\n` as `\n` and ignoring segments that hold
+ * only ANSI escape sequences or control characters (e.g. `Done 100%\r\x1b[?25h\n` keeps `Done 100%`).
+ */
+export function resolveCarriageReturns(text: string): string {
+  if (!text.includes('\r')) return text
+  // Strip ANSI escape sequences first so a trailing `\r\x1b[0m` or `\r\x1b[?25h` does not look non-empty.
+  const cleaned = text.replace(/\r\n/g, '\n').replace(ESCAPES, '')
+  return cleaned
+    .split('\n')
+    .map((line) => {
+      if (!line.includes('\r')) return line
+      const parts = line.split('\r')
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (parts[i].replace(CONTROLS, '') !== '') return parts[i]
+      }
+      return ''
+    })
+    .join('\n')
 }
 
 // Escape sequences, as a terminal reads them: CSI (ESC [ or C1 0x9b) up to its final byte; a string (OSC,
