@@ -482,7 +482,16 @@ function launchctl(io: GatewayIO, args: string[]): boolean {
   return false
 }
 
-interface Health { pid?: number; startedAt?: number; connected?: boolean; connectedAt?: number | null; lastError?: string | null; updatedAt?: number }
+interface Health {
+  pid?: number
+  startedAt?: number
+  connected?: boolean
+  connectedAt?: number | null
+  lastError?: string | null
+  updatedAt?: number
+  activeTurns?: number
+  platforms?: Record<string, { connected?: boolean; connectedAt?: number | null; disconnectedAt?: number | null; lastError?: string | null }>
+}
 function readHealth(p: Paths): Health | null {
   try { return JSON.parse(readFileSync(p.health, 'utf8')) } catch { return null }
 }
@@ -521,7 +530,21 @@ async function reportConnection(io: GatewayIO, p: Paths, since: number, messenge
   return 0
 }
 
-async function restartGateway(io: GatewayIO, p: Paths, messengers: number): Promise<number> {
+async function restartGateway(io: GatewayIO, p: Paths, messengers: number, drainSeconds = 0): Promise<number> {
+  if (drainSeconds > 0) {
+    const drainDeadline = io.now() + drainSeconds * 1000
+    let current = readHealth(p)
+    const active = () => Number(current?.activeTurns ?? 0)
+    if (active() > 0) {
+      io.out(`draining ${active()} active turn(s) before restart (up to ${drainSeconds}s)…`)
+      while (active() > 0 && io.now() < drainDeadline) {
+        await io.sleep(500)
+        current = readHealth(p)
+      }
+      if (active() > 0) io.out(`drain window elapsed with ${active()} turn(s) still running — restarting now`)
+      else io.out('all active turns finished — restarting now')
+    }
+  }
   io.out('restarting the gateway (a turn running now is cut off, and its conversation is told so)')
   const since = io.now()
   if (!launchctl(io, ['kickstart', '-k', `gui/${io.uid}/${GATEWAY_LABEL}`])) return 1
@@ -636,7 +659,7 @@ async function discordApp(fetch: Fetch, token: string): Promise<DiscordApp> {
 // ── Arguments ─────────────────────────────────────────────────────────────────
 
 interface Options {
-  positional: string[]; profile?: string; channels?: string; users?: string; verify: boolean; restart: boolean; json: boolean; help: boolean
+  positional: string[]; profile?: string; channels?: string; users?: string; verify: boolean; restart: boolean; json: boolean; help: boolean; drain?: string
   /** mcp add: the server's command line (after --), its environment, a URL instead, and the tools asked for. */
   command: string[] | null; env: string[]; url?: string; bearer?: string; ask: string[]; noAsk: boolean
 }
@@ -644,7 +667,7 @@ interface Options {
 const ALLOWED: Record<string, string[]> = {
   setup: ['--profile', '--channels', '--users', '--no-verify', '--no-restart'],
   remove: ['--profile', '--no-restart'],
-  start: [], stop: [], restart: [],
+  start: [], stop: [], restart: ['--drain'],
   status: ['--profile', '--json'],
   manifest: [],
   mcp: ['--profile', '--no-restart', '--env', '--url', '--bearer', '--ask', '--no-ask'],
@@ -667,7 +690,7 @@ function parseOptions(command: string, argv: string[]): Options | { error: strin
       const value = argv[i + 1]
       if (value === undefined || value.startsWith('--')) return { error: `${a} needs a value` }
       if (a === '--env' || a === '--ask') o[a.slice(2) as 'env' | 'ask'].push(value)
-      else o[a.slice(2) as 'profile' | 'channels' | 'users' | 'url' | 'bearer'] = value
+      else o[a.slice(2) as 'profile' | 'channels' | 'users' | 'url' | 'bearer' | 'drain'] = value
       i++
     }
   }
@@ -1281,7 +1304,15 @@ export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
   // start and restart wait for a connection only where a messenger is served; an unreadable profile counts as one.
   const loaded = loadProfile(io, p, undefined)
   const messengers = 'error' in loaded ? 1 : messengersOf(loaded.lists.platform).length
-  if (command === 'restart' && service(io, GATEWAY_LABEL).loaded) return restartGateway(io, p, messengers)
+  if (command === 'restart' && service(io, GATEWAY_LABEL).loaded) {
+    let drainSeconds = 0
+    if (o.drain !== undefined) {
+      const parsed = Number(o.drain)
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 600) { io.err(`restart: --drain must be seconds between 0 and 600 (got ${o.drain})`); return 2 }
+      drainSeconds = parsed
+    }
+    return restartGateway(io, p, messengers, drainSeconds)
+  }
   return start(io, p, messengers)
 }
 

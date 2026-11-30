@@ -29,6 +29,8 @@ import { fileURLToPath } from 'node:url'
 
 const args = process.argv.slice(2)
 
+const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
+
 // Maintenance that belongs to the schedule rather than to a person: the launchd captures and
 // the plugin's log have no cap (598 KB and 85 KB when the rotation was added), and nothing
 // else empties them. Only on a scheduled run — a manual --status read should not rewrite logs.
@@ -39,9 +41,10 @@ if (!args.includes('--status') && !args.includes('--no-rotate')) {
   const script = existsSync(beside) ? beside : fileURLToPath(new URL('../../service/rotate-logs.sh', import.meta.url))
   // The plugin's log, and the service logs that moved out of the agent's home — the gateway's own
   // stdout grows with every start and nothing else empties it.
-  for (const dir of [null, join(homedir(), '.dsh', 'service', 'logs')]) {
+  for (const dir of [null, join(DSH_HOME, 'service', 'logs')]) {
     if (dir !== null && !existsSync(dir)) continue
-    const out = spawnSync(script, dir === null ? [] : ['--dir', dir], { encoding: 'utf8' })
+    const extra = dir === null ? ['--prune-tmp-days', '7'] : ['--dir', dir]
+    const out = spawnSync(script, extra, { encoding: 'utf8' })
     for (const line of `${out.stdout ?? ''}`.split('\n')) if (line.trim() !== '') console.log(line)
     if (out.status !== 0) console.error(`rotate-logs exited ${out.status}: ${out.stderr ?? ''}`.trim())
   }
@@ -49,14 +52,14 @@ if (!args.includes('--status') && !args.includes('--no-rotate')) {
 const statusOnly = args.includes('--status')
 const dryRun = args.includes('--dry-run')
 
-const HEALTH_FILE = process.env.DEEPBOT_HEALTH_FILE ?? join(homedir(), '.dsh', 'slack-state', 'health.json')
+const HEALTH_FILE = process.env.DEEPBOT_HEALTH_FILE ?? join(DSH_HOME, 'slack-state', 'health.json')
 const STALE_MS = Number(process.env.DEEPBOT_STALE_MS ?? 5 * 60 * 1000)
 const LABEL = process.env.DEEPBOT_SERVICE_LABEL ?? 'ai.deepbot.gateway'
 const UID = process.getuid?.() ?? 501
-const ALERT_TO = process.env.DEEPBOT_ALERT_TO ?? ''           // Slack user id or channel id
+const ALERT_TO = process.env.DEEPBOT_ALERT_TO ?? ''           // Slack/Discord/Telegram/Webhook target
 const ALERT_MIN_MS = Number(process.env.DEEPBOT_ALERT_MIN_MS ?? 30 * 60 * 1000)
-const STATE_FILE = process.env.DEEPBOT_HEALTH_STATE ?? join(homedir(), '.dsh', 'slack-state', 'health-probe.json')
-const CREDENTIALS = process.env.DSH_HOME ? join(process.env.DSH_HOME, '.env') : join(homedir(), '.dsh', '.env')
+const STATE_FILE = process.env.DEEPBOT_HEALTH_STATE ?? join(DSH_HOME, 'slack-state', 'health-probe.json')
+const CREDENTIALS = join(DSH_HOME, '.env')
 const RECOVERY_WAIT_MS = Number(process.env.DEEPBOT_RECOVERY_WAIT_MS ?? 45000)
 
 function readHealth() {
@@ -65,12 +68,23 @@ function readHealth() {
   catch (e) { return { unreadable: String(e?.message ?? e) } }
 }
 
+function platformSummary(health): string {
+  const entries = Object.entries(health?.platforms ?? {}) as Array<[string, { connected?: boolean; lastError?: string | null }]>
+  if (entries.length === 0) return ''
+  return ` [${entries.map(([name, st]) => `${name}:${st?.connected === true ? 'up' : `down${st?.lastError ? `(${st.lastError})` : ''}`}`).join(', ')}]`
+}
+
 function diagnose(health) {
   if (health.missing) return 'no health file — the plugin has never started'
   if (health.unreadable) return `health file unreadable: ${health.unreadable}`
+  const entries = Object.entries(health?.platforms ?? {}) as Array<[string, { connected?: boolean; lastError?: string | null }]>
+  const downPlatforms = entries.filter(([, st]) => st?.connected !== true)
   if (health.connected !== true) {
     const since = health.disconnectedAt ? `${Math.round((Date.now() - health.disconnectedAt) / 1000)}s ago` : 'unknown'
-    return `not connected (disconnected ${since}, failures in a row: ${health.consecutiveFailures ?? '?'})${health.lastError ? `, last error: ${health.lastError}` : ''}`
+    return `not connected (disconnected ${since}, failures in a row: ${health.consecutiveFailures ?? '?'})${health.lastError ? `, last error: ${health.lastError}` : ''}${platformSummary(health)}`
+  }
+  if (entries.length > 0 && downPlatforms.length > 0) {
+    return `degraded — ${downPlatforms.map(([name, st]) => `${name} down${st?.lastError ? ` (${st.lastError})` : ''}`).join('; ')}`
   }
   const age = Date.now() - (health.updatedAt ?? 0)
   if (age > STALE_MS) return `connection claims to be up but the heartbeat is ${Math.round(age / 1000)}s stale`
@@ -139,7 +153,7 @@ async function waitForRecovery(ms) {
 // The daily scenario run (service/run-scenarios.sh) writes a report and nothing else, so a failure stayed
 // in the file until somebody opened it. Alert once per report that has failures; a report whose alert
 // was suppressed or failed is tried again on the next probe.
-const SCENARIO_REPORT = process.env.DEEPBOT_SCENARIO_REPORT ?? join(homedir(), '.dsh', 'slack-state', 'scenario-report.txt')
+const SCENARIO_REPORT = process.env.DEEPBOT_SCENARIO_REPORT ?? join(DSH_HOME, 'slack-state', 'scenario-report.txt')
 async function checkScenarios() {
   const text = existsSync(SCENARIO_REPORT) ? readFileSync(SCENARIO_REPORT, 'utf8') : ''
   const ran = (text.match(/^scenarios run (\S+)/m) ?? [])[1]
@@ -187,7 +201,7 @@ const problem = diagnose(health)
 
 if (statusOnly || problem === null) {
   const summary = problem === null
-    ? `healthy — connected since ${health.connectedAt ? new Date(health.connectedAt).toISOString() : '?'}, accepted ${health.accepted ?? 0}, answered ${health.answered ?? 0}, heartbeat ${Math.round((Date.now() - (health.updatedAt ?? 0)) / 1000)}s old`
+    ? `healthy — connected since ${health.connectedAt ? new Date(health.connectedAt).toISOString() : '?'}, accepted ${health.accepted ?? 0}, answered ${health.answered ?? 0}, heartbeat ${Math.round((Date.now() - (health.updatedAt ?? 0)) / 1000)}s old${platformSummary(health)}`
     : `unhealthy — ${problem}`
   console.log(summary)
   process.exit(problem === null ? 0 : 1)

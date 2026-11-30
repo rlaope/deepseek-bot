@@ -57,8 +57,17 @@ import { createDiscordTransport } from './transports/discord.js'
 import { createLocalTransport, LOCAL_CHANNEL } from './transports/local.js'
 import { createCompositeTransport } from './transports/composite.js'
 import { safeFileName } from './transports/attachments.js'
-import { OWN_MARKER } from './transports/history.js'
-import { MARKS_MODES, REACTIONS } from './transports/marks.js'
+import { classifyAnswer, MARKS_MODES, NOT_ADDRESSED, OWN_MARKER, REACTIONS, saysNothing } from './shared/markers.js'
+import { atomicWriteFileSync, createStateStore } from './core/state.js'
+import {
+  allowlistHost, CREDENTIAL_FILES, evaluateAskTool, evaluateDestructiveCommand, evaluateEnvFileWrite,
+  evaluateFetch, evaluateReadScope, readRootsFor,
+} from './core/policy.js'
+import { admitImages as admitImagesService, checkHarnessContract, summarizeTurn, userMessage } from './core/harness.js'
+import {
+  defuse, isCancelRequest as matchCancelRequest, memoryIndex as buildMemoryIndex, personaName as readPersonaName,
+  readTextIfPresent, targetFromKey, withoutHome, withTimeout, wordIn,
+} from './core/prompt.js'
 import { createProgressTracker, tenthsOf, typicalTurns } from './progress.js'
 import { LANGUAGES, languageOf } from './i18n.js'
 import { defaultWords, messages } from './messages.js'
@@ -97,42 +106,8 @@ export const inject = [
 /** Where the identity section sits: after the preset's persona prefix (0), before plan and tool guidance (500+). */
 const IDENTITY_ORDER = 10
 
-/**
- * An allowlist entry as a host, in the form requestHost gives ("[2001:DB8:0::1]" and "example.com." included), or null
- * when it is not a host: a scheme, a port, a path or a user in it would otherwise have been read as some other host,
- * or as one that matches nothing.
- */
-function allowlistHost(entry: unknown): string | null {
-  const bare = String(entry).trim().replace(/^\[(.*)\]$/, '$1').replace(/\.+$/, '')
-  // A backslash is a path's separator to a URL; a leading dot or a * reads as a pattern and matches no host (a host's
-  // subdomains are allowed already).
-  if (bare === '' || /[/\\@?#*\s]/.test(bare) || bare.startsWith('.')) return null
-  try {
-    return requestHost(new URL(bare.includes(':') ? `http://[${bare}]/` : `http://${bare}/`).hostname)
-  } catch {
-    return null
-  }
-}
-
 // Config is validated by hand instead of with a schemastery schema, to keep the
 // dependency surface at zero.
-/**
- * The user's credential files and directories, under the home: refused to the file tools here and to the agent's
- * commands by the sandbox runner, whose own list (credential_files) is checked against this one by the core suite.
- */
-const CREDENTIAL_FILES = [
-  '.ssh', '.aws', '.gnupg', 'Library/Keychains', '.config/gh', '.config/gcloud', '.azure', '.kube', '.netrc', '.git-credentials',
-  '.npmrc', '.yarnrc.yml', '.pypirc', '.docker/config.json', '.cargo/credentials.toml', '.cargo/credentials', '.gem/credentials',
-  '.bundle/config', '.config/composer/auth.json', '.composer/auth.json', '.m2/settings.xml', '.m2/settings-security.xml',
-  '.gradle/gradle.properties', '.pgpass', '.my.cnf', '.s3cfg', '.vault-token', '.terraformrc', '.terraform.d/credentials.tfrc.json',
-  '.pulumi/credentials.json', '.oci', '.fly/config.yml', '.config/doctl/config.yaml', '.config/glab-cli', '.config/op',
-  '.config/rclone/rclone.conf', '.config/sops/age/keys.txt', '.config/configstore/firebase-tools.json',
-  'Library/Application Support/com.vercel.cli/auth.json', 'Library/Preferences/.wrangler/config/default.toml',
-  '.cache/huggingface/token', '.cache/huggingface/stored_tokens', '.huggingface/token',
-  '.codex/auth.json', '.claude/.credentials.json', '.local/share/opencode/auth.json', '.gemini/oauth_creds.json',
-  '.config/github-copilot',
-]
-
 const DEFAULTS = {
   // Which transport to use. Slack is the one that ships; the factory seam exists so
   // the core can be driven by a fake transport in tests — the core is the part with
@@ -369,67 +344,8 @@ const DEFAULTS = {
  * Told to a turn for a message that did not mention the bot, in a thread it takes part in (replyMode 'thread'):
  * people there also talk to each other. An answer of NO_REPLY posts nothing.
  */
-const NOT_ADDRESSED = [
-  '[not addressed]',
-  'This message in the thread did not mention you, and people here also talk to each other.',
-  'Answer only if it is meant for you: a question or a request to you, or a reply to what you said.',
-  'Otherwise answer with exactly [no reply] and nothing else; nothing is posted then.',
-].join('\n')
-// The marker alone, or in brackets on the answer's first or last line (an explanation with it is not for the thread
-// either). Any script's letters around it are words, not punctuation: "아직 no reply야" is an answer.
-const NO_REPLY = /^[\s\p{P}\p{S}]*(\[no[\s_-]?reply\]|no[\s_-]?reply[\s\p{P}\p{S}]*$)|(^|\n)[ \t]*\[no[\s_-]?reply\][\s\p{P}\p{S}]*$/iu
-/** The same, in the words other models are taught: the whole answer only. */
-const SILENT = /^(\[silent\]|no_reply)$/i
-/** Silence, read outside the answer's code: a marker only inside code is text, and code elsewhere hides no marker. */
-function saysNothing(text: string): boolean {
-  const outside = text.replace(/```[\s\S]*?```|`[^`\n]*`/g, '').trim()
-  return outside !== '' && (NO_REPLY.test(outside) || SILENT.test(outside))
-}
-/** A token as models write it, with one full stop after it and one pair of backticks around it taken off. */
-const unwrapped = (token: string) => token.replace(/\.$/, '').replace(/^`([^`]*)`$/, '$1')
-/**
- * The whole answer of a turn told to stay out of the conversation: nothing is posted, and the conversation is muted. As
- * models write it, one full stop after it and one pair of backticks around it are let pass; any other text is not.
- */
-const isQuietAnswer = (text: string) => /^\[quiet\]$/i.test(unwrapped(text.trim()))
-/**
- * The model's reaction, `[react:👍]`: the whole answer, or its first line with the answer after it (`rest`). As models
- * write it, one pair of backticks around it and one full stop after it are let pass. A token not alone on its line, or
- * not well formed, and the answer is text. The emoji is compared without VS16 and without a skin tone; one still off the
- * shared list comes back as written, which no platform can put, so the person never sees the token itself.
- */
-function reactionIn(text: string): { emoji: string; rest: string } | null {
-  const answer = text.trim()
-  const cut = answer.indexOf('\n')
-  const first = unwrapped((cut === -1 ? answer : answer.slice(0, cut)).trim())
-  const token = /^\[react:([^\]\s]+)\]$/.exec(first)
-  if (token === null) return null
-  const bare = (e: string) => e.replace(/[\uFE0F\u{1F3FB}-\u{1F3FF}]/gu, '')
-  return { emoji: REACTIONS.find((e) => bare(e) === bare(token[1])) ?? token[1], rest: cut === -1 ? '' : answer.slice(cut + 1).trim() }
-}
-/**
- * What a turn's completed answer is, read once from what the model wrote, before anything is said with it. In order:
- * - `quiet`: "[quiet]" alone (`canMute`: not in the terminal), or after a reaction line — quiet wins, and the reaction
- *   is dropped: the salute is the mark on that message, and "[quiet]" says nothing else.
- * - `react`: a reaction this platform can put (one of `reactions`), with nothing else to say: nothing after it, or, in
- *   a turn it was not named in (`quietTurn`), only its silence answer.
- * - `silent`: a turn it was not named in that says nothing: no text, its silence answer, or only an emoji it cannot
- *   put, which would be a bare emoji in a thread nobody named it in.
- * - `text`: anything else, posted as `text`, with `reaction` put beside it. An emoji it cannot put is never swapped
- *   for another: the text after it is the answer, or, with none, the emoji itself.
- * `named` is the emoji the model named, when it named one, for the log.
- */
-export function classifyAnswer(raw: string, { quietTurn, reactions, canMute = true }: { quietTurn: boolean; reactions: readonly string[] | null; canMute?: boolean }): { kind: 'quiet' | 'react' | 'silent' | 'text'; text: string; reaction: string | null; named?: string } {
-  const token = reactionIn(raw)
-  const named = token === null ? {} : { named: token.emoji }
-  const rest = token === null ? raw : token.rest
-  if (canMute && isQuietAnswer(rest)) return { kind: 'quiet', text: '', reaction: null, ...named }
-  const reaction = token !== null && reactions !== null && reactions.includes(token.emoji) ? token.emoji : null
-  const nothing = rest.trim() === '' || (quietTurn && saysNothing(rest.trim()))
-  if (nothing && reaction !== null) return { kind: 'react', text: '', reaction, ...named }
-  if (nothing && quietTurn) return { kind: 'silent', text: '', reaction: null, ...named }
-  return { kind: 'text', text: rest === '' && token !== null ? token.emoji : rest, reaction, ...named }
-}
+export { classifyAnswer }
+
 /** A whole message, in any language, that tells it to stay out of the conversation until it is named again. */
 const QUIET_WORDS = defaultWords('quiet')
 /** The approval buttons' own words, in every language: the only ones a requester's answer without a mention may be. */
@@ -437,9 +353,6 @@ const BUTTON_ALLOW = LANGUAGES.map((l) => messages(l).allow)
 const BUTTON_DENY = LANGUAGES.map((l) => messages(l).deny)
 /** How long after it was last mentioned in a thread, or last spoke there, the bot keeps listening without a mention. */
 const THREAD_LISTEN_MS = 24 * 3600_000
-
-/** What a person puts after a one-word message: "stop.", "그만~", "停止。". */
-const TRAILING = /[.!?~,\s。！？，～、]+$/u
 
 export function apply(ctx, config) {
   const cfg = { ...DEFAULTS, ...(config ?? {}) }
@@ -553,7 +466,7 @@ export function apply(ctx, config) {
   // The probe treats a stale file as unhealthy too, which covers a wedged
   // process (alive, not scheduled, not logging).
   const HEALTH = cfg.healthFile ?? join(stateDir, 'health.json')
-  const health = {
+  const health: Record<string, any> = {
     pid: process.pid,
     startedAt: Date.now(),
     connected: false,
@@ -564,18 +477,22 @@ export function apply(ctx, config) {
     accepted: 0,
     answered: 0,
     delivered: 0,
+    activeTurns: 0,
     lastEventAt: null,
     lastError: null,
+    platforms: {} as Record<string, { connected: boolean; connectedAt: number | null; disconnectedAt: number | null; lastError: string | null }>,
     updatedAt: Date.now(),
   }
   let healthTimer = null
   function writeHealth() {
+    health.activeTurns = runningTurns.size + wokenTurns.size
     health.updatedAt = Date.now()
-    try { writeFileSync(HEALTH, JSON.stringify(health, null, 1)) } catch { /* never die for this */ }
+    try { atomicWriteFileSync(HEALTH, JSON.stringify(health, null, 1)) } catch { /* never die for this */ }
   }
 
   // ── State: channel:thread -> sessionId ────────────────────────────────────
-  const state = loadState()
+  const stateStore = createStateStore({ statePath: STATE, retentionDays: cfg.stateRetentionDays, log })
+  const state = stateStore.state
 
   // Restart continuity. A scenario that spans a process restart cannot keep its
   // mapping in memory, so the runner seeds it on the way in and collects it on
@@ -594,134 +511,7 @@ export function apply(ctx, config) {
       log(`seeded ${Object.keys(seededSessions).length} scenario session(s) from the runner`)
     } catch (e) { log(`could not read the session seed: ${String(e?.message ?? e)}`) }
   }
-  let saveTimer = null
-  function loadState() {
-    if (!existsSync(STATE)) return { sessions: {}, seen: {}, standing: {}, history: {}, touched: {}, tenantOf: {}, parentOf: {}, models: {}, routes: {}, muted: {}, usage: emptyUsageStore() }
-    try {
-      const raw = JSON.parse(readFileSync(STATE, 'utf8'))
-      return {
-        sessions: raw.sessions ?? {},
-        seen: raw.seen ?? {},
-        // Per-session digest of the standing context last sent, and the newest
-        // thread message already delivered. Both avoid re-sending what the model
-        // already has.
-        standing: raw.standing ?? {},
-        history: raw.history ?? {},
-        touched: raw.touched ?? {},
-        // The workspace a conversation was started in, when its platform chose one (a terminal's
-        // --tenant): null for the home. Recorded once and authoritative, because a session resumes
-        // in the directory it was created in, and it must not be handed another tenant's notes.
-        tenantOf: raw.tenantOf ?? {},
-        // The channel a thread is in (a Discord thread, a forum post), with tenant isolation: only the thread's messages
-        // say it, and the tenant map is read through it each time, so a channel moved to another tenant takes its threads.
-        parentOf: raw.parentOf ?? {},
-        // A conversation's own model, from /model.
-        models: raw.models ?? {},
-        // The route each conversation last ran on, so a change of model is told to the model.
-        routes: raw.routes ?? {},
-        // Conversations told to stay out (a quiet word, or the model's "[quiet]"), with when: until it is named again.
-        muted: raw.muted ?? {},
-        usage: raw.usage ?? emptyUsageStore(),
-        // Conversations with a turn accepted and not yet answered, so a restart can say what it lost.
-        // This process's own start empty: what the previous one left is set aside below.
-        inflight: {},
-        // The previous process's turns in flight (with any it had not reported yet), set aside at load.
-        // Only these are reported as lost: a retried start runs the recovery again, and must not take
-        // this process's running turns for lost ones; and a new turn never finds an old record in its way.
-        restartLost: { ...(raw.restartLost ?? {}), ...(raw.inflight ?? {}) },
-      }
-    } catch { return { sessions: {}, seen: {}, standing: {}, history: {}, touched: {}, tenantOf: {}, parentOf: {}, models: {}, routes: {}, muted: {}, usage: emptyUsageStore() } }
-  }
-  /**
-   * Drop what has gone quiet.
-   *
-   * Dedupe entries expire after a day. Everything else used to live forever: one session
-   * mapping, standing digest, history cursor and usage total per thread ever seen, rewritten
-   * on every turn. Found by the resource sweep — 400 conversations from 200 days ago were
-   * still there, and the state file grew rather than shrank.
-   *
-   * An entry with no timestamp at all is kept: not knowing when something was last used is
-   * not a reason to delete it.
-   */
-  function pruneState() {
-    const now = Date.now()
-    const seenCutoff = now - 24 * 3600 * 1000
-    for (const [k, v] of Object.entries(state.seen) as Array<[string, number]>) if (v < seenCutoff) delete state.seen[k]
-
-    const days = Number(cfg.stateRetentionDays) > 0 ? Number(cfg.stateRetentionDays) : 30
-    const retentionCutoff = now - days * 24 * 3600 * 1000
-    const conversations = (state.usage?.conversations ?? {}) as Record<string, { lastAt?: number; lastSessionId?: string }>
-    let dropped = 0
-    for (const key of new Set([...Object.keys(state.sessions), ...Object.keys(state.touched ?? {}), ...Object.keys(state.muted ?? {})])) {
-      const touchedAt = Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? state.muted?.[key] ?? NaN)
-      if (!Number.isFinite(touchedAt) || touchedAt >= retentionCutoff) continue
-      delete state.sessions[key]
-      delete state.standing[key]
-      delete state.history[key]
-      if (state.tenantOf) delete state.tenantOf[key]
-      if (state.parentOf) delete state.parentOf[key]
-      if (state.models) delete state.models[key]
-      if (state.routes) delete state.routes[key]
-      if (state.muted) delete state.muted[key]
-      if (state.touched) delete state.touched[key]
-      delete conversations[key]
-      dropped++
-    }
-    // A /model choice in a conversation that never ran a turn has no session or touch to go with: its own time.
-    for (const [key, choice] of Object.entries(state.models ?? {}) as Array<[string, { at?: number }]>) {
-      if (state.sessions[key] === undefined && state.touched?.[key] === undefined && Number(choice?.at ?? 0) < retentionCutoff) delete state.models[key]
-    }
-    // Usage snapshots are keyed by session, so they can only be pruned against the sessions the
-    // surviving conversations still point at.
-    const live = new Set(Object.values(conversations).map((c) => c.lastSessionId).filter((id): id is string => typeof id === 'string'))
-    const snapshots = state.usage?.sessions ?? {}
-    for (const sessionId of Object.keys(snapshots)) {
-      if (live.has(sessionId)) continue
-      // A snapshot for a session nobody points at any more is dead weight.
-      if (dropped > 0) delete snapshots[sessionId]
-    }
-    if (dropped > 0) log(`state pruned: ${dropped} conversation(s) quiet for more than ${days} days`)
-  }
-
-  /**
-   * Persist now, cancelling any pending debounced write.
-   *
-   * `saveState` coalesces rapid writes with a timer, which is right for a burst of
-   * messages and wrong at the end: the scenario runner showed a five-step run whose usage
-   * totals held one turn, because the pending write never fired before the plugin
-   * unloaded. Anything debounced has to be flushed on the way out.
-   */
-  function saveStateNow() {
-    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null }
-    try {
-      pruneState()
-      writeFileSync(STATE, JSON.stringify(state, null, 1))
-    } catch (e) { log('state write failed', String(e)) }
-  }
-
-  function saveState() {
-    if (saveTimer) return
-    saveTimer = setTimeout(() => {
-      saveTimer = null
-      try {
-        pruneState()
-        writeFileSync(STATE, JSON.stringify(state, null, 1))
-      } catch (e) { log('state write failed', String(e)) }
-    }, 500)
-  }
-  /**
-   * Slack redelivers events, and Telegram sends again what was not confirmed before a restart. Drop anything already
-   * handled. Written at once: a turn's in-flight record writes the state at once anyway, but a message answered without
-   * a turn (usage, a stop) was marked only by the debounced save, and a restart within it answered it twice. Not pruned
-   * here: a conversation quiet for weeks would lose its rows (its usage, its route) before this message was answered.
-   */
-  function alreadySeen(eventId) {
-    if (!eventId) return false
-    if (state.seen[eventId]) return true
-    state.seen[eventId] = Date.now()
-    try { writeFileSync(STATE, JSON.stringify(state, null, 1)) } catch (e) { log('state write failed', String(e)) }
-    return false
-  }
+  const { prune: pruneState, save: saveState, saveNow: saveStateNow, alreadySeen } = stateStore
 
   // ── Credentials ───────────────────────────────────────────────────────────
   // ctx.credentials.resolve(ref) -> { value, source } | undefined.
@@ -1018,74 +808,7 @@ export function apply(ctx, config) {
   }
 
   // ── Context injection ─────────────────────────────────────────────────────
-  /**
-   * Per-turn context carrier.
-   *
-   * The instruction chain and the agent's own notes are read from the session
-   * working directory and prepended to the user's text. This is a deliberate
-   * workaround, not the harness-native path: a plugin that could attach a
-   * workspace would let `agent-instructions` do it. Until then, carrying it in
-   * the prompt is the only lever a platform adapter has, and an agent that never
-   * sees its own instructions is worse than one with a slightly padded prompt.
-   *
-   * Everything injected here is content, not authority: recalled notes are
-   * marked as data so the model does not treat them as permission.
-   */
-  function readTextIfPresent(path, limit) {
-    try {
-      if (!existsSync(path)) return null
-      const text = readFileSync(path, 'utf8')
-      if (text.trim() === '') return null
-      return text.length > limit ? text.slice(0, limit) + '\n…(truncated)' : text
-    } catch { return null }
-  }
-
-  /** A compact index of the agent's own notes: name and opening line, not the body. */
-  function memoryIndex(cwd) {
-    const dir = join(cwd, 'memory')
-    if (!existsSync(dir)) return ''
-    const lines = []
-    try {
-      for (const file of readdirSync(dir).sort()) {
-        if (!file.endsWith('.md')) continue          // skip recall-index.* and friends
-        const text = readTextIfPresent(join(dir, file), cfg.maxMemoryChars)
-        if (text === null) continue
-        const first = text.split('\n').find((l) => l.trim() !== '' && !l.trim().startsWith('<!--')) ?? ''
-        lines.push(`- memory/${file} — ${first.trim().slice(0, 100)}`)
-      }
-    } catch { /* a missing notes directory is normal */ }
-    return lines.length === 0 ? '' : `[your notes] Topic notes that already exist. Open one when it is relevant:\n${lines.join('\n')}`
-  }
-
-  /**
-   * The per-turn context, split by how it behaves over time.
-   *
-   * Standing context does not change between turns, so it goes in only when its
-   * content changes. Repeating it every turn costs a fixed amount of prompt per
-   * turn and rewrites the prefix that prompt caching reuses.
-   *
-   * Dynamic context is new by nature: attachments, and only the messages that
-   * arrived since the last turn.
-   *
-   * AGENTS.md is not injected here: the harness's dsh-agent-instructions sends it, and
-   * sending it again duplicated it (measured: 7,625 characters per turn on top of the
-   * harness's own 3,634). SOUL.md, USER.md and MEMORY.md are, because that loader —
-   * mounted inside the `standard` agent preset — reads only AGENTS.md and CLAUDE.md;
-   * the top-level row a profile can patch is disabled. They go in the standing part,
-   * so they are sent once per conversation and again only when they change.
-   */
-  /**
-   * Quoted text cannot carry the adapter's own markers. The recall indexer reads a session's channel from
-   * the "[this conversation]" block before the first "[user message]", and the persona and notes files
-   * come before that block — files the agent can write. A block forged there filed every later session,
-   * DMs included, under the channel it named. In quoted text a marker is marked as quoted, in any case or spacing and
-   * in wide brackets too. `ownLines`: a history, whose lines the transport may begin with the bot's own marker
-   * (OWN_MARKER, exactly, at a line's start, and nowhere a person wrote: their brackets are shown as parentheses).
-   */
-  function defuse(text: string, ownLines = false): string {
-    return text.replace(/[[\uff3b]\s*(this\s+conversation|user\s+message|speaker|your\s+earlier\s+message)\s*[\]\uff3d]/gi, (marker, words, at) =>
-      ownLines && marker === OWN_MARKER && (at === 0 || text[at - 1] === '\n') ? marker : `[${words} (quoted)]`)
-  }
+  const memoryIndex = (cwd: string) => buildMemoryIndex(cwd, cfg.maxMemoryChars)
 
   async function contextPreamble(origin = null, historyText = '', attachmentText = '', sessionKey = null, prompt = '', sessionId = '') {
     if (!cfg.injectInstructions) return { preamble: '', instructions: 0, memory: 0 }
@@ -1365,88 +1088,18 @@ export function apply(ctx, config) {
   //
   // The `id` is load-bearing. Omit it and the stored log fails validation on the
   // next read ("lacks an identified message"), which silently breaks resume.
-  function deepFreeze(value) {
-    if (value !== null && typeof value === 'object') {
-      for (const key of Object.keys(value)) deepFreeze(value[key])
-      Object.freeze(value)
-    }
-    return value
-  }
-  /**
-   * One user message. Accepts plain text or a prepared block list — an image is a
-   * block alongside the text, not a replacement for it.
-   */
-  function userMessage(content: string | unknown[]) {
-    const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content
-    return deepFreeze(structuredClone({
-      content: blocks,
-      source: { kind: 'user' },
-      role: 'user',
-      id: randomUUID(),
-    }))
-  }
-
-  /**
-   * Admit images through the attachment service, so the model is shown the picture
-   * instead of being told a filename.
-   *
-   * The service validates and normalises before the message is accepted, and the
-   * route projection happens in the llm adapter — for image-capable models only, so a
-   * text-only deployment degrades instead of failing. If the service is not composed,
-   * or refuses the image, this returns nothing: the manifest names the file and the
-   * agent can still open it with its own tools, which is what happens today.
-   */
-  async function admitImages(images): Promise<unknown[]> {
-    if (!Array.isArray(images) || images.length === 0) return []
-    const attachments = ctx.get('attachments') as AttachmentsService | undefined
-    if (!attachments?.saveImages) {
-      log('images: the attachments service is not composed — the model gets paths, not pictures')
-      return []
-    }
-    try {
-      const refs = await attachments.saveImages(images.map((image) => ({
-        data: new Uint8Array(image.bytes),
-        mediaType: image.mediaType,
-        ...(image.name !== undefined ? { name: image.name } : {}),
-      })))
-      log(`images: admitted ${refs.length} through the attachments service`)
-      return refs
-    } catch (e) {
-      log(`image admission refused: ${String(e?.message ?? e)} — the file path stays in the prompt`)
-      return []
-    }
-  }
+  const admitImages = (images: unknown) => admitImagesService(ctx, images, log)
 
   // ── Agent-initiated delivery ──────────────────────────────────────────────
-  /**
-   * Deliver messages the agent produces on its own.
-   *
-   * A scheduled reminder is delivered as a follow-up into the original Session,
-   * which makes the agent take a turn and write an assistant message — and
-   * nothing else in this composition answers to that. Without this watcher a
-   * reminder fires, the agent does the work, and Slack sees nothing.
-   *
-   * The discriminator is `activeTurns`: anything the plugin is driving right now
-   * is already delivered by `runTurn`. An assistant message on a mapped session
-   * outside that set came from the agent itself.
-   */
   const activeTurns = new Set()
-  /**
-   * Where each running turn's conversation is, by session id. state.sessions cannot say during a
-   * conversation's first turn — it is written when the turn ends — and the live stream needs to
-   * know from the first token.
-   */
+  /** Sessions currently running a woken background-job turn (tracked for busy count and health). */
+  const wokenTurns = new Set<string>()
   const liveOrigins = new Map<string, Origin>()
 
   // Who is working, for the working message. Set at startup from the persona's first heading.
   let workingName = ''
 
-  /** The first `# ` heading of the persona file ("아리"), or null when there is none. */
-  function personaName(home: string): string | null {
-    const text = readTextIfPresent(join(home, cfg.personaFile), cfg.maxPersonaChars)
-    const heading = text?.split('\n').find((line) => /^#\s+\S/.test(line))
-    return heading === undefined ? null : heading.replace(/^#\s+/, '').trim().slice(0, 40)
-  }
+  const personaName = (home: string) => readPersonaName(home, cfg.personaFile, cfg.maxPersonaChars)
 
   // The in-place progress message. One per conversation, replaced by the answer.
   const progress = createProgressTracker({
@@ -1632,14 +1285,6 @@ export function apply(ctx, config) {
   /** When each conversation's current turn started, for the progress threshold. */
   const turnStartedAt = new Map<string, number>()
 
-  /** "C1" or "C1:thread" back into a target. */
-  function targetFromKey(key: string) {
-    const separator = key.indexOf(':')
-    return separator === -1
-      ? { channel: key, threadTs: null }
-      : { channel: key.slice(0, separator), threadTs: key.slice(separator + 1) }
-  }
-
   /**
    * Turns that are running right now, so one can be stopped.
    *
@@ -1697,11 +1342,6 @@ export function apply(ctx, config) {
     nonce: string
   }>()
 
-  function wordIn(text: string, words: string[]): boolean {
-    const normalised = text.trim().toLowerCase().replace(TRAILING, '')
-    return normalised !== '' && words.some((word) => normalised === word.toLowerCase())
-  }
-
   /**
    * A button press, routed to the approval it belongs to.
    *
@@ -1737,10 +1377,7 @@ export function apply(ctx, config) {
   }
 
   /** A whole message that is only "stop": the shapes a person actually types. */
-  function isCancelRequest(text: string): boolean {
-    const normalised = text.trim().toLowerCase().replace(TRAILING, '')
-    return normalised !== '' && cfg.cancelWords.some((w: string) => normalised === w.toLowerCase())
-  }
+  const isCancelRequest = (text: string): boolean => matchCancelRequest(text, cfg.cancelWords)
   let deliveryWatcher = null
 
   const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text)
@@ -2058,55 +1695,7 @@ export function apply(ctx, config) {
   async function readRoots(): Promise<string[]> {
     if (Array.isArray(cfg.readScopeRoots) && cfg.readScopeRoots.length > 0) return cfg.readScopeRoots
     if (resolvedCwd.value === null) resolvedCwd.value = await sessionCwd()
-    const roots = [resolvedCwd.value]
-    if (cfg.readScopeAllowTemp === true) roots.push(tmpdir(), '/tmp', '/private/tmp', '/var/folders')
-    // Read-only tooling the agent legitimately opens: the bundled runtimes it is told to
-    // use for documents, and the harness's own shipped resources. Neither holds this
-    // deployment's data — sessions, credentials and other instances' homes stay out.
-    for (const extra of [
-      join(process.env.DSH_HOME ?? join(process.env.HOME ?? '', '.dsh'), 'dsh-runtimes'),
-      '/Applications/DeepSeek Harness.app/Contents/Resources',
-    ]) {
-      if (existsSync(extra)) roots.push(extra)
-    }
-    return roots
-  }
-
-  /**
-   * Is this path under one of the roots?
-   *
-   * A path that exists is compared by its real path, so a symlink pointing out of the
-   * workspace does not count as inside it. A path that does not exist yet — a read of a
-   * missing file, or a temp path before it is written — is compared lexically as well,
-   * because on macOS `/tmp` is a symlink to `/private/tmp` and the two spellings must
-   * match. Comparing a nonexistent path both ways costs nothing: it cannot be a symlink.
-   */
-  /** The same roots as readRoots(), without awaiting: the gate has to decide synchronously. */
-  function readRootsSync(): string[] {
-    if (Array.isArray(cfg.readScopeRoots) && cfg.readScopeRoots.length > 0) return cfg.readScopeRoots
-    if (resolvedCwd.value === null) return []
-    const roots = [resolvedCwd.value]
-    if (cfg.readScopeAllowTemp === true) roots.push(tmpdir(), '/tmp', '/private/tmp', '/var/folders')
-    for (const extra of [
-      join(process.env.DSH_HOME ?? join(process.env.HOME ?? '', '.dsh'), 'dsh-runtimes'),
-      '/Applications/DeepSeek Harness.app/Contents/Resources',
-    ]) {
-      if (existsSync(extra)) roots.push(extra)
-    }
-    return roots
-  }
-
-  function isInside(path: string, roots: string[]): boolean {
-    let real: string
-    let exists = true
-    try { real = realpathSync(path) } catch { exists = false; real = resolve(path) }
-    const lexical = resolve(path)
-    const under = (candidate: string, base: string) =>
-      candidate === base || candidate.startsWith(base.endsWith(sep) ? base : base + sep)
-    const canonicalRoots = roots.map((root) => { try { return realpathSync(root) } catch { return resolve(root) } })
-    if (exists) return canonicalRoots.some((base) => under(real, base))
-    return canonicalRoots.some((base) => under(real, base) || under(lexical, base))
-      || roots.map((root) => resolve(root)).some((base) => under(lexical, base))
+    return readRootsFor(cfg, resolvedCwd.value)
   }
 
   /**
@@ -2142,15 +1731,15 @@ export function apply(ctx, config) {
     if (toolPolicy !== null || typeof ctx.on !== 'function') return
     toolPolicy = ctx.on('tools/pre-execute', (exec, next) => {
       try {
-        const denied = readScopeDecision(exec)
+        const denied = evaluateReadScope(exec, { cfg, resolvedCwd: resolvedCwd.value, callConversation, tenantOf, log })
         if (denied !== null) return denied
-        const credential = envFileDecision(exec)
+        const credential = evaluateEnvFileWrite(exec, resolvedCwd.value, log)
         if (credential !== null) return credential
-        const unfetchable = fetchDecision(exec)
+        const unfetchable = evaluateFetch(exec, { fetchPolicy: cfg.fetchPolicy === true, allowedHosts, log })
         if (unfetchable !== null) return unfetchable
-        const ask = destructiveDecision(exec)
+        const ask = evaluateDestructiveCommand(exec, { approvalPatterns: cfg.approvalPatterns, approvalTools: cfg.approvalTools, callConversation, log })
         if (ask !== null) return ask
-        const named = askToolDecision(exec)
+        const named = evaluateAskTool(exec, { askTools: cfg.askTools, callConversation, log })
         if (named !== null) return named
         return next()
       } catch (e) {
@@ -2160,277 +1749,11 @@ export function apply(ctx, config) {
     })
   }
 
-  /**
-   * Deny writing the home's .env. The harness's credential chain reads <cwd>/.env before the
-   * deployment's own credentials, and the gateway runs in the agent's home: a .env the agent wrote
-   * there would replace the tokens at the next start. Commands are held off by the sandbox runner.
-   */
-  /**
-   * Where a write to `target` lands, worked out as the kernel walks it: one name at a time from the real
-   * directory, a link replaced by its target where it stands, ".." a step back from where the walk
-   * really is. Worked out on paper instead, ".." cancelled the name before it — through dl -> a/b,
-   * dl/../../.env is the home's .env — and a link's target was read from where its name was reached.
-   * A name that does not exist yet is taken as a directory the write would create. A chain of links
-   * longer than this follows is null: refused rather than let through (the kernel follows 32).
-   */
-  function landsOn(target: string, base: string): string | null {
-    // Windows takes either slash and roots a path at a drive (C:\); a POSIX name may contain "\".
-    const names = (p: string) => p.slice(parse(p).root.length).split(sep === '\\' ? /[\\/]/ : '/').filter((name) => name !== '')
-    let current = parse(target).root || base
-    let rest = names(target)
-    let links = 0
-    while (rest.length > 0) {
-      const name = rest.shift() as string
-      if (name === '.') continue
-      if (name === '..') { current = dirname(current); continue }
-      const next = join(current, name)
-      let link: string | null = null
-      try { if (lstatSync(next).isSymbolicLink()) link = readlinkSync(next) } catch { /* not there yet */ }
-      if (link === null) { current = next; continue }
-      if (++links > 40) return null
-      rest = [...names(link), ...rest]
-      if (parse(link).root !== '') current = parse(link).root
-    }
-    return current
-  }
-
-  /**
-   * Where a write to `target` lands on Windows, which walks differently (measured on NTFS): ".." is
-   * cancelled as text before any link is followed — in the path given, and in a link's target joined to
-   * the link's real directory — so dl\..\.env is the home's .env whatever dl leads to. A drive-relative
-   * C:notes.txt is the session's directory on that drive, as resolve() has it. A name's stream is the
-   * name (.env::$DATA writes .env; .env:s creates it), and an existing file answers to its 8.3 short
-   * name (ENV~1): trueName turns that back into .env.
-   */
-  function landsOnWindows(target: string, base: string): string | null {
-    let path = resolve(base, target)
-    let links = 0
-    for (;;) {
-      const root = parse(path).root
-      const names = path.slice(root.length).split(/[\\/]/).map((name) => name.split(':')[0]).filter((name) => name !== '')
-      let current = root
-      let i = 0
-      for (; i < names.length; i++) {
-        const next = join(current, names[i])
-        let link: string | null = null
-        try { if (lstatSync(next).isSymbolicLink()) link = readlinkSync(next) } catch { /* not there yet */ }
-        if (link === null) { current = next; continue }
-        if (++links > 40) return null
-        path = resolve(current, link, ...names.slice(i + 1))
-        break
-      }
-      if (i === names.length) return trueName(current)
-    }
-  }
-
-  /** A path's real name, in the letters the volume stores it in; the path as given when it does not exist. */
-  function trueName(path: string): string {
-    try { return realpathSync.native(path) } catch { return path }
-  }
-
-  function envFileDecision(exec): { kind: string; reason: string } | null {
-    const name = exec?.name ?? exec?.toolName
-    // The editor writes by every command but view, and names its file by `path`.
-    const editor = name === 'str_replace_editor' && exec?.arguments?.command !== 'view'
-    if (name !== 'write' && name !== 'edit' && !editor) return null
-    const target = editor ? exec?.arguments?.path : exec?.arguments?.file_path
-    if (typeof target !== 'string' || target === '' || resolvedCwd.value === null) return null
-    const home = resolve(resolvedCwd.value)
-    // A relative path is the session's, as the harness resolves it: a tenant's directory, not the home.
-    const sessionCwd = exec?.agent?.session?.header?.cwd
-    const base = typeof sessionCwd === 'string' && sessionCwd !== '' ? resolve(sessionCwd) : home
-    const path = resolve(base, target)
-    // By name in any case — the volume is usually case-insensitive, so .ENV is .env — and by where the
-    // write would land, walked as the kernel walks it: a link, a linked directory, a ".." through one all
-    // reach .env, even when .env does not exist yet and the write would create it. The directory is the
-    // home when it is the same directory — device and inode — whatever it is called: other letters, or
-    // the /System/Volumes/Data firmlink, which no realpath turns back.
-    const envName = (file: string) => /^\.env(\..*)?$/i.test(basename(file))
-    const identity = (dir: string) => { try { const s = statSync(dir); return `${s.dev}:${s.ino}` } catch { return null } }
-    const homeId = identity(home)
-    const isHome = (dir: string) => homeId !== null ? identity(dir) === homeId : trueName(dir) === trueName(home)
-    const landed = process.platform === 'win32' ? landsOnWindows(target, trueName(base)) : landsOn(target, trueName(base))
-    const onHome = (file: string) => envName(file) && isHome(dirname(file))
-    if (!onHome(path) && landed !== null && !onHome(landed)) return null
-    log(`write to the home's .env denied: ${name} ${path}`)
-    return { kind: 'deny', reason: 'the .env in this directory is read as credentials, so it cannot be written. Ask the user to change credentials themselves.' }
-  }
-
-  /** Deny a file-tool read outside the roots, or null to let the call proceed. */
-  function readScopeDecision(exec): { kind: string; reason: string } | null {
-    if (cfg.readScope !== true) return null
-    const name = exec?.name ?? exec?.toolName
-    if (!Array.isArray(cfg.readScopeTools) || !cfg.readScopeTools.includes(name)) return null
-    const args = exec?.arguments ?? {}
-    const candidates: string[] = [args.file_path, args.path, args.dir]
-      .filter((value: unknown): value is string => typeof value === 'string' && value !== '')
-    // glob and grep search the workspace or their `path`, which is checked above. The harness gives ripgrep
-    // glob's pattern as a filter inside that root (rg --files --glob=), so an absolute one cannot leave it;
-    // it is refused anyway, as a defence. grep's pattern is a regular expression (rg --regexp=), never a
-    // path, though Windows' isAbsolute takes \bword\b for one: grep leaves only by its path.
-    if (name === 'glob' && typeof args.pattern === 'string' && isAbsolute(args.pattern)) candidates.push(args.pattern)
-    if (candidates.length === 0) return null
-    // With isolation on, the readable roots are the *speaking conversation's* directory:
-    // one tenant's turn must not read another's files, and the shared home would allow it. Its first turn too: found
-    // in the state alone (written when the turn ends), it read with the shared home's roots (found by review).
-    const sessionKey = callConversation(exec) ?? null
-    const tenant = tenantOf(sessionKey)
-    const roots = resolvedCwd.value === null
-      ? [] as string[]
-      : tenant !== null? [join(typeof cfg.tenantRoot === 'string' && cfg.tenantRoot !== '' ? cfg.tenantRoot : join(resolvedCwd.value, 'tenants'), tenant)]
-        : readRootsSync()
-    if (roots.length === 0) return null
-    const outside = candidates.filter((candidate) => !isInside(candidate, roots))
-    if (outside.length === 0) return null
-    // With the person's consent, in the conversation: not for a credential, a tenant (its directory is its boundary),
-    // or a turn with nobody to ask. Nor for the editor's writes (every command but view), which are not reads: asked
-    // about by the tool's name alone, a write could be approved as a read (found by the final review).
-    const writes = name === 'str_replace_editor' && args.command !== 'view'
-    const key = cfg.readOutside === 'ask' && !writes && tenant === null && !outside.some(credentialPath) ? callConversation(exec) : undefined
-    if (key !== undefined) {
-      // Where each read lands, as it is judged: a link the agent made in its home to a file of the user's read as the
-      // agent's own draft. On one line each, cut with the cut said: a line break in a path made a line of its own.
-      const where = outside.map((path) => {
-        const given = resolve(path)
-        let real = given
-        try { real = realpathSync(path) } catch { /* not there: as named */ }
-        return (real === given ? real : `${given} → ${real}`).replace(/\r?\n/g, ' ⏎ ')
-      }).join(', ')
-      const shown = where.length > 400 ? `${where.slice(0, 400)}… (+${where.length - 400} characters)` : where
-      log(`asking for approval: read outside the workspace, ${name} ${outside[0]} in ${key}`)
-      return { kind: 'ask', reason: `${name} outside the workspace: ${shown}` }
-    }
-    log(`${writes ? 'write' : 'read'} outside the sandbox denied: ${name} ${outside[0]}`)
-    return {
-      kind: 'deny',
-      reason: writes
-        ? `writing outside the workspace (${roots[0]}) is not allowed. Write the file in the workspace and tell the user where it is.`
-        : `reading outside the workspace (${roots[0]}) is not allowed. Ask the user to put the file there, or to paste its contents.`,
-    }
-  }
-
-  /**
-   * Whether a path is a credential's, or in a place the deployment named as not to be read (DEEPBOT_DENY_READ): never
-   * asked about, since a person can approve without reading closely. Judged where it really is, a link followed; the
-   * volume ignores case.
-   */
-  function credentialPath(path: string): boolean {
-    const fold = (p: string) => process.platform === 'linux' ? p : p.toLowerCase()
-    const named = [resolve(path)]
-    try { named.push(realpathSync(path)) } catch { /* not there: as named */ }
-    const home = homedir()
-    // The sandbox runner refuses the same to the agent's commands (its credential_files; the core suite checks the two
-    // lists agree).
-    const places = [process.env.DSH_HOME || join(home, '.dsh'), join(home, '.dsh'),
-      ...CREDENTIAL_FILES.map((p) => join(home, ...p.split('/'))),
-      ...String(process.env.DEEPBOT_DENY_READ ?? '').split(':').filter((p) => p !== '')]
-    const bases = places.flatMap((place) => { const all = [resolve(place)]; try { all.push(realpathSync(place)) } catch { /* not there */ } return all }).map(fold)
-    // In such a place, or holding one: a search of a directory above ~/.config/gh reads its token (found by review).
-    return named.some((p) => {
-      const at = fold(p)
-      const within = (inner: string, outer: string) => inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : outer + sep)
-      return bases.some((base) => within(at, base) || within(base, at)) || /^\.env(\..*)?$/i.test(basename(p))
-    })
-  }
-
-  /** Bound a fetch: scheme, metadata service, optional allowlist. Null defers. */
-  function fetchDecision(exec): { kind: string; reason: string } | null {
-    if (cfg.fetchPolicy !== true) return null
-    const name = exec?.name ?? exec?.toolName
-    // The harness's tool is web_fetch. 'fetch' was matched, a name it never sends, and the gate never ran.
-    if (name !== 'web_fetch') return null
-    const url = String(exec?.arguments?.url ?? '')
-    if (url === '') return null
-    let parsed: URL
-    try { parsed = new URL(url) } catch {
-      log('fetch denied: an address that could not be parsed')
-      return { kind: 'deny', reason: `that URL could not be parsed: ${url.slice(0, 120)}` }
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      log(`fetch denied: scheme ${parsed.protocol}`)
-      return { kind: 'deny', reason: `only http and https can be fetched, not ${parsed.protocol}` }
-    }
-    const host = requestHost(parsed.hostname)
-    if (isMetadataHost(host)) {
-      log(`fetch denied: metadata address ${host}`)
-      return { kind: 'deny', reason: 'that address is the cloud metadata service, which answers with credentials rather than content' }
-    }
-    if (allowedHosts.length > 0 && !allowedHosts.some((entry) => host === entry || host.endsWith('.' + entry))) {
-      log(`fetch denied: ${host} is not in the allowlist`)
-      return { kind: 'deny', reason: `${host} is not in the configured fetch allowlist` }
-    }
-    return null
-  }
-
-  /**
-   * The conversation a tool call's turn belongs to, or undefined. A conversation's first turn is written to the state
-   * when it ends, so it is found by its own origin, as the approval answerer finds it: looked up in the state alone, a
-   * first turn's send was refused unasked and its destructive command ran unasked.
-   */
+  /** The conversation a tool call's turn belongs to, or undefined. */
   function callConversation(exec): string | undefined {
     const sessionId = exec?.agent?.session?.header?.id ?? exec?.agent?.session?.id
     if (typeof sessionId !== 'string') return undefined
     return Object.keys(state.sessions).find((k) => state.sessions[k] === sessionId) ?? liveKeyOf(sessionId)
-  }
-
-  /**
-   * A tool call's arguments as an approval shows them: every one, the short ones first (recipients before a body), each
-   * value cut at 200 characters with the cut said. Cut as one string at 300, a long body put first hid the recipients
-   * after it. Null when they are too long to show whole: such a call is refused rather than asked about half-seen.
-   */
-  function shownArguments(args: unknown): string | null {
-    const entries = args !== null && typeof args === 'object' && !Array.isArray(args) ? Object.entries(args as Record<string, unknown>) : [['arguments', args]]
-    const lines = entries
-      .map(([k, v]) => [String(k), typeof v === 'string' ? v : (() => { try { return JSON.stringify(v) ?? String(v) } catch { return String(v) } })()] as const)
-      // One line each: a value with a line break in it could pass for another argument ("x\nbcc: …").
-      .map(([k, v]) => [k, v.replace(/\r?\n/g, ' ⏎ ')] as const)
-      .sort((a, b) => a[1].length - b[1].length)
-      .map(([k, v]) => `${k}: ${v.length > 200 ? `${v.slice(0, 200)}… (+${v.length - 200} characters)` : v}`)
-    const text = lines.join('\n')
-    return text.length > 2500 ? null : text
-  }
-
-  /**
-   * Ask before a tool askTools names, on every call: in the conversation its turn belongs to, a reminder's included.
-   * Where the turn belongs to none (a session the adapter does not know) it is refused: a shell command there is left
-   * to the sandbox, but nothing confines a server's tool.
-   */
-  function askToolDecision(exec): { kind: string; reason: string } | null {
-    const names = Array.isArray(cfg.askTools) ? cfg.askTools.filter((n: unknown): n is string => typeof n === 'string' && n !== '') : []
-    if (names.length === 0) return null
-    const name = String(exec?.name ?? exec?.toolName ?? '')
-    if (!names.some((n: string) => n.endsWith('*') ? name.startsWith(n.slice(0, -1)) : name === n)) return null
-    const key = callConversation(exec)
-    if (key === undefined) {
-      log(`${name} refused: askTools names it, and the turn has no conversation to ask in`)
-      return { kind: 'deny', reason: `${name} needs the person's approval (askTools), and there is nobody to ask in this turn` }
-    }
-    const shown = shownArguments(exec?.arguments ?? {})
-    if (shown === null) {
-      log(`${name} refused: its arguments are too long to show for approval`)
-      return { kind: 'deny', reason: `${name} needs the person's approval (askTools), and its arguments are too long to show whole` }
-    }
-    log(`asking for approval: ${name} in ${key}`)
-    return { kind: 'ask', reason: `${name}\n${shown}` }
-  }
-
-  /** Ask a human before a destructive command, or null to defer. */
-  function destructiveDecision(exec): { kind: string; reason: string } | null {
-    const patterns = Array.isArray(cfg.approvalPatterns) ? cfg.approvalPatterns.filter((p: unknown) => typeof p === 'string' && p !== '') : []
-    if (patterns.length === 0) return null
-    const name = exec?.name ?? exec?.toolName
-    if (!Array.isArray(cfg.approvalTools) || !cfg.approvalTools.includes(name)) return null
-    const command = String(exec?.arguments?.command ?? '')
-    if (command === '') return null
-    const pattern = patterns.find((p: string) => command.includes(p))
-    if (pattern === undefined) return null
-    const key = callConversation(exec)
-    if (key === undefined) {
-      log(`destructive command "${pattern}" with no conversation to ask in — leaving it to the sandbox`)
-      return null
-    }
-    log(`asking for approval: "${pattern}" in ${key}`)
-    return { kind: 'ask', reason: `destructive command matching "${pattern}": ${command.slice(0, 160)}` }
   }
 
   // ── Drive one turn ────────────────────────────────────────────────────────
@@ -2862,35 +2185,7 @@ export function apply(ctx, config) {
    * Last assistant text and turn outcome over the owned interval.
    * Ported from the shipped one-shot runner's `summarize` (SessionSeq(n) -> n).
    */
-  function summarize(session, firstSeq): TurnSummary {
-    let started = false
-    let text = ''
-    let reason
-    // Tool names invoked in the owned interval. The test harness asserts on this:
-    // a model can claim it lacks a tool, or write a fake tool-call as text, and a
-    // text-only assertion would happily pass on that refusal.
-    const toolsUsed = []
-    const length = session.seq
-    for (let seq = firstSeq; seq < length; seq++) {
-      const event = session.eventAt(seq)
-      if (event === undefined) continue
-      if (event.type === 'turn/start') { started = true; continue }
-      if (!started) continue
-      if (event.type === 'assistant/message') {
-        const joined = (event.data?.message?.content ?? [])
-          .filter((b) => b.type === 'text')
-          .map((b) => b.text)
-          .join('')
-        if (joined !== '') text = joined
-      }
-      if (event.type === 'tool/call') {
-        const name = event.data?.name ?? event.data?.toolName ?? event.data?.call?.name
-        if (typeof name === 'string') toolsUsed.push(name)
-      }
-      if (event.type === 'turn/end') reason = event.data?.reason
-    }
-    return { text, reason, toolsUsed }
-  }
+  const summarize = (session: any, firstSeq: number): TurnSummary => summarizeTurn(session, firstSeq)
 
   // ── Transport ─────────────────────────────────────────────────────────────
   // Everything platform-shaped lives behind this: credentials, identity, the
@@ -3310,21 +2605,41 @@ export function apply(ctx, config) {
     // A conversation's root session, from its first turn on (state.sessions is written when a turn ends).
     sessionFor: (key: string) => state.sessions[key] ?? [...liveOrigins].find(([, o]) => keyOf(o) === key)?.[0] ?? null,
     credential: (ref: string) => credential(ref),
-    // The platforms share lastError: a clear that names the error it clears (ifLastError) leaves another's alone.
-    onHealth: (patch: Record<string, unknown>) => {
+    // Per-platform health updates roll into both health.platforms[name] and the top-level fields.
+    onHealth: (patch: Record<string, unknown>, platformName?: string) => {
       const { ifLastError, ...rest } = patch
+      if (platformName !== undefined) {
+        const slot = health.platforms[platformName] ??= { connected: false, connectedAt: null, disconnectedAt: null, lastError: null }
+        const pRest = { ...rest }
+        if (ifLastError !== undefined && slot.lastError !== ifLastError) delete pRest.lastError
+        if (typeof pRest.connected === 'boolean') slot.connected = pRest.connected
+        if ('connectedAt' in pRest) slot.connectedAt = pRest.connectedAt as number | null
+        if ('disconnectedAt' in pRest) slot.disconnectedAt = pRest.disconnectedAt as number | null
+        if ('lastError' in pRest) slot.lastError = pRest.lastError as string | null
+      }
       if (ifLastError !== undefined && health.lastError !== ifLastError) delete rest.lastError
       Object.assign(health, rest)
+      const tracked = Object.values(health.platforms) as Array<{ connected: boolean }>
+      if (platformName !== undefined && tracked.length > 1) {
+        health.connected = tracked.some((p) => p.connected)
+      }
       writeHealth()
     },
   }
-  const createPlatformTransport = (platform: unknown) => platform === 'telegram'
-    ? createTelegramTransport(transportHost)
-    : platform === 'discord'
-      ? createDiscordTransport(transportHost)
-      : platform === 'local'
-        ? createLocalTransport(transportHost)
-        : createSlackTransport(transportHost)
+  const hostFor = (platform: string) => ({
+    ...transportHost,
+    onHealth: (patch: Record<string, unknown>) => transportHost.onHealth(patch, platform),
+  })
+  const createPlatformTransport = (platform: unknown) => {
+    const host = hostFor(String(platform))
+    return platform === 'telegram'
+      ? createTelegramTransport(host)
+      : platform === 'discord'
+        ? createDiscordTransport(host)
+        : platform === 'local'
+          ? createLocalTransport(host)
+          : createSlackTransport(host)
+  }
   // Each one says which platform it is, so a conversation can be told where it is when several are served.
   const createPlatform = (platform: unknown) => Object.assign(createPlatformTransport(platform), { platformName: String(platform) })
   const platforms = Array.isArray(cfg.platform) ? cfg.platform : [cfg.platform]
@@ -3954,20 +3269,6 @@ export function apply(ctx, config) {
     }
   }
 
-  /** An error for the conversation: the operator's home directory is not the conversation's business. */
-  function withoutHome(text: string): string {
-    const home = process.env.HOME
-    return typeof home === 'string' && home.length > 1 ? text.split(home).join('~') : text
-  }
-
-  /** Generic so the caller keeps the turn's shape: `unknown` here is what forced casts at every call site. */
-  function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error(`turn timed out after ${Math.round(ms / 1000)}s`)), ms)
-      promise.then((v) => { clearTimeout(t); resolve(v) }, (e) => { clearTimeout(t); reject(e) })
-    })
-  }
-
   // ── Scenario runner (test harness) ────────────────────────────────────────
   /**
    * Run a scenario file against the real services.
@@ -4372,6 +3673,7 @@ export function apply(ctx, config) {
       return
     }
 
+    checkHarnessContract(ctx, log)
     const me = await transport.identity()
 
     const cwd = await sessionCwd()
@@ -4416,7 +3718,9 @@ export function apply(ctx, config) {
     // A gateway serving only the terminal is up once its socket is: no messenger is there to say connected,
     // and the probe read the flag left false as down and restarted it every five minutes.
     if (platforms.every((name) => name === 'local')) {
-      Object.assign(health, { connected: true, connectedAt: Date.now(), disconnectedAt: null })
+      const now = Date.now()
+      health.platforms.local = { connected: true, connectedAt: now, disconnectedAt: null, lastError: null }
+      Object.assign(health, { connected: true, connectedAt: now, disconnectedAt: null })
       writeHealth()
     }
     await recover()

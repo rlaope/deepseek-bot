@@ -22,14 +22,11 @@
  * and let go, never swapped for another.
  */
 import type { ProgressMark, Target } from '../types/transport.js'
+import { MARKS_MODES, REACTIONS, type MarksMode } from '../shared/markers.js'
+
+export { MARKS_MODES, REACTIONS, type MarksMode }
 
 export type MarkOutcome = 'ok' | 'failed' | 'gone' | 'unreachable' | 'refused'
-
-export type MarksMode = 'progress' | 'simple' | 'off'
-export const MARKS_MODES: readonly MarksMode[] = ['progress', 'simple', 'off']
-
-/** What the model may put on a message, on every platform that has the emoji: each platform maps the ones it has. */
-export const REACTIONS = ['👍', '👎', '✅', '❌', '👀', '🙏', '🔥', '🎉', '😂', '❤️', '🤔', '🫡'] as const
 
 export interface MarkNames {
   seen: string

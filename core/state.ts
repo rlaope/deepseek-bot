@@ -1,0 +1,177 @@
+/**
+ * Durable adapter state (`sessions.json`) with atomic writes, retention pruning, and crash-safe dedupe.
+ *
+ * Every write goes to a sibling temporary file and replaces the target with `renameSync`, so a crash
+ * or a full disk (`ENOSPC`) mid-write never leaves a truncated state file behind.
+ */
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { emptyUsageStore } from '../usage.js'
+
+/**
+ * Write `data` to `filePath` atomically via a temporary file in the same directory.
+ * Cleans up the temporary file if writing or renaming fails.
+ */
+export function atomicWriteFileSync(filePath: string, data: string, options?: { mode?: number }): void {
+  const dir = dirname(filePath)
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  const tmp = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
+  try {
+    writeFileSync(tmp, data, options?.mode !== undefined ? { mode: options.mode } : undefined)
+    renameSync(tmp, filePath)
+  } catch (e) {
+    try { rmSync(tmp, { force: true }) } catch { /* best effort cleanup */ }
+    throw e
+  }
+}
+
+export interface AdapterState {
+  sessions: Record<string, string>
+  seen: Record<string, number>
+  standing: Record<string, string>
+  history: Record<string, string>
+  touched: Record<string, number>
+  tenantOf: Record<string, string | null>
+  parentOf: Record<string, string>
+  models: Record<string, { provider: string; model: string; reasoningEffort?: string; effort?: string | null; at?: number }>
+  routes: Record<string, string>
+  muted: Record<string, number>
+  usage: ReturnType<typeof emptyUsageStore>
+  inflight?: Record<string, any>
+  restartLost?: Record<string, any>
+  /** Active background jobs kept across turns, so a crash/restart can report lost background jobs. */
+  backgroundJobs?: Record<string, { key: string; target: { channel: string; threadTs: string | null }; labels: string[]; since: number }>
+  restartLostJobs?: Record<string, { key: string; target: { channel: string; threadTs: string | null }; labels: string[]; since: number }>
+}
+
+export function emptyState(): AdapterState {
+  return {
+    sessions: {},
+    seen: {},
+    standing: {},
+    history: {},
+    touched: {},
+    tenantOf: {},
+    parentOf: {},
+    models: {},
+    routes: {},
+    muted: {},
+    usage: emptyUsageStore(),
+  }
+}
+
+export function loadStateFile(statePath: string): AdapterState {
+  if (!existsSync(statePath)) return emptyState()
+  try {
+    const raw = JSON.parse(readFileSync(statePath, 'utf8'))
+    return {
+      sessions: raw.sessions ?? {},
+      seen: raw.seen ?? {},
+      standing: raw.standing ?? {},
+      history: raw.history ?? {},
+      touched: raw.touched ?? {},
+      tenantOf: raw.tenantOf ?? {},
+      parentOf: raw.parentOf ?? {},
+      models: raw.models ?? {},
+      routes: raw.routes ?? {},
+      muted: raw.muted ?? {},
+      usage: raw.usage ?? emptyUsageStore(),
+      inflight: {},
+      restartLost: { ...(raw.restartLost ?? {}), ...(raw.inflight ?? {}) },
+      backgroundJobs: {},
+      restartLostJobs: { ...(raw.restartLostJobs ?? {}), ...(raw.backgroundJobs ?? {}) },
+    }
+  } catch {
+    return emptyState()
+  }
+}
+
+export function pruneStateData(state: AdapterState, retentionDays: number, log?: (...parts: unknown[]) => void): number {
+  const now = Date.now()
+  const seenCutoff = now - 24 * 3600 * 1000
+  for (const [k, v] of Object.entries(state.seen) as Array<[string, number]>) {
+    if (v < seenCutoff) delete state.seen[k]
+  }
+
+  const days = Number(retentionDays) > 0 ? Number(retentionDays) : 30
+  const retentionCutoff = now - days * 24 * 3600 * 1000
+  const conversations = (state.usage?.conversations ?? {}) as Record<string, { lastAt?: number; lastSessionId?: string }>
+  let dropped = 0
+  for (const key of new Set([...Object.keys(state.sessions), ...Object.keys(state.touched ?? {}), ...Object.keys(state.muted ?? {})])) {
+    const touchedAt = Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? state.muted?.[key] ?? NaN)
+    if (!Number.isFinite(touchedAt) || touchedAt >= retentionCutoff) continue
+    delete state.sessions[key]
+    delete state.standing[key]
+    delete state.history[key]
+    if (state.tenantOf) delete state.tenantOf[key]
+    if (state.parentOf) delete state.parentOf[key]
+    if (state.models) delete state.models[key]
+    if (state.routes) delete state.routes[key]
+    if (state.muted) delete state.muted[key]
+    if (state.touched) delete state.touched[key]
+    delete conversations[key]
+    dropped++
+  }
+  for (const [key, choice] of Object.entries(state.models ?? {}) as Array<[string, { at?: number }]>) {
+    if (state.sessions[key] === undefined && state.touched?.[key] === undefined && Number(choice?.at ?? 0) < retentionCutoff) {
+      delete state.models[key]
+    }
+  }
+  const live = new Set(Object.values(conversations).map((c) => c.lastSessionId).filter((id): id is string => typeof id === 'string'))
+  const snapshots = state.usage?.sessions ?? {}
+  for (const sessionId of Object.keys(snapshots)) {
+    if (live.has(sessionId)) continue
+    if (dropped > 0) delete snapshots[sessionId]
+  }
+  if (dropped > 0) log?.(`state pruned: ${dropped} conversation(s) quiet for more than ${days} days`)
+  return dropped
+}
+
+export function createStateStore(options: {
+  statePath: string
+  retentionDays: number
+  log?: (...parts: unknown[]) => void
+  debounceMs?: number
+}) {
+  const state = loadStateFile(options.statePath)
+  const debounceMs = options.debounceMs ?? 500
+  let saveTimer: ReturnType<typeof setTimeout> | null = null
+
+  function prune() {
+    return pruneStateData(state, options.retentionDays, options.log)
+  }
+
+  function writeNow(withPrune: boolean) {
+    try {
+      if (withPrune) prune()
+      atomicWriteFileSync(options.statePath, JSON.stringify(state, null, 1))
+    } catch (e) {
+      options.log?.('state write failed', String(e))
+    }
+  }
+
+  function saveNow() {
+    if (saveTimer !== null) { clearTimeout(saveTimer); saveTimer = null }
+    writeNow(true)
+  }
+
+  function save() {
+    if (saveTimer !== null) return
+    saveTimer = setTimeout(() => {
+      saveTimer = null
+      writeNow(true)
+    }, debounceMs)
+  }
+
+  function alreadySeen(eventId: string | undefined): boolean {
+    if (!eventId) return false
+    if (state.seen[eventId]) return true
+    state.seen[eventId] = Date.now()
+    // Not pruned here: a conversation quiet for weeks would lose its rows before this message was answered.
+    writeNow(false)
+    return false
+  }
+
+  return { state, prune, save, saveNow, alreadySeen }
+}
