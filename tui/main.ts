@@ -100,6 +100,7 @@ function main(): void {
         app.terminal.invalidate()
         app.terminal.start()
         if (run.error) return { error: run.error.message }
+        if (run.signal) return { error: `${parts[0]} terminated by ${run.signal}` }
         if (run.status !== null && run.status !== 0) return { error: `${parts[0]} exited with status ${run.status}` }
         return readFileSync(tmp, 'utf8').replace(/\r\n?/g, '\n').replace(/\n$/, '')
       } catch (e: any) {
@@ -108,6 +109,25 @@ function main(): void {
         return { error: String(e?.message ?? e) }
       } finally {
         try { rmSync(editDir, { recursive: true, force: true }) } catch { /* ignore */ }
+      }
+    },
+    openFile: (filePath) => {
+      const cmdRaw = (process.env.VISUAL || process.env.EDITOR || (process.platform === 'win32' ? 'notepad' : 'vi')).trim()
+      const parts = parseEditorCommand(cmdRaw)
+      if (parts.length === 0) return { error: 'no $VISUAL or $EDITOR configured' }
+      try {
+        app.terminal.restore()
+        const run = spawnSync(parts[0], [...parts.slice(1), filePath], { stdio: 'inherit' })
+        app.terminal.invalidate()
+        app.terminal.start()
+        if (run.error) return { error: run.error.message }
+        if (run.signal) return { error: `${parts[0]} terminated by ${run.signal}` }
+        if (run.status !== null && run.status !== 0) return { error: `${parts[0]} exited with status ${run.status}` }
+        return { ok: true }
+      } catch (e: any) {
+        app.terminal.invalidate()
+        app.terminal.start()
+        return { error: String(e?.message ?? e) }
       }
     },
     stepEffort: () => commands?.stepEffort(),

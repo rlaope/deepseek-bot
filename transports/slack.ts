@@ -472,6 +472,7 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       text,
       user: event.user,
       addressed: isDm || isMention || groupMention || cfg.replyMode === 'all',
+      ...(isDm ? { isDm: true } : {}),
       ...(!isDm && !isMention && !groupMention && cfg.replyMode === 'all' ? { byMode: true } : {}),
       files,
       raw: event,

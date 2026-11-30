@@ -46,6 +46,8 @@ export interface InboundMessage {
   user: string
   /** True when the agent was addressed directly rather than observing chatter. */
   addressed: boolean
+  /** True when this message arrived in a 1-on-1 direct message (Slack IM, Telegram private chat, Discord DM). */
+  isDm?: boolean
   /**
    * Addressed only because the reply mode takes every message (Slack's `all`), not because it named the bot: a
    * mention, a reply to it, a DM. A conversation told to be quiet takes only those.

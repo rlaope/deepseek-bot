@@ -36,6 +36,11 @@ the caveat about version numbers is at the bottom.
   - `recall/deepbot-recall.ts` filters `[quiet]`, `[SILENT]`, and `NO_REPLY` control messages out of the index.
   - Persisted active background jobs (`state.backgroundJobs` → `state.restartLostJobs`) so restarts (including graceful
     unloads) notify conversations whose background jobs were interrupted; woken-turn token usage is recorded on release.
+- **Opt-in DM pairing, visual `/stats`, `/memory edit` & ingress gate extraction (v0.8)**:
+  - Added opt-in DM pairing codes (`pairing: true`, off by default) via `core/pairing.ts` and `dsh gateway pair [list | approve <CODE> | reject <CODE>]` (`service/gateway.ts`): unambiguous 6-character codes with 15-minute expiry, per-(platform, user) deduplication (one reply per TTL, no spam), 50-entry queue cap, symlink-safe atomic `0o600` persistence, and profile-safe approval that never consumes a code on profile write failure.
+  - Added `/stats` visual token & cache-efficiency dashboard (`usage.ts` `dashboard()`, `tui/protocol.ts`, `transports/local.ts`, `tui/cli.ts`) displaying `[overall]`, `[this conversation]`, and `[top conversations]` with `▰▱` cache-hit and share meters and `/rename` custom titles.
+  - Added `/memory edit [memory|soul|user|agents]` (`tui/app.ts` `openWorkspaceFile`, `tui/cli.ts`, `tui/main.ts`) with symlink refusal and safe file creation via `writeInside`, plus proactive `>=85%` memory budget warning tips in `/memory`.
+  - Extracted pure ingress gate helpers (`isChannelAllowed`, `isUserAllowed`, `shouldHearQuiet`, `isMutedForMessage`, `isWordlessText`, `classifyApprovalReply`, `matchRememberCommand`, `matchForgetCommand`) from `index.ts` into `core/gates.ts`.
 - **Operational CLI, custom slash prompts & power-user TUI (v0.7)**:
   - Added `dsh gateway doctor [--fix] [--json]` (`service/ops.ts`) to diagnose Node runtime, profile YAML, credential chain (without printing values), OS service, health freshness, stale TUI discovery sockets, sandbox availability, memory hygiene/budgets, recall index, and log disk usage — with `--fix` safely removing dead-PID stale sockets and compacting duplicate `MEMORY.md` facts.
   - Added `dsh gateway logs [--errors] [--watch|--recall|--health] [-n <lines>]` with 512 KiB bounded tail reads.

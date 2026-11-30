@@ -54,10 +54,18 @@ export function bootAround(transport: unknown, home: string, config: Record<stri
     attachments: { saveImages: async (images) => images.map((image, i) => ({ id: `image-${i}`, mediaType: image.mediaType })) },
     fs: { resolve: async () => home, processPath: (path) => path },
   }
+  const disposers: Array<() => unknown> = []
   const ctx = {
     get: (name) => stubs[name],
-    effect: (fn) => fn(),
-    on: () => () => {},
+    effect: (fn) => {
+      const res = fn()
+      if (typeof res === 'function') disposers.push(res)
+      return res
+    },
+    on: (name, fn) => {
+      if (name === 'dispose' && typeof fn === 'function') disposers.push(fn)
+      return () => {}
+    },
     logger: { info: (line) => logs.push(String(line)) },
   }
   apply(ctx, { targetChannels: ['*'], stateDir, transportFactory: () => transport, progressAfterMs: 50, ...config })
@@ -70,7 +78,13 @@ export function bootAround(transport: unknown, home: string, config: Record<stri
     const turn = texts().find((text) => (text.split('[user message]').at(-1) ?? '').includes(marker)) ?? ''
     return turn.split('[user message]').slice(0, -1).join('[user message]')
   }
-  return { logs, followups, texts, images, historyOf, stateDir, done: () => rmSync(stateDir, { recursive: true, force: true }) }
+  const done = () => {
+    for (const fn of disposers.splice(0)) {
+      try { fn() } catch { /* ignore */ }
+    }
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+  return { logs, followups, texts, images, historyOf, stateDir, done }
 }
 
 /** A history's lines, its header left out. */

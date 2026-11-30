@@ -349,6 +349,7 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
       text: addressed ? stripMention(text) : text,
       user: String(message.from?.id ?? 'unknown'),
       addressed,
+      ...(message.chat.type === 'private' ? { isDm: true } : {}),
       files,
       raw: message,
     }
