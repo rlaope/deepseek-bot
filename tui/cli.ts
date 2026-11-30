@@ -445,9 +445,18 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           send({ type: 'stats' })
           break
         case 'export': {
-          const htmlFlag = /^--html(?:\s+(.*))?$/is.exec(args)
-          const isHtml = htmlFlag !== null
-          const targetArg = isHtml ? (htmlFlag[1] ?? '').trim() : args
+          const leadHtml = /^--html(?:=(.+)|\s+(.*))?$/is.exec(args)
+          const trailHtml = leadHtml === null ? /^(.*?)\s+--html$/is.exec(args) : null
+          const isHtml = leadHtml !== null || trailHtml !== null
+          const targetArg = leadHtml !== null
+            ? (leadHtml[1] ?? leadHtml[2] ?? '').trim()
+            : trailHtml !== null
+              ? trailHtml[1].trim()
+              : args
+          if (!isHtml && /^--/.test(targetArg)) {
+            app.notice(t().exportFailed(`unknown flag ${targetArg.split(/\s+/)[0]} (use /export [--html] [file])`), 'error')
+            break
+          }
           const exported = isHtml
             ? exportTranscriptHtml(app.exportMarkdown(), app.status.workspace, link.conversation ?? app.status.session, targetArg)
             : exportTranscriptMarkdown(app.exportMarkdown(), app.status.workspace, link.conversation ?? app.status.session, targetArg)
@@ -584,9 +593,11 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
       send({ type: 'effort', step: 1 })
     },
     ready() {
+      sessionFilter = ''
       if (wantHistory && link.send({ type: 'history' })) wantHistory = false
     },
     rolledBack(message) {
+      sessionFilter = ''
       app.clear()
       app.notice(t().couldNotSwitch(message), 'error')
       wantHistory = !link.send({ type: 'history' })

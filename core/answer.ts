@@ -20,18 +20,20 @@ export function createAnchoredRateLimiter(
   windowMs: number,
   now: () => number = () => Date.now(),
 ): { take(): RateDecision } {
+  const max = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0
+  const span = Number.isFinite(windowMs) && windowMs > 0 ? windowMs : 1
   let windowStart = -Infinity
   let count = 0
   return {
     take(): RateDecision {
       const ts = now()
-      if (ts - windowStart >= windowMs) {
+      if (ts < windowStart || ts - windowStart >= span) {
         windowStart = ts
         count = 0
       }
       count++
-      if (count <= limit) return 'allow'
-      if (count === limit + 1) return 'suppress-notice'
+      if (count <= max) return 'allow'
+      if (count === max + 1) return 'suppress-notice'
       return 'suppress'
     },
   }

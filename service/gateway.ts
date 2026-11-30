@@ -25,7 +25,7 @@
  * writes only, though, so start, stop and restart — calls to launchd — are not kept from it.
  */
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { StringDecoder } from 'node:string_decoder'
 import { dirname, join, resolve } from 'node:path'
@@ -1065,10 +1065,21 @@ interface EnvAuditItem {
   key: string
   group: 'platform' | 'model' | 'mcp'
   required: boolean
-  source: 'process.env' | 'app-store' | 'env-file' | 'missing'
+  source: 'app-store' | 'env-file' | 'process.env' | 'missing'
+  daemonVisible: boolean
   shadowed: boolean
   formatOk: boolean | null
   note?: string
+}
+
+function readRegularText(path: string): string {
+  try {
+    const st = statSync(path)
+    if (!st.isFile()) return ''
+    return readFileSync(path, 'utf8')
+  } catch {
+    return ''
+  }
 }
 
 function envCheck(io: GatewayIO, p: Paths, o: Options): number {
@@ -1080,42 +1091,91 @@ function envCheck(io: GatewayIO, p: Paths, o: Options): number {
   const profile = loadProfile(io, p, o.profile)
   if ('error' in profile) { io.err(profile.error); return profile.code }
 
-  const envText = readText(p.env)
-  const held = new Set(storeRefs(readText(p.store)))
+  const platOs = io.platform ?? process.platform
   const warnings: string[] = []
-  if (process.platform !== 'win32' && existsSync(p.env)) {
-    try {
-      const mode = statSync(p.env).mode & 0o777
-      if ((mode & 0o077) !== 0) {
-        warnings.push(`${tilde(io, p.env)} is mode ${mode.toString(8)} (should be 600 — chmod 600 ${tilde(io, p.env)})`)
-      }
-    } catch { /* ignore */ }
+  const envLstat = (() => { try { return lstatSync(p.env, { throwIfNoEntry: false }) } catch { return undefined } })()
+  if (envLstat?.isSymbolicLink() === true) {
+    warnings.push(`${tilde(io, p.env)} is a symlink`)
+  } else if (envLstat !== undefined && !envLstat.isFile()) {
+    warnings.push(`${tilde(io, p.env)} is not a regular file`)
+  } else if (platOs !== 'win32' && envLstat !== undefined) {
+    const mode = envLstat.mode & 0o777
+    if ((mode & 0o077) !== 0) {
+      warnings.push(`${tilde(io, p.env)} is mode ${mode.toString(8)} (should be 600 — chmod 600 ${tilde(io, p.env)})`)
+    }
   }
+
+  const envText = readRegularText(p.env)
+  const storeMap = storeEntries(readRegularText(p.store))
 
   const items: EnvAuditItem[] = []
   const seenKeys = new Set<string>()
   const inspectKey = (key: string, group: EnvAuditItem['group'], required: boolean, shape?: RegExp, expect?: string) => {
-    if (seenKeys.has(key)) return
-    seenKeys.add(key)
+    const dedupeKey = `${group}:${key}`
+    if (seenKeys.has(dedupeKey)) return
+    seenKeys.add(dedupeKey)
+
     const fromProc = typeof io.env[key] === 'string' && io.env[key].trim() !== '' ? io.env[key].trim() : null
-    const fromStore = held.has(key)
-    const fromFileRaw = envValue(envText, key)
-    const fromFile = typeof fromFileRaw === 'string' && fromFileRaw.trim() !== '' ? fromFileRaw.trim() : null
-    const source: EnvAuditItem['source'] = fromProc !== null ? 'process.env'
-      : fromStore ? 'app-store'
-      : fromFile !== null ? 'env-file'
-      : 'missing'
-    const shadowed = fromStore && fromFile !== null
-    const rawVal = fromProc ?? (fromStore ? null : fromFile)
-    let formatOk: boolean | null = null
-    let note: string | undefined
-    if (shape !== undefined && rawVal !== null) {
-      formatOk = shape.test(rawVal)
-      if (!formatOk) note = `unexpected format (expected ${expect ?? 'valid token'})`
-    } else if (shadowed) {
-      note = `present in ${tilde(io, p.env)} but shadowed by ${tilde(io, p.store)}`
+    const storeValRaw = storeMap.get(key)
+    const fromStore = typeof storeValRaw === 'string' && storeValRaw.trim() !== '' ? storeValRaw.trim() : null
+    const fileValRaw = envValue(envText, key)
+    const fromFile = typeof fileValRaw === 'string' && fileValRaw.trim() !== '' ? fileValRaw.trim() : null
+
+    const notes: string[] = []
+    let source: EnvAuditItem['source']
+    let daemonVisible: boolean
+    let shadowed = false
+    let activeVal: string | null = null
+
+    if (group === 'mcp') {
+      // MCP server rows only read process.env populated from ~/.dsh/.env — never ~/.dsh/.credentials.yaml.
+      if (fromFile !== null) {
+        source = 'env-file'
+        daemonVisible = true
+        activeVal = fromFile
+      } else if (fromProc !== null) {
+        source = 'process.env'
+        daemonVisible = false
+        activeVal = fromProc
+        notes.push(`only in current shell; supervised gateway service will not see it — save to ${tilde(io, p.env)}`)
+      } else {
+        source = 'missing'
+        daemonVisible = false
+        if (fromStore !== null) {
+          notes.push(`only in ${tilde(io, p.store)}, which MCP servers do not read — put it in ${tilde(io, p.env)}`)
+        }
+      }
+    } else {
+      if (fromStore !== null) {
+        source = 'app-store'
+        daemonVisible = true
+        activeVal = fromStore
+        if (fromFile !== null) {
+          shadowed = true
+          notes.push(`present in ${tilde(io, p.env)} but shadowed by ${tilde(io, p.store)}`)
+        }
+      } else if (fromFile !== null) {
+        source = 'env-file'
+        daemonVisible = true
+        activeVal = fromFile
+      } else if (fromProc !== null) {
+        source = 'process.env'
+        daemonVisible = false
+        activeVal = fromProc
+        notes.push(`only in current shell; supervised gateway service will not see it — save to ${tilde(io, p.env)}`)
+      } else {
+        source = 'missing'
+        daemonVisible = false
+      }
     }
-    items.push({ key, group, required, source, shadowed, formatOk, ...(note !== undefined ? { note } : {}) })
+
+    let formatOk: boolean | null = null
+    if (shape !== undefined && activeVal !== null) {
+      formatOk = shape.test(activeVal)
+      if (!formatOk) notes.unshift(`unexpected format (expected ${expect ?? 'valid token'})`)
+    }
+    const note = notes.length > 0 ? notes.join('; ') : undefined
+    items.push({ key, group, required, source, daemonVisible, shadowed, formatOk, ...(note !== undefined ? { note } : {}) })
   }
 
   for (const plat of profile.lists.platform) {
@@ -1134,7 +1194,7 @@ function envCheck(io: GatewayIO, p: Paths, o: Options): number {
     }
   }
 
-  const ok = items.every((item) => (!item.required || item.source !== 'missing') && item.formatOk !== false)
+  const ok = items.every((item) => (!item.required || item.daemonVisible) && item.formatOk !== false)
   if (o.json) {
     io.out(JSON.stringify({ ok, profile: profile.name, envFile: tilde(io, p.env), warnings, credentials: items }, null, 2))
     return ok ? 0 : 1
@@ -1144,16 +1204,15 @@ function envCheck(io: GatewayIO, p: Paths, o: Options): number {
     const srcLabel = item.source === 'app-store' ? 'app store (~/.dsh/.credentials.yaml)'
       : item.source === 'env-file' ? tilde(io, p.env)
       : item.source
-    const icon = (item.source === 'missing' && item.required) || item.formatOk === false
+    const icon = (!item.daemonVisible && item.required) || item.formatOk === false
       ? '✕'
-      : item.source === 'missing' || item.shadowed
+      : !item.daemonVisible || item.shadowed
         ? '⚠'
         : '✓'
     const detail = item.note ? ` — ${item.note}` : ''
     io.out(`  ${icon}  ${item.key.padEnd(22)} [${item.group}] ${srcLabel}${detail}`)
   }
   for (const w of warnings) io.out(`  ⚠  ${w}`)
-  if (items.length === 0) io.out('  (no credentials required by this profile)')
   return ok ? 0 : 1
 }
 

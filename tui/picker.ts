@@ -88,10 +88,11 @@ export class Picker {
       const label = r.label.toLowerCase()
       const text = `${label} ${r.detail ?? ''}`.toLowerCase()
       if (!words.every((w) => text.includes(w))) continue
-      const bare = label.replace(/^\//, '').split(/\s+/)[0] ?? label
-      const tier = bare === q || label === q
+      const cleanLabel = label.replace(/^(?:\/|★\s+)/, '')
+      const bare = cleanLabel.split(/\s+/)[0] ?? cleanLabel
+      const tier = bare === q || cleanLabel === q || label === q
         ? 0
-        : bare.startsWith(q) || label.startsWith(q)
+        : bare.startsWith(q) || cleanLabel.startsWith(q) || label.startsWith(q)
           ? 1
           : words.every((w) => label.includes(w))
             ? 2

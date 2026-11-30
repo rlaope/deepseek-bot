@@ -618,7 +618,7 @@ export function apply(ctx, config) {
         lastAt: Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? 0),
         turns: conversations[key]?.turns ?? 0,
         tenant: tenantOf(key),
-        pinned: state.pinned?.[key] !== undefined,
+        pinned: Boolean(state.pinned && Object.hasOwn(state.pinned, key) && typeof state.pinned[key] === 'number'),
       }))
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastAt - a.lastAt)
       .slice(0, limit)
@@ -2641,17 +2641,21 @@ export function apply(ctx, config) {
       return `renamed conversation to "${clean}"`
     },
     pinConversation: (key: string, explicit?: boolean) => {
-      const current = state.pinned?.[key] !== undefined
+      const current = Boolean(state.pinned && Object.hasOwn(state.pinned, key) && typeof state.pinned[key] === 'number')
       const next = explicit ?? !current
       if (next) {
         state.pinned = { ...(state.pinned ?? {}), [key]: Date.now() }
         state.touched[key] = Date.now()
-      } else if (state.pinned) {
+      } else if (state.pinned && Object.hasOwn(state.pinned, key)) {
         delete state.pinned[key]
       }
       saveStateNow()
       log(`${next ? 'pinned' : 'unpinned'} ${key}`)
-      return next ? 'pinned conversation (shown first in /sessions)' : 'unpinned conversation'
+      if (!next) return 'unpinned conversation'
+      const hasSession = Object.hasOwn(state.sessions, key)
+      return hasSession
+        ? 'pinned conversation (shown first in /sessions)'
+        : 'pinned conversation (will appear first in /sessions after its first turn)'
     },
     conversationHistory: (channel: string, conversation: string) => conversationHistory(channel, conversation),
     inspectMemory: async (key: string, action?: 'compact') => {

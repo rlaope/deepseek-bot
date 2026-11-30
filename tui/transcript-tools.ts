@@ -3,7 +3,7 @@
  *
  * Kept outside `tui/app.ts` and `tui/cli.ts` so file I/O and validation stay small and directly unit-testable.
  */
-import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, resolve, sep } from 'node:path'
 import { writeInside } from '../safeWrite.js'
 import type { InlineAttachment } from './protocol.js'
@@ -119,6 +119,12 @@ function escapeHtml(s: string): string {
     .replace(/'/g, '&#39;')
 }
 
+function formatEmphasisHtml(escapedText: string): string {
+  return escapedText
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
+}
+
 function renderInlineHtml(raw: string): string {
   // Split out inline code spans first so markers inside code are never formatted.
   const parts = raw.split(/(`[^`\n]+`)/g)
@@ -126,13 +132,15 @@ function renderInlineHtml(raw: string): string {
     if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
       return `<code>${escapeHtml(part.slice(1, -1))}</code>`
     }
-    let out = escapeHtml(part)
-    // Safe http/https links only (never javascript:, data:, etc.).
-    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) =>
-      `<a href="${url}" rel="noopener noreferrer" target="_blank">${label}</a>`)
-    out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-    out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
-    return out
+    // Extract safe http/https links before emphasis so `*`/`**` inside URLs never corrupt href attributes.
+    const links: string[] = []
+    const withPlaceholders = part.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)"'<>]+)\)/g, (_m, label: string, url: string) => {
+      const idx = links.length
+      links.push(`<a href="${escapeHtml(url)}" rel="noopener noreferrer" target="_blank">${formatEmphasisHtml(escapeHtml(label))}</a>`)
+      return `\u0000L${idx}\u0000`
+    })
+    const formatted = formatEmphasisHtml(escapeHtml(withPlaceholders))
+    return formatted.replace(/\u0000L(\d+)\u0000/g, (_m, i: string) => links[Number(i)] ?? '')
   }).join('')
 }
 
@@ -251,12 +259,20 @@ ${out.join('\n')}
 `
 }
 
+function pathInRoot(target: string, root: string): boolean {
+  const norm = (p: string) => (process.platform === 'darwin' || process.platform === 'win32' ? p.toLowerCase() : p)
+  const t = norm(target)
+  const r = norm(root)
+  return t === r || t.startsWith(r + sep)
+}
+
 function writeExportFile(workspace: string, rel: string, body: string): { ok: true; path: string; lines: number } | { ok: false; error: string } {
   const base = workspace || process.cwd()
   const full = isAbsolute(rel) ? resolve(rel) : resolve(base, rel)
   try {
     const resolvedBase = resolve(base)
-    const insideWorkspace = workspace !== '' && (!isAbsolute(rel) || full === resolvedBase || full.startsWith(resolvedBase + sep))
+    const realBase = (() => { try { return realpathSync(resolvedBase) } catch { return resolvedBase } })()
+    const insideWorkspace = workspace !== '' && (!isAbsolute(rel) || pathInRoot(full, resolvedBase) || pathInRoot(full, realBase))
     const st = lstatSync(full, { throwIfNoEntry: false })
     if (st?.isSymbolicLink() === true) {
       return { ok: false, error: `refusing to overwrite symlink${insideWorkspace ? ' in workspace' : ''}: ${rel}` }
@@ -265,7 +281,9 @@ function writeExportFile(workspace: string, rel: string, body: string): { ok: tr
       return { ok: false, error: `refusing to overwrite non-regular file: ${rel}` }
     }
     if (insideWorkspace) {
-      writeInside(workspace, full, body)
+      const targetForWrite = pathInRoot(full, realBase) ? full : full
+      const rootForWrite = pathInRoot(full, realBase) && !pathInRoot(full, resolvedBase) ? realBase : workspace
+      writeInside(rootForWrite, targetForWrite, body)
     } else {
       mkdirSync(dirname(full), { recursive: true })
       writeFileSync(full, body, 'utf8')

@@ -27,7 +27,7 @@ const en = {
 
   dsh [--name <gateway>] [--socket <path>] [--tenant <name>] [--resume <conversation>]
   dsh gateway <command>  connect a messenger, run/diagnose the service: setup, remove, start, stop,
-                         restart, status, doctor, logs, manifest (dsh gateway setup --help)
+                         restart, status, doctor, logs, pair, env, mcp, manifest (dsh gateway --help)
   dsh update             update this install: the latest of its branch, built, the bot restarted
   dsh <anything else>   handed to the DeepSeek Harness CLI (DSH_BIN, by default the dsh in the app)
 

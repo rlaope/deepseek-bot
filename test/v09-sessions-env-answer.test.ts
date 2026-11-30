@@ -50,6 +50,15 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   check('pruneStateData drops expired pinned entries and keeps active ones',
     loaded.pinned?.['tui:old'] === undefined && loaded.pinned?.['tui:keep'] === now)
 
+  // Corrupted non-object `pinned` in sessions.json must be sanitized so pruneStateData never throws.
+  const corruptPinFile = join(dir, 'sessions-corrupt-pin.json')
+  writeFileSync(corruptPinFile, JSON.stringify({ sessions: {}, pinned: '123', titles: ['bad'] }))
+  const loadedCorrupt = loadStateFile(corruptPinFile)
+  let pruneThrew = false
+  try { pruneStateData(loadedCorrupt, 30) } catch { pruneThrew = true }
+  check('loadStateFile sanitizes corrupted non-object pinned/titles maps',
+    !pruneThrew && typeof loadedCorrupt.pinned === 'object' && !Array.isArray(loadedCorrupt.pinned))
+
   // Local transport `{ type: 'pin' }` handling + validation + error capture.
   const stateDir = join(dir, 'v09-pin-state')
   const ws = join(dir, 'v09-pin-ws')
@@ -153,6 +162,20 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   check('Picker applies initialQuery immediately on construction',
     picker.query === 'deploy' && picker.shown.length === 2 && picker.shown[0] === 0 && picker.shown[1] === 2)
 
+  // Pinned ★ prefix must not demote a pinned session below an unpinned match with the same leading word.
+  const pinOrderPicker = new Picker({
+    title: 'sessions',
+    initialQuery: 'release',
+    rows: [
+      { label: '★ Release v0.9', detail: '1m ago · c1' },
+      { label: 'Release notes', detail: '2m ago · c2' },
+    ],
+    onPick: () => {},
+  })
+  check('Picker.refilter keeps ★ pinned row above unpinned row on equal prefix match',
+    pinOrderPicker.shown.length === 2 && pinOrderPicker.shown[0] === 0 && pinOrderPicker.shown[1] === 1,
+    JSON.stringify(pinOrderPicker.shown))
+
   const ws = join(dir, 'cli-ws')
   mkdirSync(ws, { recursive: true })
   const term = fakeTerminal(100, 26)
@@ -199,11 +222,18 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     screenText.includes('★ Release v0.9') && !screenText.includes('Other chat'),
     screenText.slice(0, 300))
 
-  // `/export --html` writes standalone HTML file inside workspace.
+  // `/export --html` forms (`--html file`, `--html=file`, `file --html`, and unknown flag refusal).
   cmds.intercept('/export --html report.html')
-  const htmlPath = join(ws, 'report.html')
-  check('/export --html creates standalone HTML file in workspace',
-    existsSync(htmlPath) && readFileSync(htmlPath, 'utf8').includes('<!doctype html>'))
+  cmds.intercept('/export --html=eq.html')
+  cmds.intercept('/export trail.html --html')
+  cmds.intercept('/export --pdf bad.pdf')
+  check('/export --html supports leading, =, and trailing flags and rejects unknown --flags',
+    existsSync(join(ws, 'report.html'))
+      && readFileSync(join(ws, 'report.html'), 'utf8').includes('<!doctype html>')
+      && existsSync(join(ws, 'eq.html'))
+      && existsSync(join(ws, 'trail.html'))
+      && !existsSync(join(ws, '--pdf bad.pdf'))
+      && !existsSync(join(ws, 'bad.pdf')))
 }
 
 // 3. `renderTranscriptHtml()` XSS safety & `exportTranscriptHtml()` symlink/dir guards.
@@ -236,6 +266,13 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
       && html.includes('<pre><code class="language-ts">')
       && !html.includes('onclick='),
     html)
+
+  const starUrlHtml = renderTranscriptHtml('See [glob](https://example.com/**foo**) and [a](https://x.com/*1) *y*', 'Star URL')
+  check('renderTranscriptHtml does not corrupt href attributes containing * or **',
+    starUrlHtml.includes('href="https://example.com/**foo**"')
+      && starUrlHtml.includes('href="https://x.com/*1"')
+      && !starUrlHtml.includes('href="https://example.com/<strong'),
+    starUrlHtml)
 
   const expWs = join(dir, 'exp-ws')
   mkdirSync(expWs, { recursive: true })
@@ -293,33 +330,52 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
       out: (s: string) => out.push(s),
       err: (s: string) => err.push(s),
       ask: async () => '',
-      run: () => ({ ok: true, out: '', err: '', status: 0 }),
+      run: () => ({ status: 0, stdout: '', stderr: '' }),
     } as any)
     return { code, out: out.join('\n'), err: err.join('\n') }
   }
 
   const okJson = await runGw(['env', 'check', '--json'])
   const parsed = JSON.parse(okJson.out)
-  check('gateway env check --json passes with valid platform+MCP creds, detects shadowing/missing model key, and never prints secret values',
+  check('gateway env check --json validates app-store format + shadowing, daemon visibility, and never prints secret values',
     okJson.code === 0
       && parsed.ok === true
       && !okJson.out.includes(secretSlackBot)
       && !okJson.out.includes(secretSlackApp)
       && !okJson.out.includes(secretMcp)
-      && parsed.credentials.some((c: any) => c.key === 'SLACK_BOT_TOKEN' && c.source === 'app-store' && c.shadowed === true)
-      && parsed.credentials.some((c: any) => c.key === 'SLACK_APP_TOKEN' && c.source === 'env-file' && c.formatOk === true)
+      && parsed.credentials.some((c: any) => c.key === 'SLACK_BOT_TOKEN' && c.source === 'app-store' && c.daemonVisible === true && c.shadowed === true && c.formatOk === true && typeof c.note === 'string' && c.note.includes('shadowed'))
+      && parsed.credentials.some((c: any) => c.key === 'SLACK_APP_TOKEN' && c.source === 'env-file' && c.daemonVisible === true && c.formatOk === true)
       && parsed.credentials.some((c: any) => c.key === 'DEEPSEEK_API_KEY' && c.source === 'missing' && c.required === false)
-      && parsed.credentials.some((c: any) => c.key === 'DEMO_TOKEN' && c.group === 'mcp' && c.source === 'env-file'),
+      && parsed.credentials.some((c: any) => c.key === 'DEMO_TOKEN' && c.group === 'mcp' && c.source === 'env-file' && c.daemonVisible === true),
     okJson.out)
 
-  const badFmt = await runGw(['env', '--json'], { SLACK_APP_TOKEN: 'not-an-xapp-token' })
+  // Malformed token in ~/.dsh/.env fails format check without leaking token value.
+  writeFileSync(join(dshHome, '.env'), `SLACK_BOT_TOKEN=${secretSlackBot}\nSLACK_APP_TOKEN=not-an-xapp-token\nDEMO_TOKEN=${secretMcp}\n`, { mode: 0o600 })
+  const badFmt = await runGw(['env', '--json'])
   const badParsed = JSON.parse(badFmt.out)
-  check('gateway env detects malformed token format and exits 1 without leaking token value',
+  check('gateway env detects malformed token format in .env and exits 1 without leaking token value',
     badFmt.code === 1
       && badParsed.ok === false
       && !badFmt.out.includes('not-an-xapp-token')
       && badParsed.credentials.some((c: any) => c.key === 'SLACK_APP_TOKEN' && c.formatOk === false),
     badFmt.out)
+
+  // MCP token only in ~/.dsh/.credentials.yaml (not in ~/.dsh/.env) MUST fail (MCP does not read app store).
+  // Shell-only platform token (process.env only) MUST also fail daemonVisible check.
+  writeFileSync(join(dshHome, '.env'), '', { mode: 0o600 })
+  writeFileSync(join(dshHome, '.credentials.yaml'), `refs:\n  SLACK_BOT_TOKEN: "${secretSlackBot}"\n  DEMO_TOKEN: "${secretMcp}"\n`)
+  const mcpStoreOnly = await runGw(['env', '--json'], { SLACK_APP_TOKEN: secretSlackApp })
+  const mcpParsed = JSON.parse(mcpStoreOnly.out)
+  check('gateway env rejects MCP key present only in app-store and shell-only daemon tokens',
+    mcpStoreOnly.code === 1
+      && mcpParsed.ok === false
+      && mcpParsed.credentials.some((c: any) => c.key === 'DEMO_TOKEN' && c.group === 'mcp' && c.source === 'missing' && c.daemonVisible === false && c.note?.includes('MCP servers do not read'))
+      && mcpParsed.credentials.some((c: any) => c.key === 'SLACK_APP_TOKEN' && c.source === 'process.env' && c.daemonVisible === false && c.note?.includes('supervised gateway')),
+    mcpStoreOnly.out)
+
+  // Restore valid .env for permission check.
+  writeFileSync(join(dshHome, '.env'), `SLACK_BOT_TOKEN=${secretSlackBot}\nSLACK_APP_TOKEN=${secretSlackApp}\nDEMO_TOKEN=${secretMcp}\n`, { mode: 0o600 })
+  writeFileSync(join(dshHome, '.credentials.yaml'), `refs:\n  SLACK_BOT_TOKEN: "${secretSlackBot}"\n`)
 
   if (process.platform !== 'win32') {
     chmodSync(join(dshHome, '.env'), 0o644)
@@ -328,6 +384,16 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
       permRes.out.includes('should be 600') && !permRes.out.includes(secretSlackBot), permRes.out)
     chmodSync(join(dshHome, '.env'), 0o600)
   }
+
+  // Directory at ~/.dsh/.env must not crash envCheck with EISDIR.
+  const dirEnvHome = join(dir, 'env-dir-home')
+  mkdirSync(join(dirEnvHome, '.dsh', 'profiles', 'agent'), { recursive: true })
+  mkdirSync(join(dirEnvHome, '.dsh', '.env'), { recursive: true })
+  writeFileSync(join(dirEnvHome, '.dsh', 'profiles', 'agent', 'cordis.patch.yml'), '- id: deepbot\n  config:\n    platform:\n      - local\n    targetChannels:\n      - tui\n')
+  const dirEnvRes = await gateway(['env', '--json'], {
+    home: dirEnvHome, env: {}, tty: false, out: () => {}, err: () => {}, ask: async () => '', run: () => ({ status: 0, stdout: '', stderr: '' }),
+  } as any)
+  check('gateway env handles directory at ~/.dsh/.env without throwing EISDIR', dirEnvRes === 0)
 
   check('gateway env unknown subcommand exits 2', (await runGw(['env', 'bogus'])).code === 2)
 }
@@ -352,6 +418,11 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     JSON.stringify({ allowed, notices, suppressed }))
   now += 60_000
   check('createAnchoredRateLimiter resets cleanly after full 60s window elapses', limiter.take() === 'allow')
+
+  // NTP backward clock jump must reset window instead of staying stuck suppressing.
+  for (let i = 0; i < 25; i++) limiter.take()
+  now -= 120_000
+  check('createAnchoredRateLimiter resets on backward clock jump', limiter.take() === 'allow')
 
   const say = {
     sessionLost: '[session lost]',
