@@ -8,6 +8,7 @@ import { join, resolve, win32 } from 'node:path'
 import type { App } from './app.js'
 import { NAME, type ClientFrame, type ConversationItem, type InlineAttachment, type ModelChoice, type ModelItem, type ServerFrame } from './protocol.js'
 import { interviewPrompt } from './interview.js'
+import { expandPromptTemplate, loadCustomPrompts } from './prompts.js'
 import { exportTranscriptMarkdown, loadLocalImageAttachment } from './transcript-tools.js'
 import type { CommandInfo } from './complete.js'
 import type { PickerSpec } from './picker.js'
@@ -163,7 +164,7 @@ export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
 }
 
 /** The /commands the terminal handles itself. Anything else — "/Users/me/x" included — is sent as text. */
-export const COMMANDS = ['new', 'sessions', 'resume', 'tenant', 'interview', 'memory', 'remember', 'recall', 'forget', 'watches', 'status', 'export', 'attach', 'theme', 'compact', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
+export const COMMANDS = ['new', 'sessions', 'resume', 'rename', 'tenant', 'interview', 'prompts', 'memory', 'remember', 'recall', 'forget', 'watches', 'status', 'export', 'attach', 'edit', 'theme', 'compact', 'bell', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
 export type CommandName = (typeof COMMANDS)[number]
 
 export function parseCommand(text: string): { name: CommandName; args: string } | null {
@@ -174,19 +175,30 @@ export function parseCommand(text: string): { name: CommandName; args: string } 
 
 /** Which commands need an argument. /tenant, /model and /theme take one they can do without: chosen from the list, they run. */
 const TAKES_ARGS: Record<CommandName, boolean> = {
-  new: false, sessions: false, resume: true, tenant: false, interview: true,
-  memory: false, remember: true, recall: true, forget: true, watches: false, status: false, export: false, attach: true,
-  theme: false, compact: false, copy: false,
+  new: false, sessions: false, resume: true, rename: true, tenant: false, interview: true, prompts: false,
+  memory: false, remember: true, recall: true, forget: true, watches: false, status: false, export: false, attach: true, edit: false,
+  theme: false, compact: false, bell: false, copy: false,
   usage: false, clear: false, help: false, quit: false, exit: false, model: false,
 }
 
-/** What each command takes and does: the source of /help and of the completion list. */
-export function commandInfo(): Array<CommandInfo & { name: CommandName }> {
+/** What each command takes and does: the source of /help, `/` completion, and `Ctrl+P` Command Palette. */
+export function commandInfo(workspace?: string): CommandInfo[] {
   const words = t().commands
-  return COMMANDS.map((name) => {
+  const base: CommandInfo[] = COMMANDS.map((name) => {
     const w: { usage?: string; hint: string } = words[name]
     return { name, ...(w.usage !== undefined ? { usage: w.usage } : {}), hint: w.hint, args: TAKES_ARGS[name] }
   })
+  if (workspace) {
+    for (const p of loadCustomPrompts(workspace)) {
+      base.push({
+        name: `p:${p.name}`,
+        ...(p.usage !== undefined ? { usage: p.usage } : {}),
+        hint: p.hint,
+        args: p.usage !== undefined,
+      })
+    }
+  }
+  return base
 }
 
 const column = (text: string, width: number) => text + ' '.repeat(Math.max(1, width - stringWidth(text)))
@@ -279,6 +291,21 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
 
   return {
     intercept(text) {
+      // Custom workspace slash prompts: `/p:<slug> [args]`
+      const customMatch = /^\/p:([a-z0-9][a-z0-9_-]{0,47})(?:\s+(.*))?$/is.exec(text.trim())
+      if (customMatch !== null) {
+        const slug = customMatch[1].toLowerCase()
+        const rawArgs = (customMatch[2] ?? '').trim()
+        const found = loadCustomPrompts(app.status.workspace).find((p) => p.name === slug)
+        if (found === undefined) {
+          app.notice(t().unknownCustomPrompt(slug), 'error')
+          return true
+        }
+        const expanded = expandPromptTemplate(found.body, rawArgs)
+        const display = rawArgs !== '' ? `/p:${slug} ${rawArgs}` : `/p:${slug}`
+        app.sendAs(display, expanded)
+        return true
+      }
       const command = parseCommand(text)
       if (command === null) return false
       const { name, args } = command
@@ -304,6 +331,10 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           resume(item?.conversation ?? args, item?.tenant ?? undefined)
           break
         }
+        case 'rename':
+          if (args === '') { app.notice(t().renameUsage, 'error'); break }
+          send({ type: 'rename', title: args })
+          break
         case 'model': {
           // /model lists; /model <n|provider/model> [effort] switches this conversation; /model default goes back.
           if (args === '') { if (!link.send({ type: 'models' })) offline(); break }
@@ -330,6 +361,29 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           app.startInterview(args)
           app.sendAs(`${t().interview}: ${args}`, interviewPrompt(args))
           break
+        case 'prompts': {
+          const items = loadCustomPrompts(app.status.workspace)
+          if (items.length === 0) { app.notice(t().noCustomPrompts, 'info'); break }
+          app.openPicker({
+            title: t().pickPrompt,
+            modal: true,
+            rows: items.map((p) => ({
+              label: `/p:${p.name}${p.usage ? ` ${p.usage}` : ''}`,
+              detail: p.hint,
+            })),
+            onPick: (i) => {
+              const p = items[i]
+              if (p === undefined) return
+              if (p.usage !== undefined) {
+                app.editor.set(`/p:${p.name} `)
+                app.terminal.requestRender(true)
+              } else {
+                app.sendAs(`/p:${p.name}`, p.body)
+              }
+            },
+          })
+          break
+        }
         case 'memory':
           send(args.toLowerCase() === 'compact' ? { type: 'memory', action: 'compact' } : { type: 'memory' })
           break
@@ -369,6 +423,9 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           app.sendAs(`[image: ${loaded.attachment.name}] ${caption}`.trim(), text, [loaded.attachment])
           break
         }
+        case 'edit':
+          app.openExternalEditor()
+          break
         case 'theme': {
           const wanted = args.trim().toLowerCase()
           if (wanted === '') {
@@ -397,10 +454,21 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
         case 'compact':
           app.toggleCompact()
           break
-        case 'copy':
-          if (args.toLowerCase() === 'code') app.copyLastCode()
-          else app.copyLastAnswer()
+        case 'bell': {
+          const v = args.toLowerCase()
+          app.toggleBell(v === 'on' ? true : v === 'off' ? false : undefined)
           break
+        }
+        case 'copy': {
+          const parts = args.toLowerCase().split(/\s+/).filter(Boolean)
+          if (parts[0] === 'code') {
+            const idx = parts[1] !== undefined ? Number(parts[1]) : undefined
+            app.copyLastCode(idx)
+          } else {
+            app.copyLastAnswer()
+          }
+          break
+        }
         case 'usage':
           if (!link.send({ type: 'usage' })) offline()
           break

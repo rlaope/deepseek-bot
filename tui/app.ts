@@ -15,7 +15,8 @@
  */
 import { answerBlock, infoCardBlock, interruptedBlock, welcomeBlock, noticeBlock, outputBlock, spacerBlock, thinkingBlock, toolBlock, toolCallBlock, userBlock, type AnswerBlock, type Detail, type NoticeKind, type ThinkingBlock, type ToolCallBlock, type ToolStep } from './blocks.js'
 import { complete, type CommandInfo, type Completion } from './complete.js'
-import { extractLastCodeBlock } from './transcript-tools.js'
+import { readGitDiff } from './files.js'
+import { extractCodeBlocks } from './transcript-tools.js'
 import type { AgentItem, JobItem, ViewLine } from './bridge.js'
 import { formatTokens, panelCounts, panelRows, panelWindow, rowStatus, type PanelRow } from './panel.js'
 import { AMBIGUITY_TARGET, readState, type InterviewState } from './interview.js'
@@ -123,8 +124,18 @@ export interface AppOptions {
   initialTheme?: ThemeName
   /** Initial compact density mode. */
   initialCompact?: boolean
-  /** Called whenever the user switches theme or compact mode so the caller can persist it. */
-  onPrefsChange?: (prefs: { theme: ThemeName; compact: boolean }) => void
+  /** Initial terminal bell preference (rings on long turn completion or approval/question prompt). */
+  initialBell?: boolean
+  /** Called whenever the user switches theme, compact mode, or bell so the caller can persist it. */
+  onPrefsChange?: (prefs: { theme: ThemeName; compact: boolean; bell: boolean }) => void
+  /** External `$EDITOR` hook (`/edit`, `Ctrl+G`): returns edited text or null if cancelled/unavailable. */
+  openEditor?: (initial: string) => string | null
+  /** Load an unsent draft for a conversation id (restored when opening/reconnecting with an empty box). */
+  loadDraft?: (session: string) => string
+  /** Persist (or clear when empty) an unsent draft for a conversation id. */
+  saveDraft?: (session: string, text: string) => void
+  /** Override git diff reader for `@diff` / `@staged` expansion (defaults to `readGitDiff`). */
+  readDiff?: (workspace: string, staged: boolean) => { diff: string; lines: number; truncated: boolean } | null
 }
 
 const EDITOR_MAX_ROWS = 6
@@ -261,6 +272,10 @@ export class App {
   private find: { query: string; matches: number[]; index: number; cols: number; paneSize: number } | null = null
   /** Compact density layout: hides welcome art and tightens vertical spacing between steps. */
   compact = false
+  /** Ring terminal bell (`\x07`) when a long turn completes (>= 5s) or input/approval is requested. */
+  bell = false
+  /** Last OSC 0 terminal title written, so unchanged renders emit zero extra bytes. */
+  private lastTitle = ''
   /** Last committed assistant answer text in this conversation (used by `/copy` and `Ctrl+Y`). */
   private lastAnswerText = ''
   /** Messages sent while a turn runs: shown above the input until their turn starts. */
@@ -316,6 +331,7 @@ export class App {
     this.o = options
     this.mode = detectColorMode(options.env)
     this.compact = options.initialCompact === true
+    this.bell = options.initialBell === true
     // The palette is the module's: each app resets to its own preset/background so separate instances stay isolated.
     useTheme(options.initialTheme ?? 'deepseek')
     useBackground(backgroundOf(options.env) ?? 'dark')
@@ -340,9 +356,15 @@ export class App {
     this.terminal.start()
     // Ask the terminal what its background is; one that knows answers, and a light one gets the light palette.
     if (this.mode !== 'none') this.o.io.write(QUERY_BACKGROUND)
+    this.syncTitle()
   }
 
   stop(code = 0): void {
+    if (this.status.session) this.o.saveDraft?.(this.status.session, this.editor.text)
+    if (this.lastTitle !== '' && this.mode !== 'none') {
+      this.o.io.write('\x1b]0;\x07')
+      this.lastTitle = ''
+    }
     this.stopSpinner()
     if (this.panelTimer !== null) { this.clock.clearTimer(this.panelTimer); this.panelTimer = null }
     this.terminal.restore()
@@ -352,10 +374,19 @@ export class App {
   // ── Called by the backend ───────────────────────────────────────────────
 
   setStatus(patch: Partial<AppStatus>): void {
+    const prevSession = this.status.session
     Object.assign(this.status, patch)
+    if ('session' in patch && this.status.session !== prevSession) {
+      if (prevSession) this.o.saveDraft?.(prevSession, this.editor.text)
+      if (this.status.session && this.editor.text === '') {
+        const restored = this.o.loadDraft?.(this.status.session) ?? ''
+        if (restored !== '') this.editor.set(restored)
+      }
+    }
     // Read when the workspace is named: the footer says the branch the agent's work tree is on.
     if ('workspace' in patch) this.branch = this.status.workspace === '' ? null : this.o.branchOf?.(this.status.workspace) ?? null
     if ('workspace' in patch || 'session' in patch || 'model' in patch) { this.banner.refresh(); this.transcript.touch() }
+    this.syncTitle()
     this.terminal.requestRender()
   }
 
@@ -369,6 +400,7 @@ export class App {
       this.status.running = true
       this.status.startedAt = this.clock.now()
       this.startSpinner()
+      this.syncTitle()
     }
     this.terminal.requestRender()
   }
@@ -490,8 +522,11 @@ export class App {
     this.runningTool = null
     this.busy = Math.max(0, this.busy - 1)
     if (this.busy === 0) {
+      const elapsed = this.status.startedAt > 0 ? this.clock.now() - this.status.startedAt : 0
       this.status.running = false
       this.stopSpinner()
+      if (elapsed >= 5_000) this.ringBell()
+      this.syncTitle()
       // Nothing runs: what is still shown above the input goes into the transcript, as started. One may still be
       // waiting for its typing to begin (the turn that runs it), and a stop name it; the first is that turn's.
       const moved = this.pending.splice(0)
@@ -536,7 +571,7 @@ export class App {
     this.transcript.touch()
     this.side.touch()
     this.terminal.invalidate()
-    this.o.onPrefsChange?.({ theme: name, compact: this.compact })
+    this.o.onPrefsChange?.({ theme: name, compact: this.compact, bell: this.bell })
     this.showToast(t().themeSet(name))
   }
 
@@ -553,8 +588,54 @@ export class App {
     this.transcript.refold(cols, () => this.banner.refresh())
     if (!this.transcript.follow) this.transcript.top = Math.max(0, this.transcript.top + this.transcript.count(cols) - before)
     this.terminal.invalidate()
-    this.o.onPrefsChange?.({ theme: currentTheme(), compact: this.compact })
+    this.o.onPrefsChange?.({ theme: currentTheme(), compact: this.compact, bell: this.bell })
     this.showToast(t().compactToggled(this.compact))
+  }
+
+  /** Toggle (or explicitly set) terminal bell notifications on long turn end / approval prompts. */
+  toggleBell(explicit?: boolean): void {
+    this.bell = explicit ?? !this.bell
+    this.o.onPrefsChange?.({ theme: currentTheme(), compact: this.compact, bell: this.bell })
+    this.showToast(t().bellToggled(this.bell))
+  }
+
+  private ringBell(): void {
+    if (this.bell && this.terminal.isActive) this.o.io.write('\x07')
+  }
+
+  /** Sync terminal window/tab title via OSC 0 when state transitions (dirty-checked for zero overhead). */
+  private syncTitle(): void {
+    if (!this.terminal.isActive || this.mode === 'none') return
+    const ws = this.shownWorkspace()
+    const label = ws !== '' ? ws.split(/[\\/]/).filter(Boolean).pop() ?? ws : (this.status.session ?? '')
+    const raw = this.question !== null || this.choice !== null
+      ? '⚠ deepseek-bot · needs input'
+      : this.status.running
+        ? '✻ deepseek-bot · working'
+        : label !== '' ? `deepseek-bot · ${label}` : 'deepseek-bot'
+    const clean = raw.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').slice(0, 80)
+    if (clean === this.lastTitle) return
+    this.lastTitle = clean
+    this.o.io.write(`\x1b]0;${clean}\x07`)
+  }
+
+  /** Open the current editor draft in `$EDITOR` (`Ctrl+G` or `/edit`), restoring with an undo snapshot. */
+  openExternalEditor(): void {
+    if (this.o.openEditor === undefined) {
+      this.notice(t().noExternalEditor, 'info')
+      return
+    }
+    const prev = this.editor.text
+    const edited = this.o.openEditor(prev)
+    this.lastTitle = ''
+    this.terminal.invalidate()
+    this.syncTitle()
+    if (edited !== null && edited !== prev) {
+      this.editor.recordUndo(prev)
+      this.editor.set(edited)
+      this.refreshCompletion()
+    }
+    this.terminal.requestRender(true)
   }
 
   /** Copy the last committed assistant answer in this conversation to the clipboard. */
@@ -567,15 +648,24 @@ export class App {
     this.showToast(t().copiedAnswer([...this.lastAnswerText].length, method === 'osc52'))
   }
 
-  /** Copy the last fenced code block from the latest assistant answer to the clipboard (`/copy code` or `Alt+Y`). */
-  copyLastCode(): void {
+  /** Copy a fenced code block from the latest assistant answer (`/copy code [n]` or `Alt+Y`). */
+  copyLastCode(index?: number): void {
     if (this.lastAnswerText === '') {
       this.notice(t().nothingToCopy, 'info')
       return
     }
-    const block = extractLastCodeBlock(this.lastAnswerText)
-    if (block === null) {
+    const blocks = extractCodeBlocks(this.lastAnswerText)
+    if (blocks.length === 0) {
       this.notice(t().noCodeToCopy, 'info')
+      return
+    }
+    let block: { lang: string; code: string } | undefined
+    if (index === undefined) {
+      block = blocks[blocks.length - 1]
+    } else if (Number.isInteger(index) && index >= 1 && index <= blocks.length) {
+      block = blocks[index - 1]
+    } else {
+      this.notice(t().codeBlockNotFound(index, blocks.length), 'error')
       return
     }
     const method = (this.o.copy ?? ((txt: string) => systemCopy(txt, { env: this.o.env, platform: this.o.platform, write: (d) => this.o.io.write(d) })))(block.code)
@@ -777,6 +867,8 @@ export class App {
     this.question = new QuestionFlow(id, items)
     this.questionWhole = ''
     this.transcript.toBottom()
+    this.ringBell()
+    this.syncTitle()
     this.terminal.requestRender(true)
   }
 
@@ -784,6 +876,7 @@ export class App {
   closeQuestion(id: string): void {
     if (this.question?.id !== id) return
     this.question = null
+    this.syncTitle()
     // The keys are the input box's again: a command still typed there gets its list back.
     this.refreshCompletion()
     this.notice(t().questionClosed, 'info')
@@ -833,6 +926,7 @@ export class App {
         this.question = q
         if (raw !== undefined) { q.typing = true; q.cursor = q.rows().length - 1; this.editor.set(raw) }
       } else q.answers.forEach((answer, i) => { if (q.items[i] !== undefined) this.notice(`? ${q.items[i].question} → ${q.describe(answer)}`, 'info') })
+      this.syncTitle()
       this.refreshCompletion()
     }
     this.terminal.requestRender(true)
@@ -898,7 +992,8 @@ export class App {
   offer(ts: string, options: Choice['options']): void {
     this.choice = options.length === 0 ? null : { ts, options, index: 0 }
     // Its keys are the input's: the panel gives them back, and the shortcuts close.
-    if (this.choice !== null) { this.focus = 'editor'; this.shortcuts = false }
+    if (this.choice !== null) { this.focus = 'editor'; this.shortcuts = false; this.ringBell() }
+    this.syncTitle()
     this.terminal.requestRender(true)
   }
 
@@ -1073,6 +1168,7 @@ export class App {
     if (key.ctrl && key.name === 'char' && key.ch === 'f' && this.question === null && this.picker === null) { this.startFind(); return }
     if (key.ctrl && key.name === 'char' && key.ch === 'y' && this.question === null && this.picker === null) { this.copyLastAnswer(); return }
     if (key.ctrl && key.name === 'char' && key.ch === 'p' && this.view.kind === 'main' && this.question === null && this.picker === null) { this.openCommandPalette(); return }
+    if (key.ctrl && key.name === 'char' && key.ch === 'g' && this.view.kind === 'main' && this.question === null && this.picker === null) { this.openExternalEditor(); return }
     if (this.completion !== null && this.onCompletionKey(key)) return
     if (key.ctrl && key.name === 'char') {
       switch (key.ch) {
@@ -1474,8 +1570,27 @@ export class App {
     }
     if (this.view.kind === 'job') { this.showToast(t().shellNoInput); return }
     const id = this.messageId()
+    let payload = text
+    // Expand virtual @diff / @staged git context mentions into fenced diff blocks attached to the sent prompt.
+    const diffRefs = [...new Set([...text.matchAll(/(?:^|\s)@(diff|staged)(?=$|\s|[.,!?;:])/gi)].map((m) => m[1].toLowerCase()))]
+    if (diffRefs.length > 0 && this.status.workspace !== '') {
+      const reader = this.o.readDiff ?? readGitDiff
+      const sections: string[] = []
+      for (const kind of diffRefs) {
+        const staged = kind === 'staged'
+        const got = reader(this.status.workspace, staged)
+        if (got === null) {
+          this.showToast(t().noGitDiff(staged))
+        } else {
+          sections.push(`[${staged ? 'staged git diff' : 'git diff'}]\n\`\`\`diff\n${got.diff}\n\`\`\``)
+          this.showToast(t().attachedGitDiff(staged, got.lines, got.truncated))
+        }
+      }
+      if (sections.length > 0) payload = `${text}\n\n${sections.join('\n\n')}`
+    }
     // Not sent (no link): it stays in the box, never shown as asked or queued, nor kept as sent.
-    if (this.o.backend.send(text, id) === false) { this.editor.set(raw); return }
+    if (this.o.backend.send(payload, id) === false) { this.editor.set(raw); return }
+    if (this.status.session) this.o.saveDraft?.(this.status.session, '')
     this.o.remember?.(text)
     this.said(text, id)
   }
@@ -1515,6 +1630,7 @@ export class App {
     const option = this.choice?.options[index]
     if (option === undefined) return
     this.choice = null
+    this.syncTitle()
     this.o.backend.action(option.id)
   }
 

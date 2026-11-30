@@ -36,6 +36,12 @@ the caveat about version numbers is at the bottom.
   - `recall/deepbot-recall.ts` filters `[quiet]`, `[SILENT]`, and `NO_REPLY` control messages out of the index.
   - Persisted active background jobs (`state.backgroundJobs` → `state.restartLostJobs`) so restarts (including graceful
     unloads) notify conversations whose background jobs were interrupted; woken-turn token usage is recorded on release.
+- **Operational CLI, custom slash prompts & power-user TUI (v0.7)**:
+  - Added `dsh gateway doctor [--fix] [--json]` (`service/ops.ts`) to diagnose Node runtime, profile YAML, credential chain (without printing values), OS service, health freshness, stale TUI discovery sockets, sandbox availability, memory hygiene/budgets, recall index, and log disk usage — with `--fix` safely removing dead-PID stale sockets and compacting duplicate `MEMORY.md` facts.
+  - Added `dsh gateway logs [--errors] [--watch|--recall|--health] [-n <lines>]` with 512 KiB bounded tail reads.
+  - Added workspace custom slash prompts (`tui/prompts.ts`): Markdown templates in `prompts/*.md` or `.dsh/prompts/*.md` with frontmatter descriptions, `$ARGUMENTS` / `$1` expansion, symlink safety, `/prompts` picker, `/p:<name>` execution, and `Ctrl+P` / `/` auto-completion.
+  - Added `/rename <title>` persisted in `state.titles` (pruned on expiry and prioritized in `/sessions`), `/copy code [n]` 1-based code block selection, and `@diff` / `@staged` Git diff context injection.
+  - Added OSC 0 terminal tab title sync (idle / working / needs input), opt-in `/bell` completion & approval alert persisted in `tui-prefs.json`, external `$EDITOR` composition (`Ctrl+G` / `/edit` with undo recovery), and atomic per-conversation draft persistence (`~/.dsh/deepbot-tui/drafts.json`).
 - **Flagship TUI UX, memory self-maintenance & core fixes (v0.6)**:
   - Added `compactMemory()` in `core/memory.ts` (deduplicates repeated bullets keeping the newest date, optionally prunes expired facts, refuses symlinks) wired to `/memory compact` in TUI with actionable hygiene tips in `/memory`.
   - Added contiguous phrase boost to `recallContext.ts` so exact phrase queries decisively outrank scattered mentions.

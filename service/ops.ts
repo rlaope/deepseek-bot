@@ -1,0 +1,399 @@
+/**
+ * Operational diagnostics and log inspection for `dsh gateway doctor` and `dsh gateway logs`.
+ *
+ * Pure IO-injected helpers with zero new runtime dependencies so every check and `--fix` path is
+ * deterministic and unit-testable without launchd/systemd or network access.
+ */
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { compactMemory, inspectMemory } from '../core/memory.js'
+import { recallIndexPath, recallStats } from '../recallContext.js'
+import { createServiceController } from './os-service.js'
+import { deepbotRow, readProfile, scalar, storeRefs, whereIs } from './profile-yaml.js'
+
+export type CheckLevel = 'ok' | 'warn' | 'fail'
+
+export interface DoctorCheck {
+  name: string
+  level: CheckLevel
+  summary: string
+  fixed?: string
+}
+
+export interface DoctorReport {
+  checks: DoctorCheck[]
+  ok: number
+  warn: number
+  fail: number
+  fixed: number
+}
+
+export interface OpsIO {
+  home: string
+  env: Record<string, string | undefined>
+  uid: number
+  platform?: string
+  nodeVersion?: string
+  run: (cmd: string, args: string[]) => { status: number | null; stdout: string; stderr: string }
+  out: (text: string) => void
+  err: (text: string) => void
+  now: () => number
+  pidAlive?: (pid: number) => boolean
+}
+
+const PLATFORM_TOKEN_KEYS: Record<string, string[]> = {
+  slack: ['SLACK_BOT_TOKEN', 'SLACK_APP_TOKEN'],
+  telegram: ['TELEGRAM_BOT_TOKEN'],
+  discord: ['DISCORD_BOT_TOKEN'],
+  local: [],
+}
+
+function defaultPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e: any) {
+    // EPERM means the process exists under another owner.
+    return e?.code === 'EPERM'
+  }
+}
+
+function readTextSafe(path: string): string {
+  try { return existsSync(path) && lstatSync(path).isFile() ? readFileSync(path, 'utf8') : '' } catch { return '' }
+}
+
+function parseNodeVersion(raw: string): { major: number; minor: number } | null {
+  const m = /^v?(\d+)\.(\d+)/.exec(raw.trim())
+  return m === null ? null : { major: Number(m[1]), minor: Number(m[2]) }
+}
+
+/**
+ * Inspect the installation, profile, credentials, service, sockets, sandbox, memory, recall index,
+ * and logs. With `fix: true`, performs only safe reversible/idempotent repairs (removing stale TUI
+ * discovery sockets for dead PIDs and compacting duplicate facts in `MEMORY.md`).
+ */
+export function runDoctor(
+  io: OpsIO,
+  opts: { fix?: boolean; json?: boolean; profile?: string; agentHome?: string } = {},
+): { code: number; report: DoctorReport } {
+  const platform = io.platform ?? process.platform
+  const dshHome = join(io.home, '.dsh')
+  const envFile = join(dshHome, '.env')
+  const storeFile = join(dshHome, '.credentials.yaml')
+  const profileName = opts.profile ?? 'agent'
+  if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(profileName)) {
+    io.err(`doctor: not a profile name: ${profileName}`)
+    return { code: 2, report: { checks: [], ok: 0, warn: 0, fail: 1, fixed: 0 } }
+  }
+  const profilePath = join(dshHome, 'profiles', profileName, 'cordis.patch.yml')
+  const stateDir = join(dshHome, 'slack-state')
+  const healthFile = existsSync(join(stateDir, 'health.json')) ? join(stateDir, 'health.json') : join(dshHome, 'deepbot-health.json')
+  const runDir = join(dshHome, 'run', 'deepbot-tui')
+  const logsDir = join(dshHome, 'logs')
+  const pidAlive = io.pidAlive ?? defaultPidAlive
+
+  const checks: DoctorCheck[] = []
+
+  // 1. Node.js runtime
+  const verStr = io.nodeVersion ?? process.version
+  const ver = parseNodeVersion(verStr)
+  if (ver !== null && (ver.major > 22 || (ver.major === 22 && ver.minor >= 18))) {
+    checks.push({ name: 'node', level: 'ok', summary: `${verStr}` })
+  } else {
+    checks.push({ name: 'node', level: 'warn', summary: `${verStr} (Node 22.18+ recommended for type-stripped test suites)` })
+  }
+
+  // 2. Profile YAML & configured platforms
+  let configuredPlatforms: string[] = []
+  let workspaceDir = opts.agentHome ?? join(io.home, 'dsh-agent')
+  const profileText = readTextSafe(profilePath)
+  if (profileText === '') {
+    checks.push({ name: 'profile', level: 'fail', summary: `missing profile (${profileName}): run dsh gateway setup` })
+  } else {
+    const parsed = readProfile(profileText)
+    if ('error' in parsed) {
+      checks.push({ name: 'profile', level: 'fail', summary: `${profileName}: ${parsed.error}` })
+    } else {
+      configuredPlatforms = parsed.platform
+      const lines = profileText.split('\n')
+      const row = deepbotRow(lines)
+      if (!('error' in row)) {
+        for (let i = row.start; i < row.end; i++) {
+          const m = /^\s*workspace:\s*(.+)$/.exec(lines[i])
+          if (m !== null) {
+            const parsedWs = scalar(m[1])
+            if (typeof parsedWs === 'string' && parsedWs.trim() !== '') {
+              const rawWs = parsedWs.trim()
+              workspaceDir = rawWs === '~' ? io.home : rawWs.startsWith('~/') ? join(io.home, rawWs.slice(2)) : resolve(rawWs)
+            }
+            break
+          }
+        }
+      }
+      checks.push({
+        name: 'profile',
+        level: configuredPlatforms.length > 0 ? 'ok' : 'warn',
+        summary: `${profileName} · platforms: ${configuredPlatforms.join(', ') || '(none)'} · channels: ${parsed.targetChannels.join(', ') || '(none)'}`,
+      })
+    }
+  }
+
+  // 3. Credentials resolution chain (never prints secret values)
+  const envText = readTextSafe(envFile)
+  const heldStore = storeRefs(readTextSafe(storeFile))
+  const missingCreds: string[] = []
+  const foundCreds: string[] = []
+  for (const p of configuredPlatforms) {
+    for (const key of PLATFORM_TOKEN_KEYS[p] ?? []) {
+      const fromEnv = typeof io.env[key] === 'string' && io.env[key]!.trim() !== '' ? 'env' : null
+      const where = fromEnv ?? whereIs(key, heldStore, envText)
+      if (where === null) missingCreds.push(key)
+      else foundCreds.push(`${key}(${where})`)
+    }
+  }
+  if (configuredPlatforms.length === 0) {
+    checks.push({ name: 'credentials', level: 'warn', summary: 'no platforms configured to check' })
+  } else if (missingCreds.length > 0) {
+    checks.push({ name: 'credentials', level: 'fail', summary: `missing: ${missingCreds.join(', ')}` })
+  } else {
+    checks.push({ name: 'credentials', level: 'ok', summary: foundCreds.length > 0 ? foundCreds.join(', ') : 'local-only (no messenger tokens required)' })
+  }
+
+  // 4. Supervised OS service
+  const svc = createServiceController({ uid: io.uid, platform, run: io.run, err: io.err })
+  const svcInfo = svc.inspect('gateway')
+  const unitExists = existsSync(svc.unitPath(io.home, 'gateway'))
+  const svcRunning = svcInfo.loaded && svcInfo.pid !== null
+  if (svcRunning) {
+    checks.push({ name: 'service', level: 'ok', summary: `running (${svc.backend}, pid ${svcInfo.pid})` })
+  } else if (unitExists || svcInfo.loaded) {
+    checks.push({ name: 'service', level: 'warn', summary: `installed (${svc.backend}) but not running — run dsh gateway start` })
+  } else {
+    checks.push({ name: 'service', level: 'warn', summary: `not installed (${svc.backend})` })
+  }
+
+  // 5. Health file freshness & degraded platforms
+  const healthRaw = readTextSafe(healthFile)
+  if (healthRaw === '') {
+    checks.push({ name: 'health', level: svcRunning ? 'warn' : 'ok', summary: svcRunning ? 'no health file written yet' : 'not running (no health file)' })
+  } else {
+    try {
+      const h = JSON.parse(healthRaw)
+      const ageMs = typeof h?.updatedAt === 'number' ? Math.max(0, io.now() - h.updatedAt) : Infinity
+      const stale = ageMs > 5 * 60_000
+      const plats = h?.platforms && typeof h.platforms === 'object' ? Object.entries(h.platforms as Record<string, any>) : []
+      const degraded = plats.filter(([, v]) => v?.connected === false).map(([k]) => k)
+      if (stale) {
+        checks.push({ name: 'health', level: 'warn', summary: `stale heartbeat (${Math.round(ageMs / 1000)}s old)` })
+      } else if (h?.connected === false || degraded.length > 0) {
+        checks.push({ name: 'health', level: 'fail', summary: degraded.length > 0 ? `degraded platform(s): ${degraded.join(', ')}` : `disconnected${h?.lastError ? ` (${String(h.lastError).slice(0, 80)})` : ''}` })
+      } else {
+        const turns = Number(h?.activeTurns ?? 0)
+        checks.push({ name: 'health', level: 'ok', summary: `connected · heartbeat ${Math.round(ageMs / 1000)}s ago${turns > 0 ? ` · ${turns} active turn(s)` : ''}` })
+      }
+    } catch {
+      checks.push({ name: 'health', level: 'warn', summary: 'unreadable deepbot-health.json' })
+    }
+  }
+
+  // 6. Local TUI discovery sockets (detect & optionally remove stale dead-PID records)
+  if (existsSync(runDir)) {
+    let total = 0
+    const staleFiles: Array<{ json: string; sock?: string }> = []
+    try {
+      for (const name of readdirSync(runDir)) {
+        if (!name.endsWith('.json')) continue
+        total++
+        const jsonPath = join(runDir, name)
+        try {
+          const rec = JSON.parse(readFileSync(jsonPath, 'utf8'))
+          const pid = Number(rec?.pid ?? 0)
+          if (!pidAlive(pid)) {
+            const sock = typeof rec?.socket === 'string' && rec.socket.startsWith(resolve(runDir)) ? rec.socket : undefined
+            staleFiles.push({ json: jsonPath, sock })
+          }
+        } catch {
+          staleFiles.push({ json: jsonPath })
+        }
+      }
+    } catch { /* unreadable runDir */ }
+    if (staleFiles.length === 0) {
+      checks.push({ name: 'sockets', level: 'ok', summary: total === 0 ? 'none' : `${total} active discovery record(s)` })
+    } else if (opts.fix === true) {
+      let cleaned = 0
+      for (const item of staleFiles) {
+        try { unlinkSync(item.json); cleaned++ } catch { /* ignore */ }
+        if (item.sock && existsSync(item.sock)) {
+          try { unlinkSync(item.sock) } catch { /* ignore */ }
+        }
+      }
+      checks.push({ name: 'sockets', level: 'ok', summary: `removed ${cleaned} stale TUI discovery file(s)`, fixed: `removed ${cleaned} stale socket record(s)` })
+    } else {
+      checks.push({ name: 'sockets', level: 'warn', summary: `${staleFiles.length} stale TUI discovery file(s) — run dsh gateway doctor --fix` })
+    }
+  } else {
+    checks.push({ name: 'sockets', level: 'ok', summary: 'none' })
+  }
+
+  // 7. Sandbox tool availability
+  if (platform === 'darwin') {
+    const ok = existsSync('/usr/bin/sandbox-exec')
+    checks.push({ name: 'sandbox', level: ok ? 'ok' : 'warn', summary: ok ? 'macOS Seatbelt (/usr/bin/sandbox-exec)' : '/usr/bin/sandbox-exec not found' })
+  } else if (platform === 'linux') {
+    const r = io.run('which', ['bwrap'])
+    const ok = r.status === 0 && r.stdout.trim() !== ''
+    checks.push({ name: 'sandbox', level: ok ? 'ok' : 'warn', summary: ok ? `Linux bubblewrap (${r.stdout.trim()})` : 'bwrap not found in PATH' })
+  } else {
+    checks.push({ name: 'sandbox', level: 'warn', summary: `${platform}: OS sandbox unavailable` })
+  }
+
+  // 8. Agent memory budgets, hygiene, and optional `--fix` deduplication
+  if (existsSync(workspaceDir)) {
+    const insp = inspectMemory(workspaceDir)
+    const over = insp.core.filter((f) => f.overflow > 0)
+    if (insp.duplicateFacts > 0 && opts.fix === true) {
+      const compacted = compactMemory(workspaceDir)
+      if (compacted.ok) {
+        const after = inspectMemory(workspaceDir)
+        const stillOver = after.core.filter((f) => f.overflow > 0)
+        checks.push({
+          name: 'memory',
+          level: stillOver.length > 0 ? 'warn' : 'ok',
+          summary: `compacted MEMORY.md (-${compacted.removedDuplicates} dup, -${Math.max(0, compacted.beforeChars - compacted.afterChars)} chars)${stillOver.length > 0 ? ` · over budget: ${stillOver.map((f) => f.name).join(', ')}` : ''}`,
+          fixed: `removed ${compacted.removedDuplicates} duplicate fact(s)`,
+        })
+      } else {
+        checks.push({ name: 'memory', level: 'fail', summary: `could not compact MEMORY.md: ${compacted.error ?? 'error'}` })
+      }
+    } else if (over.length > 0 || insp.duplicateFacts > 0) {
+      const notes: string[] = []
+      if (over.length > 0) notes.push(`over budget: ${over.map((f) => `${f.name} (+${f.overflow})`).join(', ')}`)
+      if (insp.duplicateFacts > 0) notes.push(`${insp.duplicateFacts} duplicate fact(s) (--fix or /memory compact)`)
+      checks.push({ name: 'memory', level: 'warn', summary: notes.join(' · ') })
+    } else {
+      checks.push({ name: 'memory', level: 'ok', summary: `${insp.totalChars} chars across ${insp.core.filter((f) => f.exists).length} core + ${insp.notes.length} topic note(s)` })
+    }
+
+    // 9. Recall index
+    const rStats = recallStats(recallIndexPath(workspaceDir, dshHome))
+    checks.push({
+      name: 'recall',
+      level: 'ok',
+      summary: `${rStats.rows} passage(s)${rStats.tombstones > 0 ? ` · ${rStats.tombstones} tombstone(s)` : ''}`,
+    })
+  } else {
+    checks.push({ name: 'memory', level: 'warn', summary: `agent workspace not found (${workspaceDir})` })
+  }
+
+  // 10. Log directory size
+  if (existsSync(logsDir)) {
+    let bytes = 0
+    let count = 0
+    try {
+      for (const name of readdirSync(logsDir)) {
+        try {
+          const st = statSync(join(logsDir, name))
+          if (st.isFile()) { bytes += st.size; count++ }
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    const mb = Math.round((bytes / (1024 * 1024)) * 10) / 10
+    checks.push({
+      name: 'logs',
+      level: bytes > 25 * 1024 * 1024 ? 'warn' : 'ok',
+      summary: `${count} file(s), ${mb} MB${bytes > 25 * 1024 * 1024 ? ' — consider running rotate-logs.sh' : ''}`,
+    })
+  } else {
+    checks.push({ name: 'logs', level: 'ok', summary: 'no log files yet' })
+  }
+
+  const report: DoctorReport = {
+    checks,
+    ok: checks.filter((c) => c.level === 'ok').length,
+    warn: checks.filter((c) => c.level === 'warn').length,
+    fail: checks.filter((c) => c.level === 'fail').length,
+    fixed: checks.filter((c) => c.fixed !== undefined).length,
+  }
+
+  if (opts.json === true) {
+    io.out(JSON.stringify(report, null, 2))
+  } else {
+    const badge = (l: CheckLevel) => (l === 'ok' ? '✓' : l === 'warn' ? '⚠' : '✗')
+    for (const c of checks) {
+      io.out(`  ${badge(c.level)}  ${c.name.padEnd(12)} ${c.summary}`)
+    }
+    io.out(`\ndoctor: ${report.ok} ok · ${report.warn} warning(s) · ${report.fail} error(s)${report.fixed > 0 ? ` · ${report.fixed} fixed` : ''}`)
+  }
+
+  return { code: report.fail > 0 ? 1 : 0, report }
+}
+
+const LOG_FILES: Record<'gateway' | 'watch' | 'recall' | 'health', string[]> = {
+  gateway: ['gateway.log', 'deepbot.log', 'gateway.err.log'],
+  watch: ['watch.log', 'watch.err.log'],
+  recall: ['recall.log', 'recall.err.log'],
+  health: ['health.log', 'health.err.log'],
+}
+
+const ERROR_LINE_RE = /\b(error|err|fail|failed|fatal|exception|unhealthy|refused|crash|timeout|timed out)\b|✗|✕/i
+const MAX_TAIL_BYTES = 512 * 1024
+
+/** Read the tail of a log file safely (bounded to 512 KiB so multi-GB logs never OOM). */
+function readTail(path: string, maxBytes = MAX_TAIL_BYTES): string {
+  const st = lstatSync(path)
+  if (!st.isFile() || st.size === 0) return ''
+  const size = Math.min(st.size, maxBytes)
+  const start = st.size - size
+  const buf = Buffer.alloc(size)
+  const fd = openSync(path, 'r')
+  try {
+    const n = readSync(fd, buf, 0, size, start)
+    const text = buf.subarray(0, n).toString('utf8')
+    // If we started mid-line, drop the partial first line cleanly.
+    if (start > 0) {
+      const nl = text.indexOf('\n')
+      return nl === -1 ? text : text.slice(nl + 1)
+    }
+    return text
+  } finally {
+    closeSync(fd)
+  }
+}
+
+export function readGatewayLogs(
+  io: Pick<OpsIO, 'home' | 'out' | 'err'>,
+  opts: { source?: 'gateway' | 'watch' | 'recall' | 'health'; lines?: number; errorsOnly?: boolean } = {},
+): number {
+  const source = opts.source ?? 'gateway'
+  const limit = Math.max(1, Math.min(500, Math.floor(opts.lines ?? 60)))
+  const dshHome = join(io.home, '.dsh')
+  const logsDir = join(dshHome, 'logs')
+  const candidates = [
+    ...(source === 'gateway' ? [join(dshHome, 'slack-state', 'deepbot.log')] : []),
+    ...LOG_FILES[source].map((f) => join(logsDir, f)),
+  ]
+  const found = candidates.find((p) => {
+    try { return existsSync(p) && lstatSync(p).isFile() } catch { return false }
+  })
+  if (found === undefined) {
+    io.err(`no ${source} log found in ${logsDir}`)
+    return 1
+  }
+  try {
+    const raw = readTail(found)
+    let lines = raw.split(/\r?\n/)
+    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+    if (opts.errorsOnly === true) lines = lines.filter((l) => ERROR_LINE_RE.test(l))
+    const shown = lines.slice(-limit)
+    if (shown.length === 0) {
+      io.out(`(${opts.errorsOnly ? 'no matching error lines' : 'log is empty'} in ${found})`)
+      return 0
+    }
+    for (const line of shown) io.out(line)
+    return 0
+  } catch (e: any) {
+    io.err(`could not read ${found}: ${String(e?.message ?? e)}`)
+    return 1
+  }
+}

@@ -620,7 +620,7 @@ export function apply(ctx, config) {
         return titles.size < items.length
       })
     }
-    return items.map(({ key, ...item }) => ({ ...item, title: titles.get(item.sessionId) ?? '' }))
+    return items.map(({ key, ...item }) => ({ ...item, title: state.titles?.[key] ?? titles.get(item.sessionId) ?? '' }))
   }
 
   /**
@@ -2620,6 +2620,15 @@ export function apply(ctx, config) {
     cfg, log, sessionCwd, stateDir,
     workspaceFor: (key: string) => cwdFor(key),
     listConversations: (channel: string) => listConversations(channel),
+    renameConversation: (key: string, rawTitle: string) => {
+      const clean = rawTitle.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80)
+      if (clean === '') return 'could not rename: title must not be empty'
+      state.titles = { ...(state.titles ?? {}), [key]: clean }
+      state.touched[key] = Date.now()
+      saveStateNow()
+      log(`renamed ${key} to "${clean}"`)
+      return `renamed conversation to "${clean}"`
+    },
     conversationHistory: (channel: string, conversation: string) => conversationHistory(channel, conversation),
     inspectMemory: async (key: string, action?: 'compact') => {
       const home = await cwdFor(key)

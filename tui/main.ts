@@ -11,15 +11,17 @@
  * only the screen, so quitting loses nothing and `--resume` picks the conversation up again.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { constants } from 'node:os'
+import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { constants, tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { App } from './app.js'
 import { Connection, discover, lookup, tooLarge } from './client.js'
 import { bind, commandInfo, createCommands, harnessCli, parseArgs, resumeHint, route, usage, type Commands } from './cli.js'
 import type { ClientFrame } from './protocol.js'
 import { t } from './strings.js'
 import { fileFinder, gitBranch } from './files.js'
-import { appendHistory, historyFile, loadHistory } from './history.js'
+import { appendHistory, draftsFile, historyFile, loadDraft, loadHistory, saveDraft } from './history.js'
 import { loadTuiPrefs, prefsFile, saveTuiPrefs } from './prefs.js'
 import { processIO, restoreOnExit } from './render/terminal.js'
 import { gateway, processIO as gatewayIO } from '../service/gateway.js'
@@ -70,17 +72,40 @@ function main(): void {
   let commands: Commands | null = null
   const findFiles = fileFinder()
   const history = historyFile(process.env)
+  const drafts = draftsFile(process.env)
   const prefsPath = prefsFile(process.env)
   const initialPrefs = loadTuiPrefs(prefsPath, process.env)
   const app = new App({
     version: ownVersion(),
     initialTheme: initialPrefs.theme,
     initialCompact: initialPrefs.compact,
+    initialBell: initialPrefs.bell,
     onPrefsChange: (next) => saveTuiPrefs(prefsPath, next),
     intercept: (text) => commands?.intercept(text) ?? false,
-    commands: commandInfo,
+    commands: () => commandInfo(app.status.workspace),
     files: (query) => findFiles(app.status.workspace, query),
     remember: (text) => appendHistory(history, text),
+    loadDraft: (session) => loadDraft(drafts, session),
+    saveDraft: (session, text) => saveDraft(drafts, session, text),
+    openEditor: (initial) => {
+      const cmdRaw = (process.env.VISUAL || process.env.EDITOR || (process.platform === 'win32' ? 'notepad' : 'vi')).trim()
+      const parts = cmdRaw.split(/\s+/).filter(Boolean)
+      if (parts.length === 0) return null
+      const tmp = join(tmpdir(), `dsh-prompt-${process.pid}-${randomUUID().slice(0, 8)}.md`)
+      try {
+        writeFileSync(tmp, initial, { mode: 0o600 })
+        app.terminal.restore()
+        const run = spawnSync(parts[0], [...parts.slice(1), tmp], { stdio: 'inherit' })
+        app.terminal.start()
+        if (run.error || (run.status !== null && run.status !== 0)) return null
+        return readFileSync(tmp, 'utf8').replace(/\r\n?/g, '\n').replace(/\n$/, '')
+      } catch {
+        app.terminal.start()
+        return null
+      } finally {
+        try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
+      }
+    },
     stepEffort: () => commands?.stepEffort(),
     branchOf: gitBranch,
     // ctrl+z: stopped as a shell stops a job, and drawn again when it continues. The whole process group, as vim

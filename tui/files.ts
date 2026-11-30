@@ -6,6 +6,7 @@
  * and VCS folders, and not through links; the listing is kept for a few seconds so typing stays
  * fast. It is synchronous, which the budget is there to make tolerable.
  */
+import { spawnSync } from 'node:child_process'
 import { closeSync, constants, fstatSync, openSync, readdirSync, readSync, type Dirent } from 'node:fs'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 
@@ -109,4 +110,28 @@ export function gitBranch(dir: string): string | null {
   if (ref !== null) return ref[1] === '.invalid' ? null : ref[1]
   const hash = /^([0-9a-f]{7,64})$/.exec(first)
   return hash === null ? null : hash[1].slice(0, 7)
+}
+
+/**
+ * Read the workspace's unstaged (`@diff`) or staged (`@staged`) git diff, bounded to `maxChars`.
+ * Returns null outside a git repo, when the diff is empty, or if `git` fails/times out.
+ */
+export function readGitDiff(
+  workspace: string,
+  staged: boolean,
+  maxChars = 16_000,
+): { diff: string; lines: number; truncated: boolean } | null {
+  if (!workspace || gitBranch(workspace) === null) return null
+  const run = spawnSync('git', ['diff', '--no-color', ...(staged ? ['--cached'] : []), '--stat', '-p'], {
+    cwd: workspace,
+    encoding: 'utf8',
+    timeout: 2_000,
+    maxBuffer: 2 * 1024 * 1024,
+  })
+  if (run.status !== 0 || typeof run.stdout !== 'string') return null
+  const raw = run.stdout.trimEnd()
+  if (raw === '') return null
+  const truncated = raw.length > maxChars
+  const diff = truncated ? `${raw.slice(0, maxChars)}\n… (truncated)` : raw
+  return { diff, lines: raw.split('\n').length, truncated }
 }

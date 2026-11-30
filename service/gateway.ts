@@ -36,10 +36,11 @@ import {
   scalar, storeEntries, storeRefs, TOKEN_SHAPED, whereIs, writeProfile, type DeepbotLists, type ListField, type ListKey, type Where,
 } from './profile-yaml.js'
 import { createServiceController } from './os-service.js'
+import { readGatewayLogs, runDoctor } from './ops.js'
 
 export { envSet, envValue, mergeIds, parseIds, readProfile, storeRefs, writeProfile, type DeepbotLists }
 
-export const GATEWAY_COMMANDS = new Set(['setup', 'remove', 'start', 'stop', 'restart', 'status', 'manifest', 'mcp'])
+export const GATEWAY_COMMANDS = new Set(['setup', 'remove', 'start', 'stop', 'restart', 'status', 'manifest', 'mcp', 'doctor', 'logs'])
 const GATEWAY_LABEL = 'ai.deepbot.gateway'
 const HEALTH_LABEL = 'ai.deepbot.health'
 const PLUTIL = '/usr/bin/plutil'
@@ -372,6 +373,8 @@ async function discordApp(fetch: Fetch, token: string): Promise<DiscordApp> {
 
 interface Options {
   positional: string[]; profile?: string; channels?: string; users?: string; verify: boolean; restart: boolean; json: boolean; help: boolean; drain?: string; add: boolean
+  /** doctor / logs flags */
+  fix: boolean; errors: boolean; lines?: string; watch: boolean; recall: boolean; health: boolean
   /** mcp add: the server's command line (after --), its environment, a URL instead, and the tools asked for. */
   command: string[] | null; env: string[]; url?: string; bearer?: string; ask: string[]; noAsk: boolean
 }
@@ -381,12 +384,14 @@ const ALLOWED: Record<string, string[]> = {
   remove: ['--profile', '--no-restart'],
   start: [], stop: [], restart: ['--drain'],
   status: ['--profile', '--json'],
+  doctor: ['--profile', '--fix', '--json'],
+  logs: ['--errors', '--watch', '--recall', '--health', '-n', '--lines'],
   manifest: [],
   mcp: ['--profile', '--no-restart', '--env', '--url', '--bearer', '--ask', '--no-ask'],
 }
 
 function parseOptions(command: string, argv: string[]): Options | { error: string } {
-  const o: Options = { positional: [], verify: true, restart: true, json: false, help: false, add: false, command: null, env: [], ask: [], noAsk: false }
+  const o: Options = { positional: [], verify: true, restart: true, json: false, help: false, add: false, fix: false, errors: false, watch: false, recall: false, health: false, command: null, env: [], ask: [], noAsk: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     // What follows -- is the server's own command line, its flags included.
@@ -399,10 +404,16 @@ function parseOptions(command: string, argv: string[]): Options | { error: strin
     else if (a === '--json') o.json = true
     else if (a === '--no-ask') o.noAsk = true
     else if (a === '--add') o.add = true
+    else if (a === '--fix') o.fix = true
+    else if (a === '--errors') o.errors = true
+    else if (a === '--watch') o.watch = true
+    else if (a === '--recall') o.recall = true
+    else if (a === '--health') o.health = true
     else {
       const value = argv[i + 1]
       if (value === undefined || value.startsWith('--')) return { error: `${a} needs a value` }
       if (a === '--env' || a === '--ask') o[a.slice(2) as 'env' | 'ask'].push(value)
+      else if (a === '-n' || a === '--lines') o.lines = value
       else o[a.slice(2) as 'profile' | 'channels' | 'users' | 'url' | 'bearer' | 'drain'] = value
       i++
     }
@@ -417,6 +428,8 @@ const GATEWAY_USAGE = `dsh gateway — connect the bot to a messenger, and run i
   dsh gateway remove <slack|telegram|discord|local> [--profile <name>] [--no-restart]
   dsh gateway start | stop | restart
   dsh gateway status [--json] [--profile <name>]
+  dsh gateway doctor [--fix] [--json] [--profile <name>]
+  dsh gateway logs [--errors] [--watch|--recall|--health] [-n <lines>]
   dsh gateway manifest slack
   dsh gateway mcp add <name> [--env NAME[=value]]... [--ask <tool>]... [--no-ask] [--profile <name>] [--no-restart] -- <command> [args...]
   dsh gateway mcp add <name> --url <url> [--bearer NAME] [--ask <tool>]... [--no-ask] [--profile <name>] [--no-restart]
@@ -1011,6 +1024,13 @@ export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
     case 'setup': return setup(io, p, o)
     case 'remove': return remove(io, p, o)
     case 'status': return status(io, p, o)
+    case 'doctor': return runDoctor(io, { fix: o.fix, json: o.json, profile: o.profile }).code
+    case 'logs': {
+      const source = o.watch ? 'watch' : o.recall ? 'recall' : o.health ? 'health' : 'gateway'
+      const lines = o.lines !== undefined ? Number(o.lines) : 60
+      if (!Number.isFinite(lines) || lines < 1) { io.err('logs: -n/--lines must be a positive number'); return 2 }
+      return readGatewayLogs(io, { source, lines, errorsOnly: o.errors })
+    }
     case 'mcp': return mcp(io, p, o)
     case 'stop': return stop(io, p)
   }

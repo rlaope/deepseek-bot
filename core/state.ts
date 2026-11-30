@@ -58,6 +58,8 @@ export interface AdapterState {
   platformOf?: Record<string, string>
   /** Timestamp of the newest watch alert folded into each conversation's history delta. */
   watchAlertSeen?: Record<string, number>
+  /** User-assigned conversation titles (`/rename`), keyed by conversation key. */
+  titles?: Record<string, string>
   usage: ReturnType<typeof emptyUsageStore>
   inflight?: Record<string, any>
   restartLost?: Record<string, any>
@@ -140,6 +142,7 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
     if (state.muted) delete state.muted[key]
     if (state.touched) delete state.touched[key]
     if (state.watchAlertSeen) delete state.watchAlertSeen[key]
+    if (state.titles) delete state.titles[key]
     delete conversations[key]
     droppedChannels.add(key.split(':')[0])
     dropped++

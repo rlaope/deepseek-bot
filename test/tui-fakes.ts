@@ -9,10 +9,11 @@ import { graphemes, graphemeWidth } from '../dist/tui/render/width.js'
 export function emulator(cols, rows, widthOf = graphemeWidth) {
   const grid: Array<{ ch: string; style: string; link?: string }> = Array.from({ length: cols * rows }, () => ({ ch: ' ', style: '' }))
   let x = 0, y = 0, pen = '', link = ''
-  const state = { cursorVisible: true, cursor: { x: 0, y: 0 }, altScreen: false, mouse: false }
+  const state = { cursorVisible: true, cursor: { x: 0, y: 0 }, altScreen: false, mouse: false, title: '', bells: 0 }
   function apply(data) {
     let i = 0
     while (i < data.length) {
+      if (data[i] === '\x07') { state.bells++; i++; continue }
       if (data[i] === '\x1b') {
         if (data[i + 1] === '[') {
           const m = /^\x1b\[([?\d;]*)([A-Za-z])/.exec(data.slice(i))
@@ -33,13 +34,18 @@ export function emulator(cols, rows, widthOf = graphemeWidth) {
           const payload = data.slice(i + 2, end)
           // OSC 8: the hyperlink the following cells belong to ('' closes it).
           if (payload.startsWith('8;')) link = payload.slice(payload.indexOf(';', 2) + 1)
+          // OSC 0 / 2: terminal window/tab title.
+          else if (payload.startsWith('0;') || payload.startsWith('2;')) state.title = payload.slice(2)
           i = end + 1
           continue
         }
         throw new Error(`unexpected ESC at ${i}`)
       }
-      let end = data.indexOf('\x1b', i)
-      if (end === -1) end = data.length
+      let end = data.length
+      const nextEsc = data.indexOf('\x1b', i)
+      const nextBel = data.indexOf('\x07', i)
+      if (nextEsc !== -1 && nextEsc < end) end = nextEsc
+      if (nextBel !== -1 && nextBel < end) end = nextBel
       for (const g of graphemes(data.slice(i, end))) {
         const w = widthOf(g)
         if (x < cols && y < rows) {
