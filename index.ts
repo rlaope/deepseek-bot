@@ -59,6 +59,7 @@ import { createCompositeTransport } from './transports/composite.js'
 import { safeFileName } from './transports/attachments.js'
 import { classifyAnswer, MARKS_MODES, NOT_ADDRESSED, OWN_MARKER, REACTIONS, saysNothing } from './shared/markers.js'
 import { atomicWriteFileSync, createStateStore } from './core/state.js'
+import { forgetMemory, inspectMemory, pruneExpiredNotes } from './core/memory.js'
 import {
   allowlistHost, CREDENTIAL_FILES, evaluateAskTool, evaluateDestructiveCommand, evaluateEnvFileWrite,
   evaluateFetch, evaluateReadScope, readRootsFor,
@@ -164,6 +165,9 @@ const DEFAULTS = {
   // A whole message that asks what this has cost so far. Answered from the durable totals,
   // so it does not start a turn and does not depend on the model.
   usageWords: defaultWords('usage'),
+  forgetWords: defaultWords('forget'),
+  /** Optional retention window in days for dated facts in USER.md / MEMORY.md / memory/*.md (0 = keep forever). */
+  memoryRetentionDays: 0,
   // A progress edit is a message edit against a rate-limited API, so the message
   // says roughly what is happening, not every step of it.
   progressUpdateMs: 2500,
@@ -1182,6 +1186,20 @@ export function apply(ctx, config) {
         .catch((e) => log(`inflight ${key}: notice failed: ${String((e as Error)?.message ?? e)}`))
       log(`inflight ${key}: told the conversation its turn was lost in a restart`)
       forget(key)
+    }
+    // Report background jobs that were running when the previous process exited.
+    type LostJob = { key: string; target: { channel: string; threadTs: string | null }; labels: string[]; since: number }
+    const lostJobs = (Object.entries(state.restartLostJobs ?? {}) as Array<[string, LostJob]>)
+      .filter(([, rec]) => up({ channel: rec.target.channel, threadTs: rec.target.threadTs }))
+    for (const [sid, rec] of lostJobs) {
+      delete state.restartLostJobs![sid]
+      saveStateNow()
+      if (Date.now() - Number(rec.since ?? 0) > 24 * 3600_000) continue
+      if (state.muted?.[rec.key] !== undefined) continue
+      const labels = Array.isArray(rec.labels) && rec.labels.length > 0 ? rec.labels.join(', ') : sid
+      await transport.post(rec.target, say.backgroundRestartLost(labels))
+        .catch((e) => log(`restartLostJobs ${sid}: notice failed: ${String((e as Error)?.message ?? e)}`))
+      log(`restartLostJobs ${sid}: told ${rec.key} its background job was stopped by restart`)
     }
   }
   /** Lost turns whose notice is going out now, so a second run of the recovery does not send it again. */
@@ -2403,6 +2421,10 @@ export function apply(ctx, config) {
     // Its woken turns take the conversation's route as it is then, not the one the agent was made on.
     followConversationRoute(handle.agent)
     keptAgents.set(sessionId, { handle, scope, key, timer: setTimeout(() => expireKept(sessionId), Math.max(0, until - Date.now())) })
+    if (jobs.length > 0 && key !== null) {
+      state.backgroundJobs = { ...(state.backgroundJobs ?? {}), [sessionId]: { key, target: targetFromKey(key), labels: jobs.map((j) => j.label || j.id), since: Date.now() } }
+      saveStateNow()
+    }
     log(`session ${sessionId}: owns ${jobs.length} background job(s)${jobs.length === 0 ? ', and was woken' : ''} — its agent is kept until they finish`)
     if (jobs.length === 0) void releaseWhenDone(sessionId)
     return true
@@ -2441,25 +2463,36 @@ export function apply(ctx, config) {
     const kept = keptAgents.get(sessionId)
     if (kept === undefined) return
     keptAgents.delete(sessionId)
+    wokenTurns.delete(sessionId)
+    if (state.backgroundJobs?.[sessionId] !== undefined) { delete state.backgroundJobs[sessionId]; saveStateNow() }
     clearTimeout(kept.timer)
     await releaseHandle(kept)
   }
-  /**
-   * A kept agent's job settled or went: once it owns none still running, and the turn the harness woke it for has
-   * answered, it is released. The wake comes after this listener, in the same dispatch (dsh-tool-jobs' subscription
-   * is scoped, this one is not), so the wait for the agent starts after it.
-   */
   async function releaseWhenDone(sessionId: string): Promise<void> {
     await Promise.resolve()
     const kept = keptAgents.get(sessionId)
     if (kept === undefined) return
-    // A job still running keeps it, until its deadline: past it, the deadline's timer is spent (it handed over here).
     const keptFor = () => { if (Date.now() >= (keptUntil.get(kept.handle.agent) ?? Infinity)) expireKept(sessionId) }
     if (liveJobs(sessionId).length > 0) { keptFor(); return }
-    // For as long as a turn may run: one that never ends (a question nobody answers) is released all the same.
     let limit: ReturnType<typeof setTimeout> | undefined
-    try { await Promise.race([kept.handle.agent.whenIdle(), new Promise<void>((resolve) => { limit = setTimeout(resolve, cfg.runTimeoutMs) })]) } catch { /* released all the same */ } finally { clearTimeout(limit) }
-    // A turn of the conversation took it meanwhile, or the woken turn started another job.
+    wokenTurns.add(sessionId)
+    writeHealth()
+    try {
+      await Promise.race([kept.handle.agent.whenIdle(), new Promise<void>((resolve) => { limit = setTimeout(resolve, cfg.runTimeoutMs) })])
+    } catch { /* released all the same */ } finally {
+      clearTimeout(limit)
+      wokenTurns.delete(sessionId)
+      writeHealth()
+    }
+    // Record cumulative usage produced by the woken turn before releasing the agent.
+    try {
+      const projections = ctx.get('sessionProjections') as SessionProjectionsService | undefined
+      const usage = projections?.snapshot?.(kept.handle.agent.session)?.values?.tokenUsage
+      if (usage && kept.key !== null) {
+        usageTracker.record(kept.key, sessionId, usage)
+        saveState()
+      }
+    } catch { /* best effort */ }
     if (keptAgents.get(sessionId) !== kept) return
     if (liveJobs(sessionId).length > 0) { keptFor(); return }
     log(`session ${sessionId}: its background jobs finished — its agent is released`)
@@ -2597,7 +2630,11 @@ export function apply(ctx, config) {
     validTenant: (name: string) => isTenantName(name),
     // Whether the conversation has a turn running or a message waiting, for a terminal that (re)connects.
     // Counted only where turns send typing: with no indicator, a count would be a spinner nothing stops.
-    busy: (key: string) => cfg.workingIndicator !== true ? 0 : [...liveOrigins.values()].filter((o) => keyOf(o) === key).length + (waiting.get(key)?.size ?? 0),
+    busy: (key: string) => cfg.workingIndicator !== true
+      ? 0
+      : [...liveOrigins.values()].filter((o) => keyOf(o) === key).length
+        + [...wokenTurns].filter((sid) => keptAgents.get(sid)?.key === key).length
+        + (waiting.get(key)?.size ?? 0),
     services: { get: (name: string) => ctx.get(name), on: (name: string, listener: (...args: any[]) => unknown) => (typeof ctx.on === 'function' ? ctx.on(name, listener) : undefined) },
     // A conversation's root session, from its first turn on (state.sessions is written when a turn ends).
     sessionFor: (key: string) => state.sessions[key] ?? [...liveOrigins].find(([, o]) => keyOf(o) === key)?.[0] ?? null,
@@ -2875,6 +2912,31 @@ export function apply(ctx, config) {
       log(`usage requested in ${key}`)
       await transport.post({ channel, threadTs }, usageTracker.summary(key, say))
       return
+    }
+
+    // Forget command: remove matching lines from mutable notes and tombstone matching recall passages.
+    if (!quiet && Array.isArray(cfg.forgetWords) && cfg.forgetWords.length > 0) {
+      const trimmed = prompt.trim()
+      const matchedForget = (cfg.forgetWords as string[])
+        .slice()
+        .sort((a, b) => b.length - a.length)
+        .find((w) => {
+          const lower = trimmed.toLowerCase()
+          const wl = w.toLowerCase()
+          return lower === wl || lower.startsWith(`${wl} `) || lower.startsWith(`${wl}:`)
+        })
+      if (matchedForget !== undefined) {
+        const query = trimmed.slice(matchedForget.length).replace(/^[\s:]+/, '').trim()
+        if (query.length < 2) {
+          await transport.post({ channel, threadTs }, say.nothingToForget)
+          return
+        }
+        const home = await cwdFor(key)
+        const outcome = forgetMemory(home, recallIndexPath(home), query, { channel, userFile: cfg.userFile, factsFile: cfg.factsFile })
+        log(`forget in ${key}: query=${JSON.stringify(query)} removed=${outcome.linesRemoved} files=${outcome.filesTouched.join(',') || 'none'} recallMasked=${outcome.recallMasked}`)
+        await transport.post({ channel, threadTs }, say.forgotSummary(outcome.linesRemoved, outcome.recallMasked))
+        return
+      }
     }
 
     // A stop request is not a turn. Answer it directly, and only if something is
@@ -3719,6 +3781,10 @@ export function apply(ctx, config) {
     const me = await transport.identity()
 
     const cwd = await sessionCwd()
+    if (Number(cfg.memoryRetentionDays) > 0) {
+      const pruned = pruneExpiredNotes(cwd, Number(cfg.memoryRetentionDays), { userFile: cfg.userFile, factsFile: cfg.factsFile })
+      if (pruned.linesRemoved > 0) log(`memory retention: pruned ${pruned.linesRemoved} expired line(s) from ${pruned.filesTouched.join(', ')}`)
+    }
     workingName = personaName(cwd) ?? me.name ?? ''
     log(`starting — bot=@${me.name} team=${me.team ?? '-'} channels=${targetChannels.join(',')} mode=${cfg.replyMode}`)
     log(`session cwd=${cwd}  state=${stateDir}  mapped sessions=${Object.keys(state.sessions).length}`)

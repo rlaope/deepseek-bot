@@ -16,9 +16,83 @@
  * cache safety — a per-turn block there would invalidate the cache on every turn.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+
+/** Sibling tombstone ledger where forgotten queries/phrases are recorded so recall skips matching rows. */
+export function recallTombstonePath(indexPath: string): string {
+  return join(dirname(indexPath), 'recall-forgotten.jsonl')
+}
+
+interface Tombstone { query: string; channel?: string | null }
+const rowCache = new Map<string, { mtimeMs: number; size: number; rows: RecallRow[] }>()
+const tombstoneCache = new Map<string, { mtimeMs: number; size: number; items: Tombstone[] }>()
+
+/** Clear the in-memory recall caches (useful for tests or forced reloads). */
+export function clearRecallCache(): void {
+  rowCache.clear()
+  tombstoneCache.clear()
+}
+
+function loadRowsCached(indexPath: string): RecallRow[] {
+  if (!existsSync(indexPath)) { rowCache.delete(indexPath); return [] }
+  const st = statSync(indexPath)
+  const hit = rowCache.get(indexPath)
+  if (hit !== undefined && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.rows
+  const rows: RecallRow[] = []
+  for (const line of readFileSync(indexPath, 'utf8').split('\n')) {
+    if (line.trim() === '') continue
+    try {
+      const row = JSON.parse(line) as RecallRow
+      if (typeof row.text === 'string' && row.text.trim() !== '') rows.push(row)
+    } catch { /* one unreadable line is not a reason to lose the rest */ }
+  }
+  if (rowCache.size > 32) rowCache.clear()
+  rowCache.set(indexPath, { mtimeMs: st.mtimeMs, size: st.size, rows })
+  return rows
+}
+
+function loadTombstonesCached(indexPath: string): Tombstone[] {
+  const path = recallTombstonePath(indexPath)
+  if (!existsSync(path)) { tombstoneCache.delete(path); return [] }
+  const st = statSync(path)
+  const hit = tombstoneCache.get(path)
+  if (hit !== undefined && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.items
+  const items: Tombstone[] = []
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    if (line.trim() === '') continue
+    try {
+      const entry = JSON.parse(line)
+      if (typeof entry?.query === 'string' && entry.query.trim().length >= 2) {
+        items.push({ query: entry.query.trim().toLowerCase(), channel: entry.channel ?? null })
+      }
+    } catch { /* skip broken tombstone line */ }
+  }
+  if (tombstoneCache.size > 32) tombstoneCache.clear()
+  tombstoneCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, items })
+  return items
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/**
+ * Language-aware trigger matching:
+ *   - Pure ASCII triggers match on ASCII word boundaries so "against" does not trigger "again".
+ *   - Korean "전에" avoids false positives on "<noun> 전에" (e.g. "배포 전에") unless it starts the
+ *     utterance or follows a past-deictic prefix ("그 전에", "예전에", "며칠 전에", "얼마 전에", "조금 전에").
+ */
+function matchesTrigger(lower: string, trigger: string): boolean {
+  const t = trigger.toLowerCase()
+  if (/^[a-z0-9_-]+$/.test(t)) {
+    return new RegExp(`(?<![a-z0-9])${escapeRe(t)}(?![a-z0-9])`, 'i').test(lower)
+  }
+  if (t === '전에') {
+    return /(?:^|[\s,.!?])(?:그\s*|이\s*|저\s*|예|며칠\s*|몇\s*일\s*|얼마\s*|조금\s*|아까\s*|한참\s*|오래\s*)?전에(?=$|[\s,.!?가-힣])/u.test(lower)
+      && !/[가-힣]+\s+전에/u.test(lower.replace(/(?:그|이|저|며칠|몇\s*일|얼마|조금|아까|한참|오래)\s+전에/gu, ''))
+  }
+  return lower.includes(t)
+}
 
 /**
  * Where a home's recall index lives: under the harness's home, outside the agent's. In the agent's
@@ -114,27 +188,21 @@ export function createRecallContext(options: RecallOptions) {
   const triggers = options.triggerWords ?? DEFAULT_TRIGGER_WORDS
 
   function load(): RecallRow[] {
-    if (!existsSync(options.indexPath)) return []
-    const rows: RecallRow[] = []
-    for (const line of readFileSync(options.indexPath, 'utf8').split('\n')) {
-      if (line.trim() === '') continue
-      try {
-        const row = JSON.parse(line) as RecallRow
-        if (typeof row.text === 'string' && row.text.trim() !== '') rows.push(row)
-      } catch { /* one unreadable line is not a reason to lose the rest */ }
-    }
-    return rows
+    return loadRowsCached(options.indexPath)
   }
 
-  /** The rows this conversation may recall: its channel's, not its own session's. */
+  /** The rows this conversation may recall: its channel's, not its own session's, and not forgotten. */
   function candidates(): RecallRow[] {
     const channel = options.channel ?? null
     const own = options.sessionId ?? null
+    const tombstones = loadTombstonesCached(options.indexPath)
+      .filter((t) => t.channel === null || channel === null || t.channel === channel)
     return load()
       .filter((row) => channel === null
         // The adapter's mapping first: a row's own channel was read from text, the mapping was not.
         || ((row.sessionId !== undefined ? options.sessionChannel?.(row.sessionId) : null) ?? row.channel ?? null) === channel)
       .filter((row) => own === null || row.sessionId !== own)
+      .filter((row) => tombstones.length === 0 || !tombstones.some((t) => String(row.text ?? '').toLowerCase().includes(t.query)))
   }
 
   function format(ts: unknown): string {
@@ -149,7 +217,34 @@ export function createRecallContext(options: RecallOptions) {
     triggered(prompt: string): boolean {
       if (triggers.length === 0) return true
       const lower = prompt.toLowerCase()
-      return triggers.some((word) => lower.includes(word.toLowerCase()))
+      return triggers.some((word) => matchesTrigger(lower, word))
+    },
+
+    /** Direct ranked search over this conversation's recall candidates (used by TUI `/recall`). */
+    search(query: string, limit = 8): Array<{ ts: string; role: string; text: string; score: number }> {
+      try {
+        const terms = [...new Set(words(query).map(stem))]
+        if (terms.length === 0) return []
+        const rows = candidates()
+        if (rows.length === 0) return []
+        const texts = rows.map((row) => String(row.text).toLowerCase())
+        const df = new Map(terms.map((w) => [w, texts.reduce((n, text) => n + (text.includes(w) ? 1 : 0), 0)]))
+        const idf = (w: string) => Math.log(1 + rows.length / Math.max(1, df.get(w) ?? 0))
+        return rows
+          .map((row, i) => {
+            const matched = terms.filter((w) => texts[i].includes(w))
+            return { row, score: matched.reduce((n, w) => n + idf(w), 0) }
+          })
+          .filter((hit) => hit.score > 0)
+          .sort((a, b) => b.score - a.score || Number(b.row.ts ?? 0) - Number(a.row.ts ?? 0))
+          .slice(0, Math.max(1, limit))
+          .map(({ row, score }) => ({
+            ts: format(row.ts).trim(),
+            role: String(row.role ?? 'unknown'),
+            text: String(row.text).replace(/\s+/g, ' ').trim().slice(0, 240),
+            score: Math.round(score * 100) / 100,
+          }))
+      } catch { return [] }
     },
 
     /** Whether there is anything this conversation could recall: asking the model for related words is not free. */
