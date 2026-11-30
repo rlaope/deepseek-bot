@@ -11,7 +11,8 @@
  */
 import './dist-fresh.ts'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -99,16 +100,28 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   check('/attach sends message with inline PNG attachment',
     sentBackend.length === 1 && sentBackend[0].text === 'describe this' && sentBackend[0].attachments?.length === 1 && sentBackend[0].attachments[0].mediaType === 'image/png')
 
-  // Test Ctrl+F transcript find
+  // Test Ctrl+F transcript find (and verify '?' types into find query instead of opening shortcuts)
   term.type('\x06') // Ctrl+F
   term.type('alpha-needle')
   term.type('\r')
   clock.advance(50)
   const screenAfterFind = term.screen.text()
   check('Ctrl+F transcript find shows match count in hint bar', /\(find\) alpha-needle · 1\/1/.test(screenAfterFind), screenAfterFind.split('\n').slice(-2).join(' | '))
+  term.type('?')
+  clock.advance(50)
+  check('typing ? during Ctrl+F appends to query instead of opening shortcuts', /\(find\) alpha-needle\?/.test(term.screen.text()))
   term.type('\x1b') // Esc closes find
   const exported = exportTranscriptMarkdown(app.exportMarkdown(), ws, 'conv-1', '')
   check('exportTranscriptMarkdown creates default filename when empty', !('error' in exported) && existsSync(exported.path))
+  const quotedExport = exportTranscriptMarkdown(app.exportMarkdown(), ws, 'conv-1', '"quoted-out.md"')
+  check('exportTranscriptMarkdown strips matching quotes', !('error' in quotedExport) && existsSync(join(ws, 'quoted-out.md')))
+  if (process.platform !== 'win32') {
+    const outsideTarget = join(dir, 'outside-export.md')
+    writeFileSync(outsideTarget, 'untouched')
+    symlinkSync(outsideTarget, join(ws, 'evil-export.md'))
+    const symRes = exportTranscriptMarkdown('pwned', ws, 'conv-1', 'evil-export.md')
+    check('exportTranscriptMarkdown refuses workspace symlink overwrite', 'error' in symRes && readFileSync(outsideTarget, 'utf8') === 'untouched')
+  }
   app.stop(0)
 }
 
@@ -135,9 +148,12 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     onMessage: (m) => inbound.push(m),
     onStatus: () => {},
   })
+  const listenSocket = process.platform === 'win32'
+    ? JSON.parse(readFileSync(join(process.env.DSH_HOME!, 'run', 'deepbot-tui', 'p4test.json'), 'utf8')).socket
+    : sock
   const received: any[] = []
   const conn = new Connection({
-    socketPath: sock,
+    socketPath: listenSocket,
     onFrame: (f) => received.push(f),
     onState: () => {},
   })
@@ -157,8 +173,11 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   check('local transport delivers message with inline image attachment', inbound.length === 1 && inbound[0].files.length === 1)
   if (inbound.length === 1) {
     const manifest = await transport.fetchAttachments(inbound[0], 'p4')
-    check('local transport fetchAttachments writes image and returns vision bytes',
-      manifest.text.includes('pic.png') && (manifest.images?.length ?? 0) === 1 && manifest.images![0].mediaType === 'image/png',
+    check('local transport fetchAttachments writes image inside workspace cwd and returns vision bytes',
+      manifest.text.includes('pic.png')
+        && existsSync(join(ws, 'attachments', 'p4-pic.png'))
+        && (manifest.images?.length ?? 0) === 1
+        && manifest.images![0].mediaType === 'image/png',
       `${manifest.images?.length ?? 0} images`)
   }
   conn.close()
@@ -202,9 +221,26 @@ if (process.platform !== 'win32') {
   check('confined-runner bwrap backend emits ro-bind root, workspace bind, and deny-read mask',
     out.includes('--ro-bind') && out.includes(ws) && out.includes(secretFile),
     out.split('\n').slice(0, 8).join(' '))
+
+  // bwrap must fail closed if commandNetwork file exists for the agent home.
+  const netDir = join(dir, 'dsh-net')
+  const netKey = createHash('sha256').update(realpathSync(ws)).digest('hex').slice(0, 16)
+  mkdirSync(join(netDir, 'deepbot', 'command-network'), { recursive: true })
+  writeFileSync(join(netDir, 'deepbot', 'command-network', `${netKey}.json`), JSON.stringify({ port: 9999, pid: process.pid }))
+  let failedClosed = false
+  try {
+    execFileSync('/bin/bash', [RUNNER, '--print-profile', '--ro-bind', '/', '/', '--bind', ws, ws, '--', 'echo', 'ok'], {
+      encoding: 'utf8',
+      env: { ...process.env, DEEPBOT_SANDBOX_BACKEND: 'bwrap', DEEPBOT_HOME: ws, DSH_HOME: netDir },
+      stdio: 'pipe',
+    })
+  } catch (e: any) {
+    failedClosed = /commandNetwork/i.test(String(e.stderr ?? ''))
+  }
+  check('confined-runner bwrap fails closed when commandNetwork proxy file exists', failedClosed)
 }
 
-// 5. dsh gateway setup --add and restart --drain.
+// 5. dsh gateway setup --add, restart --drain (macOS launchd), and Linux systemd dispatch.
 {
   const gHome = join(dir, 'gw-home')
   const dsh = join(gHome, '.dsh')
@@ -223,7 +259,7 @@ if (process.platform !== 'win32') {
   const out: string[] = []
   const err: string[] = []
   const io: GatewayIO = {
-    home: gHome, uid: 501,
+    home: gHome, uid: 501, platform: 'darwin',
     env: { DISCORD_BOT_TOKEN: 'aaa.bbb.ccc' },
     run: (_cmd, args) => {
       if (args[0] === 'print') return { status: 0, stdout: 'gui/501/ai.deepbot.gateway = {\n\tpid = 100\n}', stderr: '' }
@@ -254,6 +290,28 @@ if (process.platform !== 'win32') {
   check('dsh gateway restart --drain waits for activeTurns to reach 0 before kickstart',
     drainCode === 0 && out.some((l) => /draining 1 active turn/.test(l)) && out.some((l) => /all active turns finished/.test(l)),
     out.join(' | '))
+
+  // Linux systemd dispatch via service/os-service.ts inside gateway.ts
+  const sysCalls: string[][] = []
+  const linuxUnit = join(gHome, '.config', 'systemd', 'user', 'deepbot-gateway.service')
+  mkdirSync(join(gHome, '.config', 'systemd', 'user'), { recursive: true })
+  writeFileSync(linuxUnit, '[Unit]\n')
+  const linuxCode = await gateway(['restart'], {
+    ...io,
+    platform: 'linux',
+    run: (cmd, args) => {
+      sysCalls.push([cmd, ...args])
+      if (args.includes('show')) return { status: 0, stdout: 'ActiveState=active\nMainPID=200\n', stderr: '' }
+      if (args.includes('restart')) {
+        now += 1000
+        writeFileSync(healthPath, JSON.stringify({ pid: 201, startedAt: now, connected: true, activeTurns: 0, updatedAt: now }))
+      }
+      return { status: 0, stdout: '', stderr: '' }
+    },
+  })
+  check('dsh gateway restart dispatches systemctl --user on Linux',
+    linuxCode === 0 && sysCalls.some((c) => c[0] === 'systemctl' && c.includes('restart') && c.includes('deepbot-gateway.service')),
+    JSON.stringify(sysCalls))
 }
 
 if (prevDshHome === undefined) delete process.env.DSH_HOME

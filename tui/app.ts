@@ -251,7 +251,7 @@ export class App {
   /** The keys on show (? on an empty box), in the input box's place. */
   private shortcuts = false
   /** In-transcript incremental find state (Ctrl+F). */
-  private find: { query: string; matches: number[]; index: number } | null = null
+  private find: { query: string; matches: number[]; index: number; cols: number; paneSize: number } | null = null
   /** Messages sent while a turn runs: shown above the input until their turn starts. */
   private pending: Array<{ text: string; id: string }> = []
   /** For the ids of the messages this terminal sends: unique among the terminals on a conversation. */
@@ -684,6 +684,7 @@ export class App {
     // The keys now belong to the question: a history search gives back what was typed (its match
     // must never be sent as the answer), and a completion list closes.
     if (this.search !== null) { this.editor.set(this.search.original); this.search = null }
+    this.find = null
     this.completion = null
     this.picker = null   // the turn's question comes first; the /command can be run again
     this.shortcuts = false
@@ -706,6 +707,7 @@ export class App {
   openPicker(spec: PickerSpec): void {
     if (this.question !== null) return
     if (this.search !== null) { this.editor.set(this.search.original); this.search = null }
+    this.find = null
     this.completion = null
     this.focus = 'editor'
     this.shortcuts = false
@@ -763,6 +765,7 @@ export class App {
     this.turnBlock = null
     this.mark = null
     this.picker = null
+    this.find = null
     this.gapped = true
     // (/clear keeps `posted`: an edit of a message posted before it lands on a block no longer on screen. The
     // terminal's messages are not edited today: it has its own typing sign, so no working message is posted.)
@@ -902,6 +905,7 @@ export class App {
 
   private backToMain(): void {
     if (this.view.kind !== 'main') { this.view = { kind: 'main' }; this.o.backend.view?.('main') }
+    this.find = null
     this.side.clear()
     this.focus = 'editor'
     this.terminal.requestRender(true)
@@ -928,6 +932,7 @@ export class App {
       // Over a list with nothing typed, a paste is typed into its filter, as keys are.
       if (this.picker !== null && this.question === null && this.editor.text === '') { this.picker.type(text.replace(/\s+/g, ' ')); this.terminal.requestRender(true); return }
       this.search = null
+      this.find = null
       this.shortcuts = false
       // Pasted into an open question, as typed into it: the person's own words.
       if (this.question !== null && !this.question.typing) { this.question.cursor = this.question.rows().length - 1; this.question.typing = true }
@@ -960,7 +965,7 @@ export class App {
       this.terminal.requestRender(true)
       if (key.name === 'escape' || (key.name === 'char' && key.ch === '?' && !key.ctrl && !key.alt)) return
     } else if (key.name === 'char' && key.ch === '?' && !key.ctrl && !key.alt && this.editor.text === '' && this.view.kind === 'main' && this.focus === 'editor'
-      && this.question === null && this.picker === null && this.choice === null && this.search === null && this.completion === null) {
+      && this.question === null && this.picker === null && this.choice === null && this.search === null && this.find === null && this.completion === null) {
       this.shortcuts = true
       this.terminal.requestRender(true)
       return
@@ -1254,22 +1259,32 @@ export class App {
   }
 
   private startFind(): void {
-    this.find = { query: '', matches: [], index: 0 }
+    const pane = this.view.kind === 'main' ? this.transcript : this.side
+    this.find = { query: '', matches: [], index: 0, cols: this.o.io.columns(), paneSize: pane.size }
     this.terminal.requestRender(true)
   }
 
   private onFindKey(key: KeyEvent): boolean {
     const f = this.find
     if (f === null) return false
+    const paneFor = () => (this.view.kind === 'main' ? this.transcript : this.side)
+    const refresh = (resetToEnd: boolean) => {
+      const pane = paneFor()
+      const cols = this.o.io.columns()
+      f.matches = pane.findLines(f.query, cols)
+      f.cols = cols
+      f.paneSize = pane.size
+      if (f.matches.length === 0) { f.index = 0; return }
+      f.index = resetToEnd ? f.matches.length - 1 : Math.min(f.index, f.matches.length - 1)
+    }
     const update = () => {
-      const pane = this.view.kind === 'main' ? this.transcript : this.side
-      f.matches = pane.findLines(f.query, this.o.io.columns())
-      f.index = f.matches.length > 0 ? f.matches.length - 1 : 0
-      if (f.matches.length > 0) pane.scrollToLine(f.matches[f.index])
+      refresh(true)
+      if (f.matches.length > 0) paneFor().scrollToLine(f.matches[f.index])
     }
     const step = (delta: number) => {
+      const pane = paneFor()
+      if (f.cols !== this.o.io.columns() || f.paneSize !== pane.size) refresh(false)
       if (f.matches.length === 0) return
-      const pane = this.view.kind === 'main' ? this.transcript : this.side
       f.index = (f.index + delta + f.matches.length) % f.matches.length
       pane.scrollToLine(f.matches[f.index])
     }
@@ -1780,8 +1795,7 @@ export class App {
     // Hint line: what the keys do here.
     const search = this.search
     const find = this.find
-    const hint = find !== null ? t().findHint(find.query, find.index, find.matches.length)
-      : search !== null ? t().hints.search(search.query, search.found)
+    const hint = search !== null ? t().hints.search(search.query, search.found)
       // A list longer than its rows says where the highlight is.
       : this.completion !== null ? t().hints.completion(this.completion.items.length > COMPLETION_MAX_ROWS ? this.completion.index + 1 : 0, this.completion.items.length)
       : this.shortcuts ? t().hints.shortcuts
@@ -1789,6 +1803,7 @@ export class App {
       : this.choice !== null && this.question === null && this.editor.text === '' ? t().hints.choice(this.choice.options.length, noOption(this.choice) !== -1)
       : this.question?.typing ? t().hints.typing
       : this.question !== null ? t().hints.question(this.question.current?.multiSelect === true, this.questionFolded ? this.questionWhole === `${this.question.id}:${this.question.index}` ? 'less' : 'more' : null)
+      : find !== null ? t().findHint(find.query, find.index, find.matches.length)
       : this.focus === 'panel' ? t().hints.panel
       : this.view.kind === 'agent' ? t().hints.agent(drawable(this.view.label))
         : this.view.kind === 'job' ? t().hints.job

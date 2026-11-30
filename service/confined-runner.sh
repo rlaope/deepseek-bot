@@ -406,33 +406,79 @@ fi
 # or when DEEPBOT_SANDBOX_BACKEND=bwrap is forced for profile inspection.
 if [ "${DEEPBOT_SANDBOX_BACKEND:-}" = "bwrap" ] || { [ "$(uname -s)" = "Linux" ] && [ ! -x /usr/bin/sandbox-exec ]; }; then
   BWRAP="${DEEPBOT_BWRAP:-$(command -v bwrap 2>/dev/null || true)}"
-  bwrap_args=(--ro-bind / / --dev /dev --proc /proc --die-with-parent --unshare-pid)
-  if [ "$mode" = "workspace-write" ] && [ -n "$workspace_root" ]; then
-    bwrap_args+=(--tmpfs /tmp --bind "$workspace_root" "$workspace_root")
+  REALPATH_BIN="$(command -v realpath 2>/dev/null || echo /bin/realpath)"
+  SHA256_BIN="$(command -v sha256sum 2>/dev/null || true)"
+  # Check commandNetwork fail-closed: bwrap does not yet filter TCP to a single loopback proxy port,
+  # so refuse to run unconfined when commandNetwork (public/local) is active.
+  bwrap_home_real="$("$REALPATH_BIN" "$HOME_DIR" 2>/dev/null || echo "$HOME_DIR")"
+  if [ -n "$SHA256_BIN" ]; then
+    bwrap_home_hash="$(printf '%s' "$bwrap_home_real" | "$SHA256_BIN" | cut -c1-16)"
+  else
+    bwrap_home_hash="$(printf '%s' "$bwrap_home_real" | /usr/bin/shasum -a 256 2>/dev/null | cut -c1-16)"
   fi
-  # Mask harness home (keeping dsh-runtimes readable when present) and credential paths.
-  dsh_dir="${DSH_HOME:-$HOME/.dsh}"
-  if [ -d "$dsh_dir" ]; then
-    bwrap_args+=(--tmpfs "$dsh_dir")
+  bwrap_net_file="${DSH_HOME:-$HOME/.dsh}/deepbot/command-network/${bwrap_home_hash}.json"
+  if [ -n "$bwrap_home_hash" ] && { [ -e "$bwrap_net_file" ] || [ -L "$bwrap_net_file" ]; }; then
+    echo "confined-runner: Linux bwrap backend does not yet enforce commandNetwork proxy isolation; refusing to run unbounded" >&2
+    exit 70
+  fi
+
+  bwrap_args=(--ro-bind / / --dev /dev --proc /proc --die-with-parent --unshare-pid)
+  # Mask read-only helper: mount empty read-only tmpfs for directories, /dev/null for files.
+  bwrap_mask() {
+    local target="$1"
+    [ -n "$target" ] || return 0
+    if [ -L "$target" ]; then
+      local resolved="$("$REALPATH_BIN" "$target" 2>/dev/null || true)"
+      if [ -n "$resolved" ] && [ "$resolved" != "$target" ]; then bwrap_mask "$resolved"; fi
+    fi
+    if [ -d "$target" ]; then bwrap_args+=(--tmpfs "$target" --remount-ro "$target")
+    elif [ -f "$target" ]; then bwrap_args+=(--ro-bind /dev/null "$target")
+    fi
+  }
+
+  # 1. Mask both $HOME/.dsh and custom $DSH_HOME BEFORE binding workspace, keeping dsh-runtimes readable.
+  for dsh_dir in "$HOME/.dsh" "${DSH_HOME:-}"; do
+    [ -n "$dsh_dir" ] && [ -d "$dsh_dir" ] || continue
+    bwrap_args+=(--tmpfs "$dsh_dir" --remount-ro "$dsh_dir")
     if [ -d "$dsh_dir/dsh-runtimes" ]; then
       bwrap_args+=(--ro-bind "$dsh_dir/dsh-runtimes" "$dsh_dir/dsh-runtimes")
     fi
-  fi
-  for rel in "${credential_files[@]}"; do
-    cred="$HOME/$rel"
-    if [ -d "$cred" ]; then bwrap_args+=(--tmpfs "$cred")
-    elif [ -f "$cred" ]; then bwrap_args+=(--ro-bind /dev/null "$cred")
+  done
+
+  # 2. Mask other agent homes and sibling tenant directories.
+  ws_real_cmp="$("$REALPATH_BIN" "${workspace_root:-$HOME_DIR}" 2>/dev/null || echo "${workspace_root:-$HOME_DIR}")"
+  for other in "$HOME"/dsh-agent*; do
+    [ -d "$other" ] || continue
+    other_real="$("$REALPATH_BIN" "$other" 2>/dev/null || echo "$other")"
+    if [ "$other_real" != "$ws_real_cmp" ] && [[ "$ws_real_cmp" != "$other_real"/* ]]; then
+      bwrap_mask "$other"
     fi
+  done
+  if [ -d "$HOME_DIR/tenants" ]; then
+    for sib in "$HOME_DIR/tenants"/*; do
+      [ -d "$sib" ] || continue
+      sib_real="$("$REALPATH_BIN" "$sib" 2>/dev/null || echo "$sib")"
+      if [ "$sib_real" != "$ws_real_cmp" ]; then bwrap_mask "$sib"; fi
+    done
+  fi
+
+  # 3. Mask credential files and DEEPBOT_DENY_READ entries.
+  for rel in "${credential_files[@]}"; do
+    bwrap_mask "$HOME/$rel"
   done
   if [ -n "${DEEPBOT_DENY_READ:-}" ]; then
     IFS=':' read -r -a extra_deny <<< "$DEEPBOT_DENY_READ"
-    for deny_p in "${extra_deny[@]}"; do
-      [ -n "$deny_p" ] || continue
-      if [ -d "$deny_p" ]; then bwrap_args+=(--tmpfs "$deny_p")
-      elif [ -f "$deny_p" ]; then bwrap_args+=(--ro-bind /dev/null "$deny_p")
-      fi
+    for deny_p in "${extra_deny[@]}"; do bwrap_mask "$deny_p"; done
+  fi
+
+  # 4. In workspace-write mode, bind workspace AFTER masks, then lock .env files read-only.
+  if [ "$mode" = "workspace-write" ] && [ -n "$workspace_root" ]; then
+    bwrap_args+=(--tmpfs /tmp --bind "$workspace_root" "$workspace_root")
+    for envf in "$workspace_root"/.env "$workspace_root"/.env.*; do
+      [ -e "$envf" ] && bwrap_args+=(--ro-bind /dev/null "$envf")
     done
   fi
+
   if [ "${print_bwrap_args:-0}" -eq 1 ]; then
     printf '%s\n' "${bwrap_args[@]}"
     exit 0

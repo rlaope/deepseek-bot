@@ -26,8 +26,8 @@ export function recallTombstonePath(indexPath: string): string {
 }
 
 interface Tombstone { query: string; channel?: string | null }
-const rowCache = new Map<string, { mtimeMs: number; size: number; rows: RecallRow[] }>()
-const tombstoneCache = new Map<string, { mtimeMs: number; size: number; items: Tombstone[] }>()
+const rowCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; ino: number; rows: RecallRow[] }>()
+const tombstoneCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; ino: number; items: Tombstone[] }>()
 
 /** Clear the in-memory recall caches (useful for tests or forced reloads). */
 export function clearRecallCache(): void {
@@ -37,11 +37,14 @@ export function clearRecallCache(): void {
 
 function loadRowsCached(indexPath: string): RecallRow[] {
   if (!existsSync(indexPath)) { rowCache.delete(indexPath); return [] }
-  const st = statSync(indexPath)
+  let st
+  try { st = statSync(indexPath) } catch { rowCache.delete(indexPath); return [] }
   const hit = rowCache.get(indexPath)
-  if (hit !== undefined && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.rows
+  if (hit !== undefined && hit.mtimeMs === st.mtimeMs && hit.ctimeMs === st.ctimeMs && hit.size === st.size && hit.ino === st.ino) return hit.rows
   const rows: RecallRow[] = []
-  for (const line of readFileSync(indexPath, 'utf8').split('\n')) {
+  let text: string
+  try { text = readFileSync(indexPath, 'utf8') } catch { rowCache.delete(indexPath); return [] }
+  for (const line of text.split('\n')) {
     if (line.trim() === '') continue
     try {
       const row = JSON.parse(line) as RecallRow
@@ -49,18 +52,21 @@ function loadRowsCached(indexPath: string): RecallRow[] {
     } catch { /* one unreadable line is not a reason to lose the rest */ }
   }
   if (rowCache.size > 32) rowCache.clear()
-  rowCache.set(indexPath, { mtimeMs: st.mtimeMs, size: st.size, rows })
+  rowCache.set(indexPath, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino, rows })
   return rows
 }
 
 function loadTombstonesCached(indexPath: string): Tombstone[] {
   const path = recallTombstonePath(indexPath)
   if (!existsSync(path)) { tombstoneCache.delete(path); return [] }
-  const st = statSync(path)
+  let st
+  try { st = statSync(path) } catch { tombstoneCache.delete(path); return [] }
   const hit = tombstoneCache.get(path)
-  if (hit !== undefined && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.items
+  if (hit !== undefined && hit.mtimeMs === st.mtimeMs && hit.ctimeMs === st.ctimeMs && hit.size === st.size && hit.ino === st.ino) return hit.items
   const items: Tombstone[] = []
-  for (const line of readFileSync(path, 'utf8').split('\n')) {
+  let text: string
+  try { text = readFileSync(path, 'utf8') } catch { tombstoneCache.delete(path); return [] }
+  for (const line of text.split('\n')) {
     if (line.trim() === '') continue
     try {
       const entry = JSON.parse(line)
@@ -70,7 +76,7 @@ function loadTombstonesCached(indexPath: string): Tombstone[] {
     } catch { /* skip broken tombstone line */ }
   }
   if (tombstoneCache.size > 32) tombstoneCache.clear()
-  tombstoneCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, items })
+  tombstoneCache.set(path, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino, items })
   return items
 }
 
@@ -78,18 +84,19 @@ const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 /**
  * Language-aware trigger matching:
- *   - Pure ASCII triggers match on ASCII word boundaries so "against" does not trigger "again".
- *   - Korean "전에" avoids false positives on "<noun> 전에" (e.g. "배포 전에") unless it starts the
- *     utterance or follows a past-deictic prefix ("그 전에", "예전에", "며칠 전에", "얼마 전에", "조금 전에").
+ *   - Pure ASCII triggers match on ASCII identifier boundaries so "against", "last_error", or
+ *     "before-hook" do not false-trigger "again", "last", or "before".
+ *   - Korean "전에" matches only at clause start or with a past-deictic prefix ("그 전에", "예전에",
+ *     "며칠 전에", "얼마 전에", "조금 전에", "3일 전에") so "<noun> 전에" (e.g. "배포 전에") does not
+ *     false-trigger while mixed sentences ("배포 전에 ... 얼마 전에 ...") still match.
  */
 function matchesTrigger(lower: string, trigger: string): boolean {
   const t = trigger.toLowerCase()
   if (/^[a-z0-9_-]+$/.test(t)) {
-    return new RegExp(`(?<![a-z0-9])${escapeRe(t)}(?![a-z0-9])`, 'i').test(lower)
+    return new RegExp(`(?<![a-z0-9_-])${escapeRe(t)}(?![a-z0-9_-])`, 'i').test(lower)
   }
   if (t === '전에') {
-    return /(?:^|[\s,.!?])(?:그\s*|이\s*|저\s*|예|며칠\s*|몇\s*일\s*|얼마\s*|조금\s*|아까\s*|한참\s*|오래\s*)?전에(?=$|[\s,.!?가-힣])/u.test(lower)
-      && !/[가-힣]+\s+전에/u.test(lower.replace(/(?:그|이|저|며칠|몇\s*일|얼마|조금|아까|한참|오래)\s+전에/gu, ''))
+    return /(?:^|[,.!?]\s*)전에(?=$|[\s,.!?가-힣])|(?:^|[\s,.!?])(?:그|이|저|좀|방금|며칠|몇\s*일|얼마|조금|아까|한참|오래|일주일|\d+\s*(?:분|시간|일|주|달|개월|년))\s*전에(?=$|[\s,.!?가-힣])|예전에/u.test(lower)
   }
   return lower.includes(t)
 }

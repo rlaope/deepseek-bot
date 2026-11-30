@@ -7,7 +7,7 @@
  */
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { writeInside } from '../safeWrite.js'
+import { resolvesInside, writeInside } from '../safeWrite.js'
 import { recallTombstonePath } from '../recallContext.js'
 
 export interface MemoryFileReport {
@@ -40,6 +40,9 @@ export function inspectMemory(
     const full = join(home, rel)
     if (!existsSync(full)) return { name: rel, exists: false, chars: 0, budget, overflow: 0, lines: 0 }
     try {
+      if (!lstatSync(full).isFile() || !resolvesInside(home, full)) {
+        return { name: rel, exists: false, chars: 0, budget, overflow: 0, lines: 0 }
+      }
       const text = readFileSync(full, 'utf8')
       const chars = text.length
       const lines = text === '' ? 0 : text.split('\n').length
@@ -157,7 +160,7 @@ export function pruneExpiredNotes(
   }
   const filesTouched: string[] = []
   let linesRemoved = 0
-  const dateRe = /\b(20\d{2}-\d{2}-\d{2})\b/
+  const dateRe = /\b(20\d{2}-\d{2}-\d{2})\b/g
   for (const rel of targets) {
     const full = join(home, rel)
     if (!existsSync(full)) continue
@@ -170,13 +173,12 @@ export function pruneExpiredNotes(
     for (const line of lines) {
       const s = line.trim()
       if (s === '' || s.startsWith('#') || s.startsWith('<!--')) { kept.push(line); continue }
-      const m = dateRe.exec(line)
-      if (m !== null) {
-        const parsed = Date.parse(`${m[1]}T00:00:00Z`)
-        if (Number.isFinite(parsed) && parsed < cutoff) {
-          removedHere++
-          continue
-        }
+      const dates = [...line.matchAll(dateRe)]
+        .map((m) => Date.parse(`${m[1]}T00:00:00Z`))
+        .filter((ms) => Number.isFinite(ms))
+      if (dates.length > 0 && Math.max(...dates) < cutoff) {
+        removedHere++
+        continue
       }
       kept.push(line)
     }

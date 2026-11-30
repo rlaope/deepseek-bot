@@ -5,9 +5,13 @@
  * or a full disk (`ENOSPC`) mid-write never leaves a truncated state file behind.
  */
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { emptyUsageStore } from '../usage.js'
+
+const sleepSync = (ms: number) => {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* ignore */ }
+}
 
 /**
  * Write `data` to `filePath` atomically via a temporary file in the same directory.
@@ -19,7 +23,20 @@ export function atomicWriteFileSync(filePath: string, data: string, options?: { 
   const tmp = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
   try {
     writeFileSync(tmp, data, options?.mode !== undefined ? { mode: options.mode } : undefined)
-    renameSync(tmp, filePath)
+    let attempts = 0
+    while (true) {
+      try {
+        renameSync(tmp, filePath)
+        break
+      } catch (e: any) {
+        if (process.platform === 'win32' && (e?.code === 'EPERM' || e?.code === 'EBUSY') && attempts < 3) {
+          attempts++
+          sleepSync(15 * attempts)
+          continue
+        }
+        throw e
+      }
+    }
   } catch (e) {
     try { rmSync(tmp, { force: true }) } catch { /* best effort cleanup */ }
     throw e
@@ -67,7 +84,7 @@ export function emptyState(): AdapterState {
   }
 }
 
-export function loadStateFile(statePath: string): AdapterState {
+export function loadStateFile(statePath: string, log?: (...parts: unknown[]) => void): AdapterState {
   if (!existsSync(statePath)) return emptyState()
   try {
     const raw = JSON.parse(readFileSync(statePath, 'utf8'))
@@ -90,7 +107,10 @@ export function loadStateFile(statePath: string): AdapterState {
       backgroundJobs: {},
       restartLostJobs: { ...(raw.restartLostJobs ?? {}), ...(raw.backgroundJobs ?? {}) },
     }
-  } catch {
+  } catch (e) {
+    const backup = `${statePath}.corrupt-${Date.now()}`
+    try { copyFileSync(statePath, backup) } catch { /* best effort backup */ }
+    log?.(`state file unreadable (${String((e as Error)?.message ?? e)}); backed up to ${backup} and starting fresh`)
     return emptyState()
   }
 }
@@ -106,6 +126,7 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
   const retentionCutoff = now - days * 24 * 3600 * 1000
   const conversations = (state.usage?.conversations ?? {}) as Record<string, { lastAt?: number; lastSessionId?: string }>
   let dropped = 0
+  const droppedChannels = new Set<string>()
   for (const key of new Set([...Object.keys(state.sessions), ...Object.keys(state.touched ?? {}), ...Object.keys(state.muted ?? {})])) {
     const touchedAt = Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? state.muted?.[key] ?? NaN)
     if (!Number.isFinite(touchedAt) || touchedAt >= retentionCutoff) continue
@@ -118,8 +139,26 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
     if (state.routes) delete state.routes[key]
     if (state.muted) delete state.muted[key]
     if (state.touched) delete state.touched[key]
+    if (state.watchAlertSeen) delete state.watchAlertSeen[key]
     delete conversations[key]
+    droppedChannels.add(key.split(':')[0])
     dropped++
+  }
+  if (droppedChannels.size > 0 && state.platformOf) {
+    const activeChannels = new Set<string>()
+    for (const key of [
+      ...Object.keys(state.sessions),
+      ...Object.keys(state.touched ?? {}),
+      ...Object.keys(state.muted ?? {}),
+      ...Object.keys(state.standing ?? {}),
+      ...Object.keys(state.history ?? {}),
+      ...Object.keys(state.models ?? {}),
+      ...Object.keys(state.routes ?? {}),
+      ...Object.keys(conversations),
+    ]) activeChannels.add(key.split(':')[0])
+    for (const ch of droppedChannels) {
+      if (!activeChannels.has(ch)) delete state.platformOf[ch]
+    }
   }
   for (const [key, choice] of Object.entries(state.models ?? {}) as Array<[string, { at?: number }]>) {
     if (state.sessions[key] === undefined && state.touched?.[key] === undefined && Number(choice?.at ?? 0) < retentionCutoff) {
@@ -142,7 +181,7 @@ export function createStateStore(options: {
   log?: (...parts: unknown[]) => void
   debounceMs?: number
 }) {
-  const state = loadStateFile(options.statePath)
+  const state = loadStateFile(options.statePath, options.log)
   const debounceMs = options.debounceMs ?? 500
   let saveTimer: ReturnType<typeof setTimeout> | null = null
 

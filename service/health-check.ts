@@ -102,7 +102,11 @@ function saveProbeState(state) {
 function restartService() {
   if (dryRun) return 'dry-run: would restart'
   try {
-    execFileSync('launchctl', ['kickstart', '-k', `gui/${UID}/${LABEL}`], { stdio: 'pipe' })
+    if (process.platform === 'linux') {
+      execFileSync('systemctl', ['--user', 'restart', process.env.DEEPBOT_SYSTEMD_UNIT ?? 'deepbot-gateway.service'], { stdio: 'pipe' })
+    } else {
+      execFileSync('launchctl', ['kickstart', '-k', `gui/${UID}/${LABEL}`], { stdio: 'pipe' })
+    }
     return 'restart requested'
   } catch (e) {
     return `restart failed: ${String(e?.message ?? e)}`
@@ -168,6 +172,8 @@ async function alert(text, slot = 'lastAlertAt') {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
       })
       if (!res.ok) return `alert failed: HTTP ${res.status}`
     }

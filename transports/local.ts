@@ -362,14 +362,18 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
         if (given !== undefined && (typeof given !== 'string' || !MESSAGE_ID.test(given))) return refuse(client, 'bad-frame', say.badMessageId)
         const id = typeof given === 'string' ? given : undefined
         const ALLOWED_IMAGES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+        const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
         let attachments: InlineAttachment[] = []
         if (frame.type === 'message' && frame.attachments !== undefined) {
           if (!Array.isArray(frame.attachments) || frame.attachments.length > 4) return refuse(client, 'bad-frame', 'attachments must be an array of at most 4 images')
           for (const item of frame.attachments as any[]) {
-            if (!item || typeof item.name !== 'string' || !ALLOWED_IMAGES.has(item.mediaType) || typeof item.base64 !== 'string' || item.base64.length > 750_000) {
+            const rawName = typeof item?.name === 'string' ? item.name.trim() : ''
+            const cleanName = safeFileName(rawName)
+            const rawB64 = typeof item?.base64 === 'string' ? item.base64.replace(/\s+/g, '') : ''
+            if (rawName === '' || cleanName === '' || !ALLOWED_IMAGES.has(item?.mediaType) || rawB64.length === 0 || rawB64.length > 750_000 || rawB64.length % 4 !== 0 || !BASE64_RE.test(rawB64) || Buffer.byteLength(rawB64, 'base64') === 0) {
               return refuse(client, 'bad-frame', 'invalid image attachment')
             }
-            attachments.push({ name: safeFileName(item.name), mediaType: item.mediaType, base64: item.base64 })
+            attachments.push({ name: cleanName, mediaType: item.mediaType, base64: rawB64 })
           }
         }
         handlers?.onMessage({
@@ -702,11 +706,11 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
           fetchBytes: async () => Buffer.from(a.base64, 'base64'),
         })),
         {
-          dir: typeof cfg.attachmentsDir === 'string' && cfg.attachmentsDir !== '' ? cfg.attachmentsDir : 'attachments',
+          dir: typeof cfg.attachmentsDir === 'string' && cfg.attachmentsDir !== '' ? cfg.attachmentsDir : join(cwd, 'attachments'),
           cwd,
           stamp: stampStr,
           maxBytes: Number(cfg.maxAttachmentBytes) > 0 ? Number(cfg.maxAttachmentBytes) : 10 * 1024 * 1024,
-          inlineChars: Number(cfg.attachmentInlineChars) > 0 ? Number(cfg.attachmentInlineChars) : 4000,
+          inlineChars: Number(cfg.attachmentTextChars) > 0 ? Number(cfg.attachmentTextChars) : 4000,
           maxImageBytes: Number(cfg.maxImageBytes) > 0 ? Number(cfg.maxImageBytes) : 5 * 1024 * 1024,
         },
       )

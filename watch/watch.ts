@@ -124,9 +124,25 @@ function parseTarget(raw: string): { platform: 'slack' | 'discord' | 'telegram' 
   return { platform: 'slack', dest: raw }
 }
 
-async function deliverAlert(rawTarget: string, text: string): Promise<{ ok: boolean; error?: string; channel: string }> {
+function isMetadataOrBadWebhookHost(urlStr: string): string | null {
+  let u: URL
+  try { u = new URL(urlStr) } catch { return 'invalid webhook URL' }
+  const host = u.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1')
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1'
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLoopback)) return 'webhook URL must use https'
+  if (host === '169.254.169.254' || host === 'metadata.google.internal' || host === 'metadata' || host === '100.100.100.200') {
+    return 'webhook URL points to a metadata service'
+  }
+  return null
+}
+
+async function deliverAlert(rawTarget: string, text: string, confined: boolean): Promise<{ ok: boolean; error?: string; channel: string }> {
   const { platform, dest } = parseTarget(rawTarget)
   if (dest === '') return { ok: false, error: 'empty target', channel: rawTarget }
+  if (platform === 'webhook' && confined) {
+    return { ok: false, error: 'agent-written watches may not deliver to webhook targets', channel: dest }
+  }
+  const signal = AbortSignal.timeout(15_000)
   if (platform === 'slack') {
     const token = envCredential('SLACK_BOT_TOKEN')
     if (token === '') return { ok: false, error: 'no Slack token available', channel: dest }
@@ -134,6 +150,7 @@ async function deliverAlert(rawTarget: string, text: string): Promise<{ ok: bool
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify({ channel: dest, text }),
+      signal,
     })
     const body = (await res.json()) as { ok?: boolean; error?: string }
     return body.ok ? { ok: true, channel: dest } : { ok: false, error: String(body.error ?? `HTTP ${res.status}`), channel: dest }
@@ -145,6 +162,7 @@ async function deliverAlert(rawTarget: string, text: string): Promise<{ ok: bool
       method: 'POST',
       headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: text.slice(0, 2000), allowed_mentions: { parse: [] } }),
+      signal,
     })
     if (!res.ok) return { ok: false, error: `HTTP ${res.status}`, channel: dest }
     return { ok: true, channel: dest }
@@ -156,18 +174,19 @@ async function deliverAlert(rawTarget: string, text: string): Promise<{ ok: bool
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: dest, text: text.slice(0, 4096) }),
+      signal,
     })
     const body = (await res.json()) as { ok?: boolean; description?: string }
     return body.ok ? { ok: true, channel: dest } : { ok: false, error: String(body.description ?? `HTTP ${res.status}`), channel: dest }
   }
-  // Webhook: require https (or loopback http for local testing).
-  if (!/^https:\/\//i.test(dest) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(dest)) {
-    return { ok: false, error: 'webhook URL must use https', channel: dest }
-  }
+  const badUrl = isMetadataOrBadWebhookHost(dest)
+  if (badUrl !== null) return { ok: false, error: badUrl, channel: dest }
   const res = await fetch(dest, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text }),
+    redirect: 'error',
+    signal,
   })
   return res.ok ? { ok: true, channel: dest } : { ok: false, error: `HTTP ${res.status}`, channel: dest }
 }
@@ -175,51 +194,75 @@ async function deliverAlert(rawTarget: string, text: string): Promise<{ ok: bool
 function recordDeliveredAlert(channel: string, watchId: string, name: string, text: string): void {
   try {
     mkdirSync(dirname(ALERTS_LOG), { recursive: true })
-    appendFileSync(ALERTS_LOG, `${JSON.stringify({ ts: Date.now(), channel, watchId, name, text })}\n`)
+    const entry = JSON.stringify({ ts: Date.now(), channel, watchId, name, text })
+    // Keep the ledger bounded to the newest 200 entries so it never grows without limit.
+    let lines: string[] = []
+    if (existsSync(ALERTS_LOG)) {
+      lines = readFileSync(ALERTS_LOG, 'utf8').split('\n').filter((l) => l.trim() !== '')
+    }
+    lines.push(entry)
+    if (lines.length > 200) lines = lines.slice(-200)
+    writeFileSync(ALERTS_LOG, `${lines.join('\n')}\n`)
   } catch { /* best effort */ }
 }
 
 /**
- * Evaluate whether a watch observation should fire an alert.
- * Default mode (`change`) fires when the fingerprint changes after baseline.
- * Additional modes (`exit-nonzero`, `match`, `threshold`) fire when the condition triggers or recovers.
+ * Evaluate whether a watch observation should fire an alert WITHOUT mutating `record`.
+ * State commits happen only once delivery succeeds (or on baseline/no-fire), so rate-limited
+ * or failed deliveries never silently swallow a trigger.
  */
-function evaluateWatch(watch: any, result: { ok: boolean; output: string; error?: string }, record: any): { fire: boolean; label: string; baselineOnly?: boolean } {
+function evaluateWatch(
+  watch: any,
+  result: { ok: boolean; output: string; error?: string },
+  record: any,
+  confined: boolean,
+): { fire: boolean; label: string; baselineOnly?: boolean; nextTriggered?: boolean } {
   const mode = typeof watch.mode === 'string' ? watch.mode : 'change'
   const print = fingerprint(result)
+  const boundedOut = result.output.slice(0, MAX_OUTPUT_CHARS)
   if (mode === 'exit-nonzero') {
     const triggered = !result.ok
     const wasTriggered = record.lastTriggered === true
-    record.lastTriggered = triggered
     if (record.fingerprint === null) {
-      if (!triggered) return { fire: false, label: 'baseline', baselineOnly: true }
-      return { fire: true, label: 'failed' }
+      if (!triggered) return { fire: false, label: 'baseline', baselineOnly: true, nextTriggered: false }
+      return { fire: true, label: 'failed', nextTriggered: true }
     }
-    if (triggered && !wasTriggered) return { fire: true, label: 'failed' }
-    if (!triggered && wasTriggered) return { fire: true, label: 'recovered' }
-    return { fire: false, label: 'unchanged' }
+    if (triggered && !wasTriggered) return { fire: true, label: 'failed', nextTriggered: true }
+    if (!triggered && wasTriggered) return { fire: true, label: 'recovered', nextTriggered: false }
+    return { fire: false, label: 'unchanged', nextTriggered: triggered }
   }
   if (mode === 'match') {
-    if (typeof watch.pattern !== 'string' || watch.pattern === '') return { fire: false, label: 'invalid' }
+    if (!result.ok) {
+      const wasErr = record.lastError !== null
+      return { fire: !wasErr, label: 'failed', nextTriggered: false }
+    }
+    if (typeof watch.pattern !== 'string' || watch.pattern === '' || watch.pattern.length > 256) return { fire: false, label: 'invalid' }
     let matched = false
-    try { matched = new RegExp(watch.pattern).test(result.output) } catch { return { fire: false, label: 'invalid-regex' } }
+    if (confined) {
+      // Agent-written watches use plain substring matching to eliminate ReDoS risk against host watches.
+      matched = boundedOut.includes(watch.pattern)
+    } else {
+      try { matched = new RegExp(watch.pattern).test(boundedOut) } catch { return { fire: false, label: 'invalid-regex' } }
+    }
     const wasTriggered = record.lastTriggered === true
-    record.lastTriggered = matched
-    if (record.fingerprint === null && !matched) return { fire: false, label: 'baseline', baselineOnly: true }
-    if (matched && !wasTriggered) return { fire: true, label: 'matched' }
-    return { fire: false, label: 'unchanged' }
+    if (record.fingerprint === null && !matched) return { fire: false, label: 'baseline', baselineOnly: true, nextTriggered: false }
+    if (matched && !wasTriggered) return { fire: true, label: 'matched', nextTriggered: true }
+    return { fire: false, label: 'unchanged', nextTriggered: matched }
   }
   if (mode === 'threshold') {
-    const numMatch = /-?\d+(?:\.\d+)?/.exec(result.output)
+    if (!result.ok) {
+      const wasErr = record.lastError !== null
+      return { fire: !wasErr, label: 'failed', nextTriggered: false }
+    }
+    const numMatch = /-?\d+(?:\.\d+)?/.exec(boundedOut)
     const value = numMatch ? Number(numMatch[0]) : NaN
     const above = typeof watch.above === 'number' ? watch.above : null
     const below = typeof watch.below === 'number' ? watch.below : null
     const crossed = Number.isFinite(value) && ((above !== null && value > above) || (below !== null && value < below))
     const wasTriggered = record.lastTriggered === true
-    record.lastTriggered = crossed
-    if (record.fingerprint === null && !crossed) return { fire: false, label: 'baseline', baselineOnly: true }
-    if (crossed && !wasTriggered) return { fire: true, label: `crossed threshold (${value})` }
-    return { fire: false, label: 'unchanged' }
+    if (record.fingerprint === null && !crossed) return { fire: false, label: 'baseline', baselineOnly: true, nextTriggered: false }
+    if (crossed && !wasTriggered) return { fire: true, label: `crossed threshold (${value})`, nextTriggered: true }
+    return { fire: false, label: 'unchanged', nextTriggered: crossed }
   }
   // Default: 'change'
   if (record.fingerprint === null) return { fire: false, label: 'baseline', baselineOnly: true }
@@ -280,7 +323,12 @@ for (const watch of Array.isArray(hostConfig?.watches) ? hostConfig.watches : []
 }
 for (const watch of loadAgentWatches()) {
   if (typeof watch?.id !== 'string') continue
-  merged.set(watch.id, { ...(merged.get(watch.id) ?? {}), ...watch })
+  // An agent watch must not hijack an operator-configured host watch's id or channel.
+  if (merged.has(watch.id)) {
+    log(`skipping agent watch ${watch.id}: id already defined by host config`)
+    continue
+  }
+  merged.set(watch.id, watch)
   agentWritten.add(watch.id)
 }
 const config = { watches: [...merged.values()] }
@@ -308,17 +356,18 @@ for (const watch of config.watches) {
   if (!force && now - record.lastRunAt < intervalMs) continue
   summary.due++
 
-  const result = runCommand(watch.command, agentWritten.has(watch.id))
-  if (!result.ok && agentWritten.has(watch.id)) log(`watch ${watch.id}: confined run failed — ${String(result.error).split('\n')[0].slice(0, 160)}`)
+  const confined = agentWritten.has(watch.id)
+  const result = runCommand(watch.command, confined)
+  if (!result.ok && confined) log(`watch ${watch.id}: confined run failed — ${String(result.error).split('\n')[0].slice(0, 160)}`)
   record.lastRunAt = now
   const print = fingerprint(result)
-  const decision = evaluateWatch(watch, result, record)
+  const decision = evaluateWatch(watch, result, record, confined)
 
   if (decision.baselineOnly) {
-    // First observation: establish the baseline and stay quiet.
     record.fingerprint = print
     record.lastOutput = result.output.slice(0, MAX_OUTPUT_CHARS)
     record.lastError = result.ok ? null : result.error
+    if (decision.nextTriggered !== undefined) record.lastTriggered = decision.nextTriggered
     log(`watch ${watch.id}: baseline recorded (${result.ok ? 'ok' : 'error'}), not alerting`)
     continue
   }
@@ -327,6 +376,7 @@ for (const watch of config.watches) {
     record.fingerprint = print
     record.lastOutput = result.output.slice(0, MAX_OUTPUT_CHARS)
     record.lastError = result.ok ? null : result.error
+    if (decision.nextTriggered !== undefined) record.lastTriggered = decision.nextTriggered
     continue
   }
   summary.changed++
@@ -337,6 +387,7 @@ for (const watch of config.watches) {
     record.suppressed = (record.suppressed ?? 0) + 1
     summary.suppressed++
     log(`watch ${watch.id}: ${decision.label} but suppressed by the rate limit (${record.suppressed} pending)`)
+    // Keep lastTriggered uncommitted so the condition still alerts once the rate limit window reopens.
     record.fingerprint = print
     record.lastOutput = result.output.slice(0, MAX_OUTPUT_CHARS)
     continue
@@ -344,27 +395,33 @@ for (const watch of config.watches) {
 
   const suppressedNote = record.suppressed > 0 ? `\n(and ${record.suppressed} earlier change(s) were suppressed by the rate limit)` : ''
   const body = result.ok ? result.output.slice(0, MAX_OUTPUT_CHARS) : `the check FAILED: ${result.error}`
-  // No two backticks left side by side in the output (a zero-width space between): a ``` line in it closed the
-  // alert's fence, and what followed went to Slack as text.
-  const fenced = slackText(body).replace(/`(?=`)/g, '`\u200b')
-  const text = `:eyes: *${slackText(String(watch.name ?? watch.id))}* ${decision.label}.\n\`\`\`\n${fenced}\n\`\`\`${suppressedNote}`
+  const targetPlatform = typeof watch.channel === 'string' ? parseTarget(watch.channel).platform : 'slack'
+  const rawName = String(watch.name ?? watch.id)
+  const safeBody = (targetPlatform === 'slack' ? slackText(body) : body).replace(/`(?=`)/g, '`\u200b')
+  const text = targetPlatform === 'slack'
+    ? `:eyes: *${slackText(rawName)}* ${decision.label}.\n\`\`\`\n${safeBody}\n\`\`\`${suppressedNote}`
+    : `👀 **${rawName}** ${decision.label}.\n\`\`\`\n${safeBody}\n\`\`\`${suppressedNote}`
 
-  pendings.push({ watch, text })
-  record.fingerprint = print
-  record.lastOutput = result.output.slice(0, MAX_OUTPUT_CHARS)
-  record.lastError = result.ok ? null : result.error
-  record.lastAlertAt = now
-  record.suppressed = 0
+  pendings.push({ watch, text, record, print, result, nextTriggered: decision.nextTriggered, confined })
 }
 
-for (const { watch, text } of pendings) {
-  if (dryRun) { log(`DRY-RUN alert to ${watch.channel ?? '(no channel)'}: ${text.replace(/\n/g, ' | ')}`); summary.alerted++; continue }
+for (const { watch, text, record, print, result, nextTriggered, confined } of pendings) {
+  const commit = () => {
+    record.fingerprint = print
+    record.lastOutput = result.output.slice(0, MAX_OUTPUT_CHARS)
+    record.lastError = result.ok ? null : result.error
+    if (nextTriggered !== undefined) record.lastTriggered = nextTriggered
+    record.lastAlertAt = now
+    record.suppressed = 0
+  }
+  if (dryRun) { log(`DRY-RUN alert to ${watch.channel ?? '(no channel)'}: ${text.replace(/\n/g, ' | ')}`); commit(); summary.alerted++; continue }
   const channel = watch.channel
   if (typeof channel !== 'string' || channel === '') { log(`watch ${watch.id}: nowhere to report (no channel)`); summary.errors++; continue }
   try {
-    const res = await deliverAlert(channel, text)
+    const res = await deliverAlert(channel, text, confined)
     if (!res.ok) { log(`watch ${watch.id}: post failed (${res.error})`); summary.errors++; continue }
     log(`watch ${watch.id}: alert posted to ${channel}`)
+    commit()
     recordDeliveredAlert(res.channel, watch.id, String(watch.name ?? watch.id), text)
     summary.alerted++
   } catch (e) {

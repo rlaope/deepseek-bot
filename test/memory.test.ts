@@ -35,8 +35,10 @@ const dir = mkdtempSync(join(tmpdir(), 'deepbot-memory-'))
   writeFileSync(indexPath, JSON.stringify({ ts: 1_700_000_000, role: 'user', sessionId: 's1', text: 'deploy window is 15 minutes' }) + '\n')
   const rc = createRecallContext({ indexPath })
   check('trigger: "against" does not falsely trigger "again"', rc.triggered('we tested this against production') === false)
+  check('trigger: "last_error" and "before-hook" do not falsely trigger ASCII triggers', rc.triggered('check last_error in before-hook') === false)
   check('trigger: "again" as a whole word triggers', rc.triggered('can we check that again?') === true)
   check('trigger: "배포 전에" does not falsely trigger "전에"', rc.triggered('배포 전에 테스트 돌려줘') === false)
+  check('trigger: mixed "배포 전에 ... 얼마 전에 ..." still triggers', rc.triggered('배포 전에 얼마 전에 말한 설정도 확인해줘') === true)
   check('trigger: "전에" at start or with past pronoun triggers', rc.triggered('전에 정한 규칙 뭐였지?') === true && rc.triggered('그 전에 얘기했던 거') === true)
   check('trigger: "지난주에" still triggers', rc.triggered('지난주에 배포 어떻게 했지?') === true)
 }
@@ -64,11 +66,15 @@ const dir = mkdtempSync(join(tmpdir(), 'deepbot-memory-'))
   check('tombstone file created beside recall index', readFileSync(recallTombstonePath(indexPath), 'utf8').includes('falcon-9'))
 
   // Symlink safety: a symlink inside memory/ pointing outside must not be overwritten.
-  const outside = join(dir, 'outside-secret.md')
-  writeFileSync(outside, 'keep-me falcon-9\n')
-  symlinkSync(outside, join(home, 'memory', 'linked.md'))
-  forgetMemory(home, indexPath, 'falcon-9', { channel: 'C1' })
-  check('forgetMemory refuses symlink target outside agent home', readFileSync(outside, 'utf8') === 'keep-me falcon-9\n')
+  if (process.platform !== 'win32') {
+    const outside = join(dir, 'outside-secret.md')
+    writeFileSync(outside, 'keep-me falcon-9\n')
+    symlinkSync(outside, join(home, 'memory', 'linked.md'))
+    forgetMemory(home, indexPath, 'falcon-9', { channel: 'C1' })
+    check('forgetMemory refuses symlink target outside agent home', readFileSync(outside, 'utf8') === 'keep-me falcon-9\n')
+    const report = inspectMemory(home)
+    check('inspectMemory ignores symlinks pointing outside agent home', report.notes.every((n) => n.name !== join('memory', 'linked.md') || !n.exists))
+  }
 }
 
 // 3. pruneExpiredNotes removes old dated lines only, and inspectMemory reports budgets.
@@ -76,12 +82,12 @@ const dir = mkdtempSync(join(tmpdir(), 'deepbot-memory-'))
   const home = join(dir, 'retention-home')
   mkdirSync(join(home, 'memory'), { recursive: true })
   writeFileSync(join(home, 'SOUL.md'), '# Bot\nHello')
-  writeFileSync(join(home, 'MEMORY.md'), '# Memory\n- 2020-01-01 ancient fact\n- 2026-11-29 recent fact\n- undated evergreen fact\n')
+  writeFileSync(join(home, 'MEMORY.md'), '# Memory\n- 2020-01-01 ancient fact\n- 2020-01-01 created, updated 2026-11-29 refreshed fact\n- 2026-11-29 recent fact\n- undated evergreen fact\n')
   const now = Date.parse('2026-11-30T00:00:00Z')
   const pruned = pruneExpiredNotes(home, 30, { now })
   const after = readFileSync(join(home, 'MEMORY.md'), 'utf8')
-  check('pruneExpiredNotes removes expired dated line and keeps recent + undated',
-    pruned.linesRemoved === 1 && !after.includes('ancient fact') && after.includes('recent fact') && after.includes('undated evergreen fact'),
+  check('pruneExpiredNotes removes expired dated line and keeps refreshed, recent, and undated lines',
+    pruned.linesRemoved === 1 && !after.includes('ancient fact') && after.includes('refreshed fact') && after.includes('recent fact') && after.includes('undated evergreen fact'),
     after.trim())
   const report = inspectMemory(home, { maxPersonaChars: 5 })
   const soul = report.core.find((c) => c.name === 'SOUL.md')
@@ -140,6 +146,11 @@ const dir = mkdtempSync(join(tmpdir(), 'deepbot-memory-'))
       && !readFileSync(join(home, 'MEMORY.md'), 'utf8').includes('secret-token-alpha')
       && fake.posted.some((p) => /Forgot it: removed 1 matching note line/.test(p.text)),
     `turns=${core.texts().length} posted=${JSON.stringify(fake.posted.map((p) => p.text))}`)
+
+  // Ordinary English/Korean sentences starting with forget/잊어 must NOT be hijacked.
+  fake.deliver(fake.message({ target: { channel: 'C1', threadTs: 't3' }, text: 'Forget what I said earlier, deploy v2' }))
+  await new Promise((r) => setTimeout(r, 200))
+  check('chat forget does not hijack ordinary conversational sentences', core.texts().length === 1 && core.texts()[0].includes('deploy v2'), `turns=${core.texts().length}`)
 
   core.done()
   rmSync(home, { recursive: true, force: true })

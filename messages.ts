@@ -35,7 +35,9 @@ const en = {
   forgotSummary: (notesRemoved: number, recallMasked: boolean) =>
     notesRemoved > 0
       ? `Forgot it: removed ${notesRemoved} matching note line${notesRemoved === 1 ? '' : 's'}${recallMasked ? ' and hid matching past passages from recall' : ''}.`
-      : 'Hid matching past passages from recall (no note lines matched).',
+      : recallMasked
+        ? 'Hid matching past passages from recall (no note lines matched).'
+        : 'Could not forget it: no note lines matched and the recall tombstone could not be written.',
   nothingToForget: 'Tell me what to forget (for example: forget <phrase>).',
   charsLeftOut: (n: number) => `(${n} characters left out)`,
   progress: '⏳ {name} is working…',
@@ -80,7 +82,9 @@ const ko: Messages = {
   forgotSummary: (notesRemoved, recallMasked) =>
     notesRemoved > 0
       ? `잊었어: 메모에서 ${notesRemoved}줄을 지웠고${recallMasked ? ' 리콜에서도 관련 과거 기록을 숨겼어' : ''}.`
-      : '리콜에서 관련 과거 기록을 숨겼어 (일치하는 메모 줄은 없었어).',
+      : recallMasked
+        ? '리콜에서 관련 과거 기록을 숨겼어 (일치하는 메모 줄은 없었어).'
+        : '잊지 못했어: 일치하는 메모 줄도 없고 리콜 숨김 기록도 쓰지 못했어.',
   nothingToForget: '무엇을 잊을지 같이 말해줘 (예: 잊어줘 <키워드>).',
   charsLeftOut: (n) => `(${n}자 생략)`,
   progress: '⏳ {name} 작업 중…',
@@ -122,7 +126,9 @@ const zh: Messages = {
   forgotSummary: (notesRemoved, recallMasked) =>
     notesRemoved > 0
       ? `已遗忘：从笔记中删除了 ${notesRemoved} 行${recallMasked ? '，并已在回忆检索中屏蔽相关历史记录' : ''}。`
-      : '已在回忆检索中屏蔽相关历史记录（笔记中没有匹配行）。',
+      : recallMasked
+        ? '已在回忆检索中屏蔽相关历史记录（笔记中没有匹配行）。'
+        : '未能遗忘：笔记中没有匹配行，且无法写入回忆屏蔽记录。',
   nothingToForget: '请说明要遗忘的内容（例如：忘记 <关键词>）。',
   charsLeftOut: (n) => `（省略了 ${n} 个字符）`,
   progress: '⏳ {name} 正在处理…',

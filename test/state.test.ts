@@ -40,8 +40,10 @@ const dir = mkdtempSync(join(tmpdir(), 'deepbot-state-'))
 {
   const statePath = join(dir, 'store.json')
   writeFileSync(statePath, JSON.stringify({
-    sessions: { 'C1:old': 's-old', 'C1:new': 's-new' },
-    touched: { 'C1:old': Date.now() - 40 * 86400_000, 'C1:new': Date.now() },
+    sessions: { 'C1:old': 's-old', 'C1:new': 's-new', 'C_DEAD:1': 's-dead' },
+    touched: { 'C1:old': Date.now() - 40 * 86400_000, 'C1:new': Date.now(), 'C_DEAD:1': Date.now() - 40 * 86400_000 },
+    watchAlertSeen: { 'C1:old': 100, 'C1:new': 200 },
+    platformOf: { C1: 'slack', C_DEAD: 'discord' },
     seen: { staleEvt: Date.now() - 48 * 3600_000, freshEvt: Date.now() },
     inflight: { 'C1:lost': { channel: 'C1', threadTs: 'lost', since: Date.now() - 1000 } },
     backgroundJobs: { 's-bg': { key: 'C1:bg', target: { channel: 'C1', threadTs: 'bg' }, labels: ['npm test'], since: Date.now() - 1000 } },
@@ -54,7 +56,19 @@ const dir = mkdtempSync(join(tmpdir(), 'deepbot-state-'))
   store.saveNow()
   const reloaded = loadStateFile(statePath)
   check('prune removes conversations older than retentionDays', reloaded.sessions['C1:old'] === undefined && reloaded.sessions['C1:new'] === 's-new')
+  check('prune removes stale watchAlertSeen and orphaned platformOf',
+    reloaded.watchAlertSeen?.['C1:old'] === undefined && reloaded.watchAlertSeen?.['C1:new'] === 200
+      && reloaded.platformOf?.C_DEAD === undefined && reloaded.platformOf?.C1 === 'slack',
+    JSON.stringify({ watch: reloaded.watchAlertSeen, plat: reloaded.platformOf }))
   check('prune drops seen entries older than 24h', reloaded.seen.staleEvt === undefined && reloaded.seen.brandNew !== undefined)
+
+  // Corrupt state file is backed up before starting fresh.
+  const corruptPath = join(dir, 'corrupt-sessions.json')
+  writeFileSync(corruptPath, '{not valid json')
+  const warnLogs: string[] = []
+  const recovered = loadStateFile(corruptPath, (...p) => warnLogs.push(p.join(' ')))
+  const backups = readdirSync(dir).filter((f) => f.startsWith('corrupt-sessions.json.corrupt-'))
+  check('corrupt state file backs up and logs warning', Object.keys(recovered.sessions).length === 0 && backups.length === 1 && warnLogs.length === 1)
 }
 
 // 3. Harness contract checker surfaces missing methods without throwing.

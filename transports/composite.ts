@@ -82,11 +82,17 @@ export function createCompositeTransport(parts: Part[], options: CompositeOption
       }
     },
 
-    /** Whether the part that owns a conversation is connected; the core's restart recovery asks. */
-    connectedFor: (target: Target) => connected.has(forTarget(target)),
+    /** Whether the part that owns a conversation is currently connected and ready. */
+    connectedFor: (target: Target) => {
+      const part = forTarget(target)
+      return connected.has(part) && (typeof part.ready === 'function' ? part.ready() : true)
+    },
 
-    /** Per-part connection snapshot for health diagnostics. */
-    platformStatuses: () => Object.fromEntries(parts.map((p, i) => [p.platformName ?? `part-${i}`, connected.has(p)])),
+    /** Per-part live connection snapshot for health diagnostics. */
+    platformStatuses: () => Object.fromEntries(parts.map((p, i) => [
+      p.platformName ?? `part-${i}`,
+      connected.has(p) && (typeof p.ready === 'function' ? p.ready() : true),
+    ])),
 
     /**
      * Connect every part not yet connected — claiming (`local`) parts first so the terminal works

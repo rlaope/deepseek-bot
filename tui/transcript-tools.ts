@@ -3,8 +3,9 @@
  *
  * Kept outside `tui/app.ts` and `tui/cli.ts` so file I/O and validation stay small and directly unit-testable.
  */
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, extname, isAbsolute, resolve, sep } from 'node:path'
+import { writeInside } from '../safeWrite.js'
 import type { InlineAttachment } from './protocol.js'
 
 const IMAGE_TYPES: Record<string, string> = {
@@ -18,8 +19,10 @@ const IMAGE_TYPES: Record<string, string> = {
 /** Max raw image bytes sent over the local socket (keeps base64 comfortably inside MAX_FRAME_BYTES). */
 export const MAX_ATTACH_BYTES = 512 * 1024
 
+const stripMatchingQuotes = (s: string) => s.trim().replace(/^(['"])(.*)\1$/, '$2').trim()
+
 export function loadLocalImageAttachment(rawPath: string, baseDir: string): { ok: true; attachment: InlineAttachment } | { ok: false; error: string } {
-  const trimmed = rawPath.trim().replace(/^['"]|['"]$/g, '')
+  const trimmed = stripMatchingQuotes(rawPath)
   if (trimmed === '') return { ok: false, error: 'missing image path' }
   const full = isAbsolute(trimmed) ? trimmed : resolve(baseDir || process.cwd(), trimmed)
   if (!existsSync(full)) return { ok: false, error: `file not found: ${trimmed}` }
@@ -41,13 +44,27 @@ export function loadLocalImageAttachment(rawPath: string, baseDir: string): { ok
 
 export function exportTranscriptMarkdown(text: string, workspace: string, conversation: string, targetArg: string): { ok: true; path: string; lines: number } | { ok: false; error: string } {
   const safeName = (conversation || 'session').replace(/[^A-Za-z0-9._-]+/g, '-')
-  const rel = targetArg.trim() !== '' ? targetArg.trim() : `transcript-${safeName}.md`
-  const full = isAbsolute(rel) ? rel : join(workspace || process.cwd(), rel)
+  const cleaned = stripMatchingQuotes(targetArg)
+  const rel = cleaned !== '' ? cleaned : `transcript-${safeName}.md`
+  const base = workspace || process.cwd()
+  const full = isAbsolute(rel) ? resolve(rel) : resolve(base, rel)
   try {
-    mkdirSync(dirname(full), { recursive: true })
     const header = `# deepseek-bot transcript (${conversation || 'local'})\n\n`
     const body = `${header}${text}`
-    writeFileSync(full, body, 'utf8')
+    const resolvedBase = resolve(base)
+    const insideWorkspace = workspace !== '' && (!isAbsolute(rel) || full === resolvedBase || full.startsWith(resolvedBase + sep))
+    if (insideWorkspace) {
+      if (existsSync(full) && lstatSync(full).isSymbolicLink()) {
+        return { ok: false, error: `refusing to overwrite symlink in workspace: ${rel}` }
+      }
+      writeInside(workspace, full, body)
+    } else {
+      if (existsSync(full) && lstatSync(full).isSymbolicLink()) {
+        return { ok: false, error: `refusing to overwrite symlink: ${rel}` }
+      }
+      mkdirSync(dirname(full), { recursive: true })
+      writeFileSync(full, body, 'utf8')
+    }
     return { ok: true, path: full, lines: body.split('\n').length }
   } catch (e: any) {
     return { ok: false, error: String(e?.message ?? e) }

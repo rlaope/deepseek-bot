@@ -17,7 +17,7 @@ export interface ServiceController {
   inspect(role: 'gateway' | 'health'): { loaded: boolean; pid: number | null }
   start(role: 'gateway' | 'health', unitPath: string): boolean
   stop(role: 'gateway' | 'health'): boolean
-  restart(role: 'gateway' | 'health'): boolean
+  restart(role: 'gateway' | 'health', killExisting?: boolean): boolean
 }
 
 const LAUNCHD_LABELS = { gateway: 'ai.deepbot.gateway', health: 'ai.deepbot.health' } as const
@@ -66,12 +66,12 @@ export function createServiceController(opts: {
     inspect(role) {
       const r = opts.run('/bin/launchctl', ['print', `gui/${opts.uid}/${LAUNCHD_LABELS[role]}`])
       if (r.status !== 0) return { loaded: false, pid: null }
-      const pid = /^\s*pid = (\d+)$/m.exec(r.stdout)
+      const pid = /^\tpid = (\d+)$/m.exec(r.stdout)
       return { loaded: true, pid: pid ? Number(pid[1]) : null }
     },
     start: (_role, unitPath) => launchctl(['bootstrap', `gui/${opts.uid}`, unitPath]),
     stop: (role) => launchctl(['bootout', `gui/${opts.uid}/${LAUNCHD_LABELS[role]}`]),
-    restart: (role) => launchctl(['kickstart', '-k', `gui/${opts.uid}/${LAUNCHD_LABELS[role]}`]),
+    restart: (role, killExisting = true) => launchctl(killExisting ? ['kickstart', '-k', `gui/${opts.uid}/${LAUNCHD_LABELS[role]}`] : ['kickstart', `gui/${opts.uid}/${LAUNCHD_LABELS[role]}`]),
   }
 }
 

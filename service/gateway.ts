@@ -35,13 +35,13 @@ import {
   blankOrComment, deepbotRow, envSet, envValue, failed, indentOf, mergeIds, parseIds, quoted, readList, readProfile, routeKeys,
   scalar, storeEntries, storeRefs, TOKEN_SHAPED, whereIs, writeProfile, type DeepbotLists, type ListField, type ListKey, type Where,
 } from './profile-yaml.js'
+import { createServiceController } from './os-service.js'
 
 export { envSet, envValue, mergeIds, parseIds, readProfile, storeRefs, writeProfile, type DeepbotLists }
 
 export const GATEWAY_COMMANDS = new Set(['setup', 'remove', 'start', 'stop', 'restart', 'status', 'manifest', 'mcp'])
 const GATEWAY_LABEL = 'ai.deepbot.gateway'
 const HEALTH_LABEL = 'ai.deepbot.health'
-const LAUNCHCTL = '/bin/launchctl'
 const PLUTIL = '/usr/bin/plutil'
 const DOCS = 'https://github.com/rlaope/deepseek-bot/blob/master/docs/setup.md'
 /** The probe calls a heartbeat older than this stale; status uses the same line. */
@@ -70,6 +70,8 @@ export interface GatewayIO {
   now: () => number
   /** How long a (re)start may take to connect. */
   waitMs?: number
+  /** Target OS platform override for tests (defaults to `process.platform`). */
+  platform?: string
 }
 
 // ── Platforms ─────────────────────────────────────────────────────────────────
@@ -163,17 +165,21 @@ function writeFile(path: string, text: string, mode: number, exact = false): voi
 
 const readText = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8') : '')
 
+function serviceController(io: GatewayIO) {
+  return createServiceController({ platform: io.platform, uid: io.uid, run: io.run, err: io.err })
+}
+
 function paths(io: GatewayIO) {
   const dsh = join(io.home, '.dsh')
-  const agents = join(io.home, 'Library', 'LaunchAgents')
+  const ctl = serviceController(io)
   return {
     dsh,
     env: join(dsh, '.env'),
     store: join(dsh, '.credentials.yaml'),
     health: join(dsh, 'slack-state', 'health.json'),
     log: join(dsh, 'slack-state', 'deepbot.log'),
-    plist: join(agents, `${GATEWAY_LABEL}.plist`),
-    healthPlist: join(agents, `${HEALTH_LABEL}.plist`),
+    plist: ctl.unitPath(io.home, 'gateway'),
+    healthPlist: ctl.unitPath(io.home, 'health'),
   }
 }
 type Paths = ReturnType<typeof paths>
@@ -183,18 +189,7 @@ const tilde = (io: GatewayIO, path: string) => (path.startsWith(`${io.home}/`) ?
 // ── The service ───────────────────────────────────────────────────────────────
 
 function service(io: GatewayIO, label: string): { loaded: boolean; pid: number | null } {
-  const r = io.run(LAUNCHCTL, ['print', `gui/${io.uid}/${label}`])
-  if (r.status !== 0) return { loaded: false, pid: null }
-  // The job's own lines are indented by one tab; its endpoints' "state = active" sit deeper.
-  const pid = /^\tpid = (\d+)$/m.exec(r.stdout)
-  return { loaded: true, pid: pid === null ? null : Number(pid[1]) }
-}
-
-function launchctl(io: GatewayIO, args: string[]): boolean {
-  const r = io.run(LAUNCHCTL, args)
-  if (r.status === 0) return true
-  io.err(`launchctl ${args[0]} failed: ${(r.stderr || r.stdout).trim() || `exit ${r.status}`}`)
-  return false
+  return serviceController(io).inspect(label === HEALTH_LABEL ? 'health' : 'gateway')
 }
 
 interface Health {
@@ -262,7 +257,7 @@ async function restartGateway(io: GatewayIO, p: Paths, messengers: number, drain
   }
   io.out('restarting the gateway (a turn running now is cut off, and its conversation is told so)')
   const since = io.now()
-  if (!launchctl(io, ['kickstart', '-k', `gui/${io.uid}/${GATEWAY_LABEL}`])) return 1
+  if (!serviceController(io).restart('gateway', true)) return 1
   return reportConnection(io, p, since, messengers)
 }
 
@@ -271,29 +266,31 @@ async function start(io: GatewayIO, p: Paths, messengers: number): Promise<numbe
     io.err('the gateway service is not installed: run install.sh, or service/install-service.sh in the source checkout')
     return 1
   }
-  const gateway = service(io, GATEWAY_LABEL)
+  const ctl = serviceController(io)
+  const gateway = ctl.inspect('gateway')
   const since = io.now()
   if (!gateway.loaded) {
-    if (!launchctl(io, ['bootstrap', `gui/${io.uid}`, p.plist])) return 1
+    if (!ctl.start('gateway', p.plist)) return 1
   } else if (gateway.pid === null) {
     // Loaded with no process: launchd is between restarts of one that keeps exiting. Start it now and see.
-    if (!launchctl(io, ['kickstart', `gui/${io.uid}/${GATEWAY_LABEL}`])) return 1
+    if (!ctl.restart('gateway', false)) return 1
   }
   // The probe was stopped with it; without it nothing restarts a gateway that drops.
-  if (existsSync(p.healthPlist) && !service(io, HEALTH_LABEL).loaded && !launchctl(io, ['bootstrap', `gui/${io.uid}`, p.healthPlist])) return 1
+  if (existsSync(p.healthPlist) && !ctl.inspect('health').loaded && !ctl.start('health', p.healthPlist)) return 1
   if (gateway.loaded && gateway.pid !== null) { io.out(`already running (pid ${gateway.pid})`); return 0 }
   return reportConnection(io, p, since, messengers)
 }
 
 function stop(io: GatewayIO, p: Paths): number {
-  const gateway = service(io, GATEWAY_LABEL)
-  const probe = service(io, HEALTH_LABEL)
+  const ctl = serviceController(io)
+  const gateway = ctl.inspect('gateway')
+  const probe = ctl.inspect('health')
   if (!gateway.loaded && !probe.loaded) { io.out('not running'); return 0 }
   // The probe first: left running, it would try to restart the gateway, fail, and alert that it is down.
-  if (probe.loaded && !launchctl(io, ['bootout', `gui/${io.uid}/${HEALTH_LABEL}`])) return 1
-  if (gateway.loaded && !launchctl(io, ['bootout', `gui/${io.uid}/${GATEWAY_LABEL}`])) {
+  if (probe.loaded && !ctl.stop('health')) return 1
+  if (gateway.loaded && !ctl.stop('gateway')) {
     // The gateway is still up: put its probe back, or nothing restarts it when it drops.
-    if (probe.loaded && existsSync(p.healthPlist)) launchctl(io, ['bootstrap', `gui/${io.uid}`, p.healthPlist])
+    if (probe.loaded && existsSync(p.healthPlist)) ctl.start('health', p.healthPlist)
     return 1
   }
   io.out('stopped, with its health probe. Both start again at login, or with: dsh gateway start')
