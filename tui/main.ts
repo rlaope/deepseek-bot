@@ -163,7 +163,11 @@ function main(): void {
       },
       cancel() { connection?.send({ type: 'cancel' }) },
       withdraw(ids) { return connection?.send({ type: 'withdraw', ids }) === true },
-      action(id) { if (!connection?.send({ type: 'action', id })) app.notice(t().notSent, 'error') },
+      action(id) {
+        const sent = connection?.send({ type: 'action', id }) === true
+        if (!sent) app.notice(t().notSent, 'error')
+        return sent
+      },
       view(kind, id, owner) { connection?.send({ type: 'view', kind, ...(id !== undefined ? { id } : {}), ...(owner !== undefined ? { owner } : {}) }) },
       agentSend(id, text) {
         const frame: ClientFrame = { type: 'agent.send', id, text }
@@ -173,19 +177,19 @@ function main(): void {
       },
       agentInterrupt(id) { connection?.send({ type: 'agent.interrupt', id }) },
       jobKill(id, owner) { connection?.send({ type: 'job.kill', id, owner }) },
-      // Too large, the answer is refused and stays to be shortened; not connected, the question opens again on reconnect.
+      // Too large or disconnected: return false so the question stays open rather than logging an unsent answer.
       answer(id, answers) {
         const frame: ClientFrame = { type: 'answer', id, answers }
         if (connection?.send(frame) === true) return true
         const big = tooLarge(frame)
         app.notice(big ?? t().answerNotSent, 'error')
-        return big === null
+        return false
       },
     },
     onExit(code) {
       connection?.close()
-      const resume = connection?.conversation
-      if (resume) process.stdout.write(resumeHint(resume))
+      const resume = connection?.hasBeenReady && app.hasConversationActivity ? connection.conversation : null
+      if (resume) process.stdout.write(resumeHint(resume, connection?.title || undefined))
       process.exit(code)
     },
   })
@@ -193,6 +197,7 @@ function main(): void {
     socketPath,
     conversation: parsed.resume,
     tenant: parsed.tenant,
+    resume: parsed.resume !== undefined,
     onFrame: (frame) => bind(app, frame, commands ?? undefined),
     onRollback: (message) => commands?.rolledBack(message),
     onState: (state, detail) => {

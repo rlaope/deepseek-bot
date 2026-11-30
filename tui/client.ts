@@ -22,6 +22,8 @@ export interface ConnectionOptions {
   socketPath: string | (() => string | null)
   conversation?: string
   tenant?: string
+  /** True when `conversation` came from `--resume` and must resolve an existing conversation instead of creating a new one. */
+  resume?: boolean
   onFrame(frame: ServerFrame): void
   onState(state: ConnectionState, detail?: string): void
   /** A switch to another conversation was refused; the previous one is still the conversation. */
@@ -54,6 +56,7 @@ export function tooLarge(frame: ClientFrame): string | null {
 export class Connection {
   private socket: Socket | null = null
   private ready = false
+  private everReady = false
   private closed = false
   private attempt = 0
   private timer: unknown = null
@@ -64,21 +67,30 @@ export class Connection {
   conversation: string | null
   /** The tenant workspace this terminal talks in, or undefined for the home. */
   tenant: string | undefined
+  /** Custom `/rename` title of the active conversation, when known. */
+  title = ''
+  private initialResume: boolean
   /**
    * A switch asked for and not yet confirmed. It becomes the conversation on `ready`; a refused
    * hello drops it, so the terminal and the gateway never disagree about where a message goes.
    */
-  private pending: { conversation: string | null; tenant: string | undefined } | null = null
+  private pending: { conversation: string | null; tenant: string | undefined; resume?: boolean } | null = null
   private readonly o: ConnectionOptions
 
   constructor(options: ConnectionOptions) {
     this.o = options
     this.conversation = options.conversation ?? null
     this.tenant = options.tenant
+    this.initialResume = options.resume === true && this.conversation !== null
   }
 
   get connected(): boolean {
     return this.ready
+  }
+
+  /** Whether this connection has received at least one confirmed `ready` frame from the gateway. */
+  get hasBeenReady(): boolean {
+    return this.everReady
   }
 
   start(): void {
@@ -89,20 +101,24 @@ export class Connection {
   /** Send a frame; false when there is no connection to send it on, or it is too large to be read (`tooLarge`). */
   send(frame: ClientFrame): boolean {
     const line = encode(frame)
-    if (!this.ready || this.socket === null || Buffer.byteLength(line) > MAX_FRAME_BYTES) return false
+    if (this.socket === null || this.socket.destroyed || this.socket.connecting || Buffer.byteLength(line) > MAX_FRAME_BYTES) return false
+    // The gateway accepts `sessions` and `status` before `ready` so a terminal whose initial `--resume`
+    // was refused can still list sessions or check status on the open socket.
+    const preReadyOk = frame.type === 'sessions' || frame.type === 'status'
+    if (!this.ready && !preReadyOk) return false
     this.socket.write(line)
     return true
   }
 
   /**
    * Talk in another conversation on the same socket: a new one (null) or one to resume. The
-   * choice is remembered, so a reconnect asks for it again.
+   * choice is remembered, so a reconnect asks for it again. Works even when an initial `hello`
+   * was refused while the socket remains open (so `/new`, `/tenant`, `/resume` can recover).
    */
-  switchTo(conversation: string | null, tenant?: string): void {
-    this.pending = { conversation, tenant }
-    // Not connected: the next hello asks for it, and its answer confirms or refuses it.
-    if (!this.ready || this.socket === null) return
-    this.socket.write(encode(this.hello()))
+  switchTo(conversation: string | null, tenant?: string, resume = false): void {
+    this.pending = { conversation, tenant, ...(resume ? { resume: true } : {}) }
+    if (this.socket === null || this.socket.destroyed || this.socket.connecting) return
+    this.sendHello(this.socket)
   }
 
   close(): void {
@@ -116,11 +132,22 @@ export class Connection {
   }
 
   private hello(): ClientFrame {
-    const want = this.pending ?? { conversation: this.conversation, tenant: this.tenant }
+    const want = this.pending ?? { conversation: this.conversation, tenant: this.tenant, ...(this.initialResume ? { resume: true } : {}) }
     const hello: Extract<ClientFrame, { type: 'hello' }> = { type: 'hello', version: PROTOCOL_VERSION }
     if (want.conversation !== null) hello.conversation = want.conversation
     if (want.tenant !== undefined) hello.tenant = want.tenant
+    if (want.resume === true) hello.resume = true
     return hello
+  }
+
+  private sendHello(socket: Socket): void {
+    socket.write(encode(this.hello()))
+    this.stopHelloTimer()
+    this.helloTimer = (this.o.setTimer ?? setTimeout)(() => {
+      this.helloTimer = null
+      this.failed = t().noAnswer(HELLO_MS / 1000)
+      socket.destroy()
+    }, HELLO_MS)
   }
 
   private open(): void {
@@ -135,37 +162,34 @@ export class Connection {
     const reader = new FrameReader()
     socket.setEncoding('utf8')
     // Each hello before ready (the first, and one sent again after a refused switch) has HELLO_MS for an answer.
-    const sayHello = () => {
-      socket.write(encode(this.hello()))
-      this.stopHelloTimer()
-      this.helloTimer = (this.o.setTimer ?? setTimeout)(() => {
-        this.helloTimer = null
-        this.failed = t().noAnswer(HELLO_MS / 1000)
-        socket.destroy()
-      }, HELLO_MS)
-    }
-    socket.on('connect', sayHello)
+    socket.on('connect', () => this.sendHello(socket))
     socket.on('data', (chunk: string) => {
-      // The gateway is answering.
-      this.stopHelloTimer()
       for (const r of reader.push(chunk)) {
         // A line it could not read (too large, not JSON) is said, not dropped in silence.
         if (r.frame === undefined) { this.o.onFrame({ type: 'error', code: 'unreadable', message: t().unreadable(r.error) }); continue }
         const frame = r.frame as unknown as ServerFrame
         if (frame.type === 'ready') {
+          this.stopHelloTimer()
           this.ready = true
+          this.everReady = true
+          this.initialResume = false
           this.attempt = 0
           this.conversation = frame.conversation
           // The gateway's word on the workspace wins: a resumed conversation keeps its own tenant.
           this.tenant = frame.tenant ?? undefined
+          this.title = frame.title ?? ''
           this.pending = null
           this.o.onState('connected')
+        } else if (frame.type === 'info' && typeof frame.conversationTitle === 'string') {
+          this.title = frame.conversationTitle
         } else if (frame.type === 'error' && frame.hello === true) {
+          this.stopHelloTimer()
           if (this.pending !== null) {
             this.pending = null
             this.o.onRollback?.(frame.message)
-            // Before any ready this connection has no conversation yet: ask for the one it had.
-            if (!this.ready) sayHello()
+            // Before any ready this connection has no conversation yet: fall back to asking for the previous/default conversation
+            // (unless the initial CLI `--resume` itself failed, in which case we wait for the user's next command).
+            if (!this.ready && !this.initialResume) this.sendHello(socket)
           } else if (!this.ready) {
             this.o.onState('disconnected', t().refused(frame.message))
           }

@@ -121,6 +121,17 @@ export class Transcript {
     this.dirty = true
   }
 
+  /** Insert blocks immediately after `anchorId` (or at the start if absent), preserving newer blocks below. */
+  insertAfter(anchorId: string, blocks: Block[]): void {
+    if (blocks.length === 0) return
+    const idx = this.blocks.findIndex((b) => b.id === anchorId)
+    const at = idx === -1 ? 0 : idx + 1
+    this.blocks.splice(at, 0, ...blocks)
+    if (this.blocks.length > Transcript.MAX_BLOCKS) this.dropOldest(this.blocks.length - Transcript.MAX_BLOCKS)
+    this.selection = null
+    this.dirty = true
+  }
+
   /** Start over: no blocks, at the bottom, nothing selected. */
   clear(): void {
     this.blocks = []

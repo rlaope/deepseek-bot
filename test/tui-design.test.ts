@@ -122,7 +122,7 @@ const dir = mkdtempSync(join(tmpdir(), 'deepbot-tui-design-'))
   const help80 = help(74).split('\n')
   const cmdRows80 = help80.slice(0, help80.indexOf(''))
   check('/help 2-column grid fits cleanly within 80-col card room (74 cols)',
-    cmdRows80.every((r) => stringWidth(r) <= 74) && cmdRows80.some((r) => r.includes('/resume <n|id>')),
+    cmdRows80.every((r) => stringWidth(r) <= 74) && cmdRows80.some((r) => r.includes('/resume [n|last|id|title]')),
     `max=${Math.max(...cmdRows80.map(stringWidth))}`)
   const help50 = help(44).split('\n')
   check('/help falls back to single column on narrow widths', help50.every((r) => !r.includes('/resume') || stringWidth(r) <= 44))

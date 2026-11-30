@@ -39,16 +39,20 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   const now = Date.now()
   const oldTs = now - 40 * 86400_000
   writeFileSync(stFile, JSON.stringify({
-    sessions: { 'tui:old': 's-old', 'tui:keep': 's-keep' },
-    touched: { 'tui:old': oldTs, 'tui:keep': now },
-    pinned: { 'tui:old': oldTs, 'tui:keep': now },
+    sessions: { 'tui:old-pinned': 's-old-pin', 'tui:old-unpinned': 's-old', 'tui:keep': 's-keep' },
+    touched: { 'tui:old-pinned': oldTs, 'tui:old-unpinned': oldTs, 'tui:keep': now },
+    pinned: { 'tui:old-pinned': oldTs, 'tui:orphan-pin': oldTs, 'tui:keep': now },
   }))
   const loaded = loadStateFile(stFile)
   check('loadStateFile preserves pinned timestamps',
-    loaded.pinned?.['tui:old'] === oldTs && loaded.pinned?.['tui:keep'] === now)
+    loaded.pinned?.['tui:old-pinned'] === oldTs && loaded.pinned?.['tui:keep'] === now)
   pruneStateData(loaded, 30)
-  check('pruneStateData drops expired pinned entries and keeps active ones',
-    loaded.pinned?.['tui:old'] === undefined && loaded.pinned?.['tui:keep'] === now)
+  check('pruneStateData protects pinned sessions while dropping expired unpinned and orphan entries',
+    loaded.sessions['tui:old-pinned'] === 's-old-pin'
+    && loaded.pinned?.['tui:old-pinned'] === oldTs
+    && loaded.sessions['tui:old-unpinned'] === undefined
+    && loaded.pinned?.['tui:orphan-pin'] === undefined
+    && loaded.pinned?.['tui:keep'] === now)
 
   // Corrupted non-object `pinned` in sessions.json must be sanitized so pruneStateData never throws.
   const corruptPinFile = join(dir, 'sessions-corrupt-pin.json')

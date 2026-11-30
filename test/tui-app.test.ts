@@ -482,7 +482,7 @@ for (const [cols, rows] of [[40, 14], [24, 9], [12, 6]]) {
     intercept: (text) => { intercepted.push(text); return text.startsWith('/') },
     remember: (text) => remembered.push(text),
   } })
-  check('commands: every /command has a description for completion', COMMANDS.every((c) => commandInfo().some((i) => i.name === c)) && help().includes('/resume <n|id>'))
+  check('commands: every /command has a description for completion', COMMANDS.every((c) => commandInfo().some((i) => i.name === c)) && help().includes('/resume [n|last|id|title]'))
   t.key('/')
   check('complete: "/" lists the commands above the input box', t.term.screen.text().includes('/new') && t.term.screen.text().includes('/sessions') && t.term.screen.text().includes('/resume'))
   t.key('re')

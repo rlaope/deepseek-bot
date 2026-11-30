@@ -135,13 +135,17 @@ async function until(predicate, ms = 3000) {
   bind({ withdrawn: (...a) => told.push(a) }, { type: 'withdrawn', ids: ['b-1'], asked: [], stop: true })
   bind({ withdrawn: (...a) => told.push(a) }, { type: 'withdrawn', ids: ['a-2'], asked: ['a-2'] })
   check('withdrawn: the app is told the ids, what was asked, and a stop\'s from a withdraw\'s', JSON.stringify(told) === JSON.stringify([[['b-1'], [], true], [['a-2'], ['a-2'], false]]), JSON.stringify(told))
-  // /clear is the same conversation (what the gateway gave back stays); /new is another.
+  // /clear is immediate for the same conversation; /new, /resume and /tenant defer clear(false) until ready confirms the switch.
   cleared.length = 0
+  cmds.ready({ type: 'ready', version: 1, conversation: 'c0', workspace: '/w', tenant: null, model: 'm', busy: 0 })
   cmds.intercept('/clear')
   cmds.intercept('/new')
+  cmds.ready({ type: 'ready', version: 1, conversation: 'c1', workspace: '/w', tenant: null, model: 'm', busy: 0 })
   cmds.intercept('/resume tui-another')
+  cmds.ready({ type: 'ready', version: 1, conversation: 'tui-another', workspace: '/w', tenant: null, model: 'm', busy: 0 })
   cmds.intercept('/tenant acme')
-  check('/clear: clears the screen of this conversation; /new, /resume and /tenant of another', JSON.stringify(cleared) === JSON.stringify([[true], [], [], []]), JSON.stringify(cleared))
+  cmds.ready({ type: 'ready', version: 1, conversation: 'c2', workspace: '/w', tenant: 'acme', model: 'm', busy: 0 })
+  check('/clear: clears the screen of this conversation; /new, /resume and /tenant clear(false) on confirmed ready', JSON.stringify(cleared) === JSON.stringify([[true], [false], [false], [false]]), JSON.stringify(cleared))
   cmds.stepEffort()
   check('effort: shift+tab asks the gateway for the next effort', JSON.stringify(sent.at(-1)) === JSON.stringify({ type: 'effort', step: 1 }), JSON.stringify(sent.at(-1)))
   // A model picker open when the model or effort changes under it (another terminal, a click on the
@@ -443,23 +447,23 @@ for (const platform of ['win32', 'darwin']) {
   check('/tenant: refused, the terminal keeps the conversation the gateway still has', await until(() => term.screen.text().includes('could not switch')) && connection.conversation === beforeTenant && connection.tenant === undefined)
   term.type('거부 뒤 메시지\r')
   check('/tenant: and the next message goes to that same conversation', await until(() => received.some((m) => m.text === '거부 뒤 메시지' && m.target.threadTs === beforeTenant)))
-  // A refused /resume (that conversation is in a tenant, and this gateway has none): the conversation
-  // it stays in is shown once — not first as if it were the resumed one, then again on the refusal.
+  // A refused /resume (that conversation is in a tenant, and this gateway has none): the screen is not
+  // cleared until ready confirms the switch, so the previous conversation stays intact without redundant history fetches.
   term.type('/sessions\r')
   await until(() => /3\. 다른 팀 대화/.test(term.screen.text()))
   const callsBefore = historyCalls.length
   term.type('/resume 3\r')
-  await until(() => historyCalls.length > callsBefore)
+  await until(() => term.screen.text().includes('could not switch'))
   await sleep(150)
   const refusedCalls = historyCalls.slice(callsBefore)
-  check('/resume refused: the conversation it stays in is asked for once', JSON.stringify(refusedCalls) === JSON.stringify([beforeTenant]) && connection.conversation === beforeTenant, JSON.stringify(refusedCalls))
+  check('/resume refused: keeps the current conversation intact with zero redundant history fetches', refusedCalls.length === 0 && connection.conversation === beforeTenant, JSON.stringify(refusedCalls))
   const before = received.length
   term.type('/usage\r')
   check('/usage: sent as the usage word the core answers', await until(() => received.length === before + 1 && received[received.length - 1].text === '사용량'))
   term.type('/Users/me/notes.txt 열어줘\r')
   check('a path is not a command: it is sent as text', await until(() => received.some((m) => m.text === '/Users/me/notes.txt 열어줘')))
   term.type('/help\r')
-  check('/help: lists the commands', await until(() => term.screen.text().includes('/resume <n|id>')))
+  check('/help: lists the commands', await until(() => term.screen.text().includes('/resume [n|last|id|title]')))
 
   connection.close()
   app.stop(0)

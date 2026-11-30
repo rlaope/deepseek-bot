@@ -46,6 +46,13 @@ export class Editor {
   get canUndo(): boolean { return this.undoStack.length > 0 }
   get canRedo(): boolean { return this.redoStack.length > 0 }
 
+  /** Clear edit undo/redo history (called on conversation switches so drafts do not leak across sessions). */
+  clearUndo(): void {
+    this.undoStack = []
+    this.redoStack = []
+    this.lastEditKind = 'none'
+  }
+
   /** Restore the previous edit snapshot (Ctrl+_ / Alt+Z). Returns true when restored. */
   undo(): boolean {
     const prev = this.undoStack.pop()

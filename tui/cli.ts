@@ -3,10 +3,9 @@
  * the tests can import them without starting a terminal.
  */
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join, resolve, win32 } from 'node:path'
 import type { App } from './app.js'
-import { NAME, type ClientFrame, type ConversationItem, type InlineAttachment, type ModelChoice, type ModelItem, type ServerFrame } from './protocol.js'
+import { expandDshHome, NAME, type ClientFrame, type ConversationItem, type InlineAttachment, type ModelChoice, type ModelItem, type ServerFrame } from './protocol.js'
 import { interviewPrompt } from './interview.js'
 import { expandPromptTemplate, loadCustomPrompts } from './prompts.js'
 import { exportTranscriptHtml, exportTranscriptMarkdown, loadLocalImageAttachment } from './transcript-tools.js'
@@ -19,15 +18,27 @@ import { GATEWAY_COMMANDS } from '../service/gateway.js'
 
 export interface Args { name?: string; socket?: string; tenant?: string; resume?: string; help: boolean }
 
+const VALUE_FLAGS = { '--name': 'name', '--socket': 'socket', '--tenant': 'tenant', '--resume': 'resume' } as const
+
 export function parseArgs(argv: string[]): Args | { error: string } {
   const args: Args = { help: false }
   for (let i = 0; i < argv.length; i++) {
-    const flag = argv[i]
-    if (flag === '-h' || flag === '--help') { args.help = true; continue }
+    const raw = argv[i]
+    if (raw === '-h' || raw === '--help') { args.help = true; continue }
+    const eq = raw.indexOf('=')
+    if (eq !== -1) {
+      const flag = raw.slice(0, eq)
+      const val = raw.slice(eq + 1)
+      const key = Object.hasOwn(VALUE_FLAGS, flag) ? VALUE_FLAGS[flag as keyof typeof VALUE_FLAGS] : undefined
+      if (key === undefined) return { error: t().unknownOption(raw) }
+      if (val === '') return { error: t().needsValue(flag) }
+      args[key] = val
+      continue
+    }
     const value = argv[i + 1]
-    const key = ({ '--name': 'name', '--socket': 'socket', '--tenant': 'tenant', '--resume': 'resume' } as const)[flag]
-    if (key === undefined) return { error: t().unknownOption(flag) }
-    if (value === undefined || value.startsWith('--')) return { error: t().needsValue(flag) }
+    const key = Object.hasOwn(VALUE_FLAGS, raw) ? VALUE_FLAGS[raw as keyof typeof VALUE_FLAGS] : undefined
+    if (key === undefined) return { error: t().unknownOption(raw) }
+    if (value === undefined || value.startsWith('--')) return { error: t().needsValue(raw) }
     args[key] = value
     i++
   }
@@ -41,6 +52,11 @@ export function usage(): string {
 
 /** The terminal's own flags; `dsh` with anything else is the harness CLI's command line. */
 const OWN = new Set(['-h', '--help', '--name', '--socket', '--tenant', '--resume'])
+const isOwnFlag = (arg: string): boolean => {
+  if (OWN.has(arg)) return true
+  const eq = arg.indexOf('=')
+  return eq !== -1 && Object.hasOwn(VALUE_FLAGS, arg.slice(0, eq))
+}
 
 /**
  * Whether the harness has a profile of this name: it boots one only where `<home>/profiles/<name>/package.json`
@@ -48,9 +64,7 @@ const OWN = new Set(['-h', '--help', '--name', '--socket', '--tenant', '--resume
  * harness finds it: a blank `DSH_HOME` is unset, a leading `~` is the home directory, and the result is absolute.
  */
 export function harnessProfile(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  const configured = env.DSH_HOME !== undefined && env.DSH_HOME.trim() !== '' ? env.DSH_HOME : join(homedir(), '.dsh')
-  const home = configured === '~' ? homedir() : configured.startsWith('~/') || configured.startsWith('~\\') ? join(homedir(), configured.slice(2)) : configured
-  return existsSync(join(resolve(home), 'profiles', name, 'package.json'))
+  return existsSync(join(resolve(expandDshHome(env)), 'profiles', name, 'package.json'))
 }
 
 /**
@@ -62,7 +76,7 @@ export function harnessProfile(name: string, env: NodeJS.ProcessEnv = process.en
  * `dsh --profile update`).
  */
 export function route(argv: string[], hasProfile: (name: string) => boolean = harnessProfile): 'tui' | 'gateway' | 'update' | 'harness' {
-  if (argv.length === 0 || OWN.has(argv[0])) return 'tui'
+  if (argv.length === 0 || isOwnFlag(argv[0])) return 'tui'
   if (argv[0] === 'update' && (argv.length === 1 || (argv.length === 2 && (argv[1] === '-h' || argv[1] === '--help')))) return 'update'
   if (argv[0] !== 'gateway') return 'harness'
   return GATEWAY_COMMANDS.has(argv[1]) || !hasProfile('gateway') ? 'gateway' : 'harness'
@@ -88,7 +102,7 @@ export function harnessCli(env: NodeJS.ProcessEnv = process.env, platform: strin
 }
 
 /** What is printed on the way out, so the conversation can be picked up again. */
-export const resumeHint = (conversation: string): string => t().resumeHint(conversation)
+export const resumeHint = (conversation: string, title?: string): string => t().resumeHint(conversation, title)
 
 /** Frames from the gateway, onto the screen. */
 export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
@@ -127,11 +141,10 @@ export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
       else app.jobOutput(frame.id, frame.text, frame.append, frame.status)
       return
     case 'ready':
-      commands?.ready()
-      app.setBusy(frame.busy)
+      commands?.ready(frame)
+      app.reconnected(frame.busy)
       app.setStatus({ connected: true, workspace: frame.workspace, session: frame.conversation, model: frame.model, effort: frame.effort ?? null })
       app.setAnsweredAtOnce(frame.stop ?? [], frame.instant ?? [])
-      if (frame.tenant !== null) app.notice(t().tenantTalking(frame.tenant), 'info')
       return
     case 'typing':
       if (frame.on) app.turnStarted()
@@ -167,10 +180,19 @@ export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
 export const COMMANDS = ['new', 'sessions', 'resume', 'rename', 'pin', 'tenant', 'interview', 'prompts', 'memory', 'remember', 'recall', 'forget', 'watches', 'status', 'stats', 'export', 'attach', 'edit', 'theme', 'compact', 'bell', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
 export type CommandName = (typeof COMMANDS)[number]
 
+const NO_ARG_COMMANDS = new Set<CommandName>(['new', 'prompts', 'watches', 'status', 'stats', 'edit', 'compact', 'usage', 'clear', 'help', 'quit', 'exit'])
+
 export function parseCommand(text: string): { name: CommandName; args: string } | null {
-  const m = /^\/([a-z]+)(?:\s+(.*))?$/s.exec(text.trim())
-  if (m === null || !(COMMANDS as readonly string[]).includes(m[1])) return null
-  return { name: m[1] as CommandName, args: (m[2] ?? '').trim() }
+  const trimmed = text.trim()
+  // Require horizontal whitespace (space/tab) after a command name so `/tenant\nacme` is sent as prose, not a command.
+  const m = /^\/([a-z]+)(?:[ \t]+(.*))?$/is.exec(trimmed)
+  if (m === null) return null
+  const name = m[1].toLowerCase()
+  if (!(COMMANDS as readonly string[]).includes(name)) return null
+  const args = (m[2] ?? '').trim()
+  // Reject multiline paste or trailing prose on no-arg commands (e.g. "/quit\nnotes" must not quit dsh).
+  if (NO_ARG_COMMANDS.has(name as CommandName) && args !== '') return null
+  return { name: name as CommandName, args }
 }
 
 /** Which commands need an argument. /tenant, /model and /theme take one they can do without: chosen from the list, they run. */
@@ -248,7 +270,7 @@ export interface ConversationLink {
   conversation: string | null
   tenant: string | undefined
   send(frame: ClientFrame): boolean
-  switchTo(conversation: string | null, tenant?: string): void
+  switchTo(conversation: string | null, tenant?: string, resume?: boolean): void
 }
 
 export interface Commands {
@@ -257,7 +279,7 @@ export interface Commands {
   listed(items: ConversationItem[]): void
   /** The models the gateway listed for /model, and what this conversation runs on. */
   models(items: ModelItem[], current: ModelChoice): void
-  ready(): void
+  ready(frame?: Extract<ServerFrame, { type: 'ready' }>): void
   /** A switch was refused: the screen goes back to the conversation that is still current. */
   rolledBack(message: string): void
   /** shift+tab: the conversation's next effort, which the gateway works out. */
@@ -278,14 +300,22 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
   /** The model picker this terminal opened last, so a change under it can close it. */
   let modelPicker: PickerSpec | null = null
   let wantHistory = options.resumeOnStart === true
+  let lastConversation: string | null = null
+  let lastTenant: string | null | undefined = undefined
+  let pendingSwitchNotice: string | null = null
   const offline = () => app.notice(t().notConnected, 'error')
   const send = (frame: ClientFrame) => { if (!link.send(frame)) offline() }
 
-  function resume(id: string, tenant: string | undefined): void {
-    if (!NAME.test(id)) { app.notice(t().resumeUsage, 'error'); return }
-    app.clear()
-    // The listed conversation's own workspace; a bare id lets the gateway use the recorded one.
-    link.switchTo(id, tenant)
+  function resume(query: string, tenant: string | undefined): void {
+    const clean = query.trim()
+    if (clean === '' || clean.length > 80 || /[\x00-\x1f\x7f-\x9f]/.test(clean)) {
+      app.notice(t().resumeUsage, 'error')
+      return
+    }
+    // Defer clearing the screen until the gateway confirms the new conversation on `ready`,
+    // so a refused switch (`rolledBack`) never destroys an active turn's UI.
+    pendingSwitchNotice = null
+    link.switchTo(clean, tenant, true)
     // Asked for on ready: sent now it would reach the old conversation, and a refusal would show it twice.
     wantHistory = true
   }
@@ -299,6 +329,8 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
         const rawArgs = (customMatch[2] ?? '').trim()
         if (app.status.workspace === '') {
           app.notice(t().notConnected, 'error')
+          app.editor.set(text)
+          app.terminal.requestRender(true)
           return true
         }
         const found = loadCustomPrompts(app.status.workspace, { fresh: true }).find((p) => p.name === slug)
@@ -308,7 +340,10 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
         }
         const expanded = expandPromptTemplate(found.body, rawArgs)
         const display = rawArgs !== '' ? `/p:${slug} ${rawArgs}` : `/p:${slug}`
-        app.sendAs(display, expanded)
+        if (!app.sendAs(display, expanded)) {
+          app.editor.set(text)
+          app.terminal.requestRender(true)
+        }
         return true
       }
       const command = parseCommand(text)
@@ -316,30 +351,46 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
       const { name, args } = command
       switch (name) {
         case 'new':
-          app.clear()
+          wantHistory = false
+          pendingSwitchNotice = `${t().newConversation}${link.tenant !== undefined ? ` · tenant ${link.tenant}` : ''}`
           link.switchTo(null, link.tenant)
-          app.notice(`${t().newConversation}${link.tenant !== undefined ? ` · tenant ${link.tenant}` : ''}`, 'info')
           break
         case 'tenant':
           // A conversation's workspace is fixed when it starts (a session resumes in the directory it
           // was created in), so changing tenant means a new conversation there.
-          app.clear()
+          wantHistory = false
+          pendingSwitchNotice = args === '' ? `${t().newConversation} · ${t().defaultWorkspace}` : `${t().newConversation} · tenant ${args}`
           link.switchTo(null, args === '' ? undefined : args)
-          app.notice(args === '' ? `${t().newConversation} · ${t().defaultWorkspace}` : `${t().newConversation} · tenant ${args}`, 'info')
           break
         case 'sessions':
           sessionFilter = args
-          if (!link.send({ type: 'sessions' })) { sessionFilter = ''; offline() }
+          if (!link.send({ type: 'sessions', ...(args !== '' ? { query: args } : {}) })) { sessionFilter = ''; offline() }
           break
         case 'resume': {
-          const n = Number(args)
-          const item = Number.isInteger(n) && n >= 1 && n <= listed.length ? listed[n - 1] : listed.find((i) => i.conversation === args)
-          resume(item?.conversation ?? args, item?.tenant ?? undefined)
+          if (args === '') {
+            sessionFilter = ''
+            if (!link.send({ type: 'sessions' })) offline()
+            break
+          }
+          // List indices are 1..50; leave 4+ digit numeric strings for server-side UUID-prefix resolution.
+          if (/^\d{1,3}$/.test(args)) {
+            if (listed.length === 0) { app.notice(t().resumeListFirst, 'error'); break }
+            const n = Number(args)
+            if (!Number.isInteger(n) || n < 1 || n > listed.length) {
+              app.notice(t().resumeOutOfRange(n, listed.length), 'error')
+              break
+            }
+            const item = listed[n - 1]
+            resume(item.conversation, item.tenant ?? undefined)
+            break
+          }
+          const exact = listed.find((i) => i.conversation === args)
+          resume(exact?.conversation ?? args, exact?.tenant ?? undefined)
           break
         }
         case 'rename':
           if (args === '') { app.notice(t().renameUsage, 'error'); break }
-          send({ type: 'rename', title: args })
+          if (!link.send({ type: 'rename', title: args })) { offline(); app.editor.set(text); app.terminal.requestRender(true) }
           break
         case 'pin': {
           const val = args.toLowerCase()
@@ -372,8 +423,12 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
         }
         case 'interview':
           if (args === '') { app.notice(t().interviewUsage, 'error'); break }
-          app.startInterview(args)
-          app.sendAs(`${t().interview}: ${args}`, interviewPrompt(args))
+          if (app.sendAs(`${t().interview}: ${args}`, interviewPrompt(args))) {
+            app.startInterview(args)
+          } else {
+            app.editor.set(text)
+            app.terminal.requestRender(true)
+          }
           break
         case 'prompts': {
           if (app.status.workspace === '') { app.notice(t().notConnected, 'error'); break }
@@ -425,15 +480,15 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
         }
         case 'remember':
           if (args.length < 2) { app.notice(t().rememberUsage, 'error'); break }
-          send({ type: 'remember', fact: args })
+          if (!link.send({ type: 'remember', fact: args })) { offline(); app.editor.set(text); app.terminal.requestRender(true) }
           break
         case 'recall':
           if (args === '') { app.notice(t().recallUsage, 'error'); break }
-          send({ type: 'recall', query: args })
+          if (!link.send({ type: 'recall', query: args })) { offline(); app.editor.set(text); app.terminal.requestRender(true) }
           break
         case 'forget':
           if (args.length < 2) { app.notice(t().forgetUsage, 'error'); break }
-          send({ type: 'forget', query: args })
+          if (!link.send({ type: 'forget', query: args })) { offline(); app.editor.set(text); app.terminal.requestRender(true) }
           break
         case 'watches':
           send({ type: 'watches' })
@@ -472,8 +527,11 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           const caption = (qm?.[2] ?? '').trim()
           const loaded = loadLocalImageAttachment(rawPath, app.status.workspace)
           if ('error' in loaded) { app.notice(t().attachFailed(loaded.error), 'error'); break }
-          const text = caption !== '' ? caption : `(attached image: ${loaded.attachment.name})`
-          app.sendAs(`[image: ${loaded.attachment.name}] ${caption}`.trim(), text, [loaded.attachment])
+          const textToSend = caption !== '' ? caption : `(attached image: ${loaded.attachment.name})`
+          if (!app.sendAs(`[image: ${loaded.attachment.name}] ${caption}`.trim(), textToSend, [loaded.attachment])) {
+            app.editor.set(text)
+            app.terminal.requestRender(true)
+          }
           break
         }
         case 'edit':
@@ -485,6 +543,7 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
             const active = currentTheme()
             app.openPicker({
               title: t().pickTheme,
+              modal: true,
               rows: THEME_LIST.map((item) => ({
                 label: item.label,
                 detail: item.description,
@@ -550,6 +609,7 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
       if (items.length === 0) { app.notice(t().noSessions, 'info'); return }
       app.openPicker({
         title: t().pickSession,
+        modal: true,
         ...(initialQuery !== '' ? { initialQuery } : {}),
         rows: items.map((item) => {
           const base = item.title === '' ? t().untitled : item.title
@@ -567,6 +627,7 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
       app.setStatus({ model: current.model, effort: current.effort })
       modelPicker = {
         title: t().pickModel,
+        modal: true,
         rows: [
           ...items.map((item) => {
             const on = item.provider === current.provider && item.id === current.model
@@ -592,15 +653,32 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
     stepEffort() {
       send({ type: 'effort', step: 1 })
     },
-    ready() {
+    ready(frame) {
       sessionFilter = ''
-      if (wantHistory && link.send({ type: 'history' })) wantHistory = false
+      const conv = frame?.conversation ?? link.conversation
+      const changed = lastConversation !== null && conv !== null && conv !== lastConversation
+      if (changed) app.clear(false)
+      if (pendingSwitchNotice !== null) {
+        app.notice(pendingSwitchNotice, 'info')
+        pendingSwitchNotice = null
+      }
+      const tenant = frame?.tenant ?? null
+      if (tenant !== null && (conv !== lastConversation || tenant !== lastTenant)) {
+        app.notice(t().tenantTalking(tenant), 'info')
+      }
+      // Only fetch history on initial connect (`lastConversation === null`) or when switching to a
+      // different conversation; re-selecting the current one must not stack duplicate history blocks.
+      const needHistory = wantHistory && (lastConversation === null || changed)
+      if (wantHistory && !needHistory) wantHistory = false
+      if (conv !== null) lastConversation = conv
+      lastTenant = tenant
+      if (needHistory && link.send({ type: 'history' })) wantHistory = false
     },
     rolledBack(message) {
       sessionFilter = ''
-      app.clear()
+      pendingSwitchNotice = null
+      wantHistory = false
       app.notice(t().couldNotSwitch(message), 'error')
-      wantHistory = !link.send({ type: 'history' })
     },
   }
 }

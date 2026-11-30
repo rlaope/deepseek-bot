@@ -4,17 +4,16 @@
  * cut back to them once it holds twice as many, so it never grows without bound.
  */
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { atomicWriteFileSync } from '../core/state.js'
+import { expandDshHome } from './protocol.js'
 
 export const HISTORY_KEEP = 500
 /** One entry is kept up to this much: a pasted file is not something to search for later. */
 const MAX_ENTRY_CHARS = 20_000
 
 export function historyFile(env: Record<string, string | undefined> = process.env): string {
-  const home = env.DSH_HOME?.trim()
-  return join(home ? home : join(homedir(), '.dsh'), 'deepbot-tui', 'history.jsonl')
+  return join(expandDshHome(env), 'deepbot-tui', 'history.jsonl')
 }
 
 function read(file: string): string[] {
@@ -52,9 +51,7 @@ export function appendHistory(file: string, text: string): void {
 const MAX_DRAFTS = 50
 
 export function draftsFile(env: Record<string, string | undefined> = process.env): string {
-  const configured = env.DSH_HOME !== undefined && env.DSH_HOME.trim() !== '' ? env.DSH_HOME.trim() : join(homedir(), '.dsh')
-  const home = configured === '~' ? homedir() : configured.startsWith('~/') || configured.startsWith('~\\') ? join(homedir(), configured.slice(2)) : configured
-  return join(home, 'deepbot-tui', 'drafts.json')
+  return join(expandDshHome(env), 'deepbot-tui', 'drafts.json')
 }
 
 function readDrafts(file: string): Record<string, { text: string; at: number }> {
