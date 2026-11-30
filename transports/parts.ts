@@ -38,8 +38,15 @@ export function numberedParts(text: string, limit: number): string[] {
       const crossing = end < text.length ? shape.fenceAt(end) : null
       if (crossing !== null && reopenOf(crossing) !== '') {
         // Room for the closing mark, and for its line end when the part does not end on one.
-        end = cutBefore(text, shape.blocked, i, Math.max(i + 1, max - crossing.mark.length - 1))
-        const inside = end < text.length ? shape.fenceAt(end) : null
+        let need = crossing.mark.length + 1
+        end = cutBefore(text, shape.blocked, i, Math.max(i + 1, max - need))
+        let inside = end < text.length ? shape.fenceAt(end) : null
+        // Pulling back across a shorter fence into an earlier longer fence (e.g. ``` -> ```` -> `````) needs the longer closing mark.
+        while (inside !== null && inside.mark.length + 1 > need && reopenOf(inside) !== '') {
+          need = inside.mark.length + 1
+          end = cutBefore(text, shape.blocked, i, Math.max(i + 1, max - need))
+          inside = end < text.length ? shape.fenceAt(end) : null
+        }
         if (inside !== null && reopenOf(inside) !== '') close = `${text[end - 1] === '\n' ? '' : '\n'}${inside.mark}`
       }
       parts.push(`${reopen}${text.slice(i, end)}${close}`)

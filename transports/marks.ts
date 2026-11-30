@@ -22,7 +22,7 @@
  * and let go, never swapped for another.
  */
 import type { ProgressMark, Target } from '../types/transport.js'
-import { bareEmoji, MARKS_MODES, REACTIONS, type MarksMode } from '../shared/markers.js'
+import { bareEmoji, isSingleUnicodeEmoji, MARKS_MODES, REACTIONS, type MarksMode } from '../shared/markers.js'
 
 export { MARKS_MODES, REACTIONS, type MarksMode }
 
@@ -54,6 +54,8 @@ export interface MarkHost {
   mode?: MarksMode
   /** The model's reactions this platform can put (of `REACTIONS`), each with the name it is sent by. */
   reactions: Partial<Record<(typeof REACTIONS)[number], string>>
+  /** True when the platform natively accepts any single Unicode emoji (Discord). */
+  anyUnicode?: boolean
 }
 
 // Spread over a minute: three tries within one rate window would all be refused together.
@@ -113,7 +115,8 @@ export function reactionMarks(host: MarkHost): Marks {
   }
 
   function react(target: Target, ts: string, emoji: string): void {
-    const name = (Object.hasOwn(host.reactions, emoji) ? (host.reactions as Record<string, string | undefined>)[emoji] : undefined) ?? reactionMap.get(bareEmoji(emoji))
+    const mapped = (Object.hasOwn(host.reactions, emoji) ? (host.reactions as Record<string, string | undefined>)[emoji] : undefined) ?? reactionMap.get(bareEmoji(emoji))
+    const name = mapped ?? (host.anyUnicode === true && isSingleUnicodeEmoji(emoji) ? emoji : undefined)
     if (name === undefined) { log(`reaction ${emoji} not put on ${ts}: not one this platform can put`); return }
     if (refused) { log(`reaction ${emoji} not put on ${ts}: ${host.refusal}`); return }
     const key = `${target.channel}:${ts}`

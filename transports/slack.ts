@@ -26,6 +26,7 @@ import { writeAttachments, type AttachmentSource } from './attachments.js'
 import { tablesAsLists } from './tables.js'
 import { numberedParts } from './parts.js'
 import { reactionMarks, type MarkOutcome } from './marks.js'
+import { humanizeToolName, isQuietAnswer, reactionIn, stripAnsi } from '../shared/markers.js'
 import { LATER_NOT_SHOWN, OWN_MARKER, OWN_NOTE, deltaLines, pointerAfter, quoted } from './history.js'
 
 export function createSlackApi({ cfg, log, sessionCwd, signal }: { cfg: any; log: any; sessionCwd: any; signal?: AbortSignal }) {
@@ -270,31 +271,80 @@ export function createSlackApi({ cfg, log, sessionCwd, signal }: { cfg: any; log
    */
   function toSlackMarkdown(md) {
     const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    const kept: string[] = []
-    const keep = (text: string) => `\u0000${kept.push(text) - 1}\u0000`
-    // The placeholders are NUL-delimited, so a NUL in the text itself is dropped first.
-    const text = escape(tablesAsLists(String(md ?? '')).replace(/\u0000/g, '')
-      // A backtick fence's info holds no backtick (as in CommonMark): a one-line ```npm install``` is not a fence.
-      .replace(/^[ \t]*(`{3,}(?![^\n]*`)|~{3,})([^\n]*)\n([\s\S]*?\n)?[ \t]*\1[ \t]*$/gm, (code: string, fence: string, info: string, body = '') =>
-        keep(escape(fence[0] === '~' && !body.includes('```') ? `\`\`\`${info}\n${body}\`\`\`` : code)))
-      .replace(/`[^`\n]+`/g, (code: string) => keep(escape(code)))
+    const escapeUrl = (url: string) => url.replace(/&(?!amp;|lt;|gt;)/g, '&amp;')
+    const kept: Array<{ text: string; code: boolean }> = []
+    const keep = (text: string, code = false) => `\u0000${kept.push({ text, code }) - 1}\u0000`
+    const formatInline = (s: string) => {
+      const bi: string[] = []
+      return s
+        .replace(/\*\*\*(.+?)\*\*\*/g, (_, inner: string) => `\u0001${bi.push(`*_${inner}_*`) - 1}\u0001`)
+        .replace(/(^|[^*\w])\*(?=[^*\s])([^*\n]*?[^*\s])\*(?!\*)/g, '$1_$2_')
+        .replace(/\*\*(.+?)\*\*/g, '*$1*')
+        .replace(/~~(.+?)~~/g, '~$1~')
+        .replace(/\u0001(\d+)\u0001/g, (_, i: string) => bi[Number(i)])
+    }
+    // CommonMark-compliant fence scanner: closing fence may be >= opening length; backtick info holds no backtick.
+    const protectFences = (input: string): string => {
+      const lines = input.split('\n')
+      const out: string[] = []
+      let i = 0
+      while (i < lines.length) {
+        const fm = /^[ \t]*(`{3,}|~{3,})([^\n]*)$/.exec(lines[i])
+        if (fm !== null && (fm[1][0] !== '`' || !fm[2].includes('`'))) {
+          const fence = fm[1]
+          const info = fm[2]
+          let close = -1
+          for (let j = i + 1; j < lines.length; j++) {
+            const cm = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(lines[j])
+            if (cm !== null && cm[1][0] === fence[0] && cm[1].length >= fence.length) { close = j; break }
+          }
+          if (close !== -1) {
+            const body = lines.slice(i + 1, close).join('\n') + (close > i + 1 ? '\n' : '')
+            const rawBlock = lines.slice(i, close + 1).join('\n')
+            const emitted = fence[0] === '~' && !body.includes('```') ? `\`\`\`${info}\n${body}\`\`\`` : rawBlock
+            out.push(keep(escape(emitted), true))
+            i = close + 1
+            continue
+          }
+        }
+        out.push(lines[i])
+        i++
+      }
+      return out.join('\n')
+    }
+    const stripBoldInHeading = (s: string): string => s
+      // Unwrap non-code placeholders (bold+italic or bold link labels) inside headings so `*...*` never nests.
+      .replace(/\u0000(\d+)\u0000/g, (whole, i: string) => {
+        const item = kept[Number(i)]
+        if (item.code) return whole
+        return keep(item.text.replace(/\*([^*\n]+)\*/g, '$1'), false)
+      })
+      .replace(/\*([^*\n]+)\*/g, '$1')
+    // The placeholders are NUL-delimited, so NUL and SOH in the text itself are dropped first.
+    const text = escape(protectFences(tablesAsLists(stripAnsi(String(md ?? ''))).replace(/[\u0000\u0001]/g, ''))
+      .replace(/`[^`\n]+`/g, (code: string) => keep(escape(code), true))
       // A bare URL is linked by Slack itself, so it is left alone. A local path cannot be made clickable here —
       // that needs an upload, which is a separate job.
-      // No pipe in the URL: Slack would end the URL there and show the rest as the label.
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s<>|]+)\)/g, (_, label: string, url: string) => keep(`<${url}|${escape(label)}>`))
+      // Allow one level of balanced parentheses in URLs (e.g. Wikipedia links); no pipe in URL.
+      .replace(/\[([^\]]+)\]\((https?:\/\/(?:[^\s()<>|]|\([^\s()<>|]*\))+)\)/g, (_, label: string, url: string) =>
+        keep(`<${escapeUrl(url)}|${formatInline(escape(label))}>`, false))
       .replace(/<(https?:\/\/[^\s<>|]+)(?:\|([^<>\n]*))?>/g, (_, url: string, label?: string) =>
-        keep(label === undefined ? `<${url}>` : `<${url}|${escape(label)}>`)))
+        keep(label === undefined ? `<${escapeUrl(url)}>` : `<${escapeUrl(url)}|${escape(label)}>`, false)))
+      // Bold+italic set aside first so the italic rule does not turn `*_x_*` into `__x__`.
+      .replace(/\*\*\*(.+?)\*\*\*/g, (_, inner: string) => keep(`*_${inner}_*`, false))
       // Italics before bold, which would otherwise come out as italics: a mark followed by a non-space opens and one
       // after a non-space closes, so a list marker ("* item") or a product ("2 * 3") is not emphasis; neither side is
       // another star, so a star beside bold's pair (`*args, **kwargs`, `*Use **this** one*`) is not cut into italics.
       .replace(/(^|[^*\w])\*(?=[^*\s])([^*\n]*?[^*\s])\*(?!\*)/g, '$1_$2_')
       .replace(/\*\*(.+?)\*\*/g, '*$1*')
       .replace(/~~(.+?)~~/g, '~$1~')
-      .replace(/^#{1,6}\s+(.*)$/gm, '*$1*')
-      // Within a line: \s crossed line ends and ate the blank line before every list.
-      .replace(/^[ \t]*[-*][ \t]+/gm, '• ')
+      // Headings: strip inner `*...*` bold spans (including bold+italic / bold link labels) so Slack bold never nests.
+      .replace(/^#{1,6}\s+(.*)$/gm, (_, heading: string) => `*${stripBoldInHeading(heading)}*`)
+      // Preserve nested bullet indentation while leaving horizontal rules (`* * *`, `- - -`) intact.
+      .replace(/^([ \t]*)[-*][ \t]+(.*)$/gm, (whole: string, indent: string, body: string) =>
+        /^(?:[-*][ \t]*){2,}$/.test(body.trim()) ? whole : `${indent}• ${body}`)
     // A link's label can hold code set aside before it, so what is restored is restored in turn.
-    const restore = (s: string): string => s.replace(/\u0000(\d+)\u0000/g, (_, i: string) => restore(kept[Number(i)]))
+    const restore = (s: string): string => s.replace(/\u0000(\d+)\u0000/g, (_, i: string) => restore(kept[Number(i)].text))
     return restore(text)
   }
 
@@ -461,12 +511,14 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     const isMention = event.type === 'app_mention'
     // A group DM is several people, so it is a channel here: taken as a DM, every message in it was a turn.
     const isDm = isDirectChannel(event.channel) || event.channel_type === 'im'
-    const groupMention = event.channel_type === 'mpim' && !isMention && botUserId !== null && (event.text ?? '').includes(`<@${botUserId}>`)
+    const botMentionRe = botUserId !== null ? new RegExp(`<@${botUserId}(?:\\|[^>]*)?>`) : null
+    const mentionsBot = botMentionRe !== null && botMentionRe.test(event.text ?? '')
+    const groupMention = event.channel_type === 'mpim' && !isMention && mentionsBot
     if ((isMention || groupMention) && !firstMention(event.channel, event.ts)) return null
     if (!isDm && !isMention && !groupMention) {
       if (cfg.replyMode === 'mention') return null
       // One that mentions the bot comes again as its app_mention, which is the turn: taking both answered it twice.
-      if (botUserId !== null && (event.text ?? '').includes(`<@${botUserId}>`)) return null
+      if (mentionsBot) return null
       // 'thread': a message in a thread comes in unaddressed, and the core takes it only in a thread the bot takes
       // part in; one at the top of a channel needs a mention.
       if (cfg.replyMode === 'thread' && (typeof event.thread_ts !== 'string' || event.thread_ts === event.ts)) return null
@@ -474,9 +526,11 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       // bot to join, nor one the mode gives it.
       if (/^\s*<@[A-Z0-9]+(?:\|[^>]*)?>/i.test(event.text ?? '')) return null
     }
-    const text = botUserId === null
+    const decodeEntities = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+    const rawText = botUserId === null
       ? event.text ?? ''
-      : (event.text ?? '').replace(new RegExp(`<@${botUserId}>`, 'g'), '').trim()
+      : (event.text ?? '').replace(new RegExp(`<@${botUserId}(?:\\|[^>]*)?>`, 'g'), '').trim()
+    const text = decodeEntities(rawText)
     if (!text && files.length === 0) return null
     return {
       eventId,
@@ -669,11 +723,14 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
    * `text` as well, which is what a notification and a screen reader use. Only for a body that fits a
    * section; a longer one goes without, and the person answers by typing.
    */
-  function blocksFor(body: string, buttons: ActionButton[]): Record<string, unknown> {
-    if (buttons.length === 0 || body.length > 2900) return {}
+  function blocksFor(body: string, buttons: ActionButton[] | undefined, clearWhenEmpty = false): Record<string, unknown> {
+    if (buttons === undefined) return {}
+    if (buttons.length === 0) return clearWhenEmpty ? { blocks: [] } : {}
+    // Split bodies over Slack's 3000-char section cap across multiple sections so approval arguments are shown whole.
+    const sections = body.length > 2900 ? numberedParts(body, 2900) : [body]
     return {
       blocks: [
-        { type: 'section', text: { type: 'mrkdwn', text: body } },
+        ...sections.map((sectionText) => ({ type: 'section', text: { type: 'mrkdwn', text: sectionText } })),
         { type: 'actions', elements: buttons.slice(0, 5).map((button) => ({
           type: 'button',
           text: { type: 'plain_text', text: button.label.slice(0, 75) },
@@ -685,7 +742,7 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     }
   }
 
-  async function postChunked(target: Target, markdown: string, replaceTs: string | null, buttons: ActionButton[] = []): Promise<PostedMessage | null> {
+  async function postChunked(target: Target, markdown: string, replaceTs: string | null, buttons?: ActionButton[]): Promise<PostedMessage | null> {
     const text = api.toSlackMarkdown(markdown)
     // A configuration without a usable chunk size used to slice at NaN and send an *empty*
     // body, which Slack answers with `no_text` — a missing setting became a silent, total
@@ -698,8 +755,10 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     let replace = replaceTs
     for (const [i, body] of chunks.entries()) {
       const ts = replace
-      // The buttons go with the last part, where the question ends.
-      const extra = i === chunks.length - 1 ? blocksFor(body, buttons) : {}
+      // The buttons go with the last part, where the question ends; `buttons: []` on update always clears blocks on the replaced message.
+      const isUpdate = ts !== null && first === null
+      const clearing = isUpdate && Array.isArray(buttons) && buttons.length === 0
+      const extra = clearing ? { blocks: [] } : i === chunks.length - 1 ? blocksFor(body, buttons, isUpdate) : {}
       const postNew = () => api.slackPost<SlackPostResponse>(requireToken(), 'chat.postMessage', {
         channel: target.channel,
         // `thread_ts: ''` is not "no thread": Slack rejects the whole call with `no_text`, so
@@ -709,9 +768,11 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
         ...extra,
       })
       let sent: SlackPostResponse
-      if (ts !== null && first === null) {
+      if (isUpdate) {
         sent = await api.slackPost<SlackPostResponse>(requireToken(), 'chat.update', { channel: target.channel, ts, text: body, ...extra })
         if (!sent.ok) {
+          // Never fall back to posting a duplicate full approval prompt when clearing buttons in place fails.
+          if (clearing) { log(`update failed while clearing buttons: ${sent.error}`); return null }
           // The message to replace is gone (or never existed). Losing the answer to a failed
           // edit is worse than answering in a new message, which is what the other transports
           // do for the same reason.
@@ -731,6 +792,9 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
         continue
       }
       if (i === 0) first = { channel: target.channel, ts: sent.ts ?? '' }
+      else if (first !== null && i === chunks.length - 1 && Array.isArray(buttons) && buttons.length > 0 && sent.ts) {
+        first.buttonTs = sent.ts
+      }
     }
     return first
   }
@@ -951,8 +1015,12 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     get refusal() { return `reactions.add refused (${refusedFor}) — the app needs reactions:write` },
     retryMs: Number(cfg.markRetryMs) > 0 ? Number(cfg.markRetryMs) : 3000,
     mode: cfg.marks,
-    // The model's reactions, by Slack's names: every one of the list.
-    reactions: { '👍': '+1', '👎': '-1', '✅': 'white_check_mark', '❌': 'x', '👀': 'eyes', '🙏': 'pray', '🔥': 'fire', '🎉': 'tada', '😂': 'joy', '❤️': 'heart', '🤔': 'thinking_face', '🫡': 'saluting_face' },
+    // The model's reactions, by Slack's names: every one of the shared list.
+    reactions: {
+      '👍': '+1', '👎': '-1', '✅': 'white_check_mark', '❌': 'x', '👀': 'eyes', '🙏': 'pray',
+      '🔥': 'fire', '🎉': 'tada', '😂': 'joy', '❤️': 'heart', '🤔': 'thinking_face', '🫡': 'saluting_face',
+      '🚀': 'rocket', '✨': 'sparkles', '👌': 'ok_hand', '👏': 'clap', '🙌': 'raised_hands', '💡': 'bulb', '😅': 'sweat_smile',
+    },
   })
 
   /**
@@ -961,7 +1029,7 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
    * taken away. Learned against Slack itself: in a channel a stream names the person it is for and their team (the
    * core hands over the turn's origin, which names who asked); a message that is streaming can be neither edited nor
    * deleted, so it is stopped first, and the stop is tried again when refused. Text goes in batches (`streamFlushMs`),
-   * a tool step by its name only (a command line or a path is not the thread's to see); anything else said in the
+   * a tool step by its humanized label only (a command line or a host path is never leaked); anything else said in the
    * thread (an approval request, a stop's report) comes after all that was streamed; a stream nothing has moved for
    * `streamIdleMs` is stopped, and so is every open one when the transport closes. Refused for good, it says so once,
    * and answers arrive whole as before until the gateway restarts.
@@ -970,11 +1038,21 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
   const idleMs = Number(cfg.streamIdleMs) > 0 ? Number(cfg.streamIdleMs) : 120_000
   const stopRetryMs = Number(cfg.streamRetryMs) > 0 ? Number(cfg.streamRetryMs) : 2000
   const APPEND_LIMIT = 12_000
+  const MAX_STREAM_PENDING = 64_000
+  const PERMANENT_STREAM_ERRORS = new Set(['message_not_in_streaming_state', 'stopped_by_user', 'msg_too_long', 'invalid_arguments', 'channel_not_found', 'not_in_channel'])
   const STOP_PAUSES = [1, 5, 15]
   let streamRefused = false
   type Streaming = {
     target: Target; user: string; ts: string | null; pending: string; chain: Promise<void>
     timer: ReturnType<typeof setTimeout> | null; idle: ReturnType<typeof setTimeout> | null; stopped: boolean; dead: boolean
+    /** Leading buffer while line 1 might still be a `[react:...]` or `[quiet]` control token. */
+    lead: string; leadDone: boolean
+    /** Carries a single trailing `<` across frames so split `<!here>` stays inert without corrupting `a<b`. */
+    heldLt: boolean
+    /** Groups consecutive tool pills inline instead of emitting vertical walls of blank lines. */
+    lastWasTool: boolean
+    lastToolCallId: string | null
+    lastToolMarkedError: boolean
   }
   const streams = new Map<string, Streaming>()
   // Streams being ended now (by a post, idle, a reset), for close() to wait for; and each thread's posts in order, so
@@ -984,8 +1062,62 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
   /** Where to cut `text` at most `limit` long: never between the two halves of a character outside the BMP. */
   const cutAt = (text: string, limit: number) => {
     const end = Math.min(text.length, limit)
+    if (end <= 0) return 0
     const last = text.charCodeAt(end - 1)
     return end < text.length && last >= 0xd800 && last <= 0xdbff ? end - 1 : end
+  }
+  const couldBeControlPrefix = (raw: string): boolean => {
+    const trimmed = raw.trimStart()
+    if (trimmed === '') return raw.length <= 48
+    if (trimmed.length > 48) return false
+    const t = trimmed.startsWith('`') ? trimmed.slice(1) : trimmed
+    const low = t.toLowerCase()
+    if ('[react:'.startsWith(low) || '[quiet]'.startsWith(low)) return true
+    return /^\[react:[^\]\n]*(?:\]`?\.?|\]\.?`?)?[ \t]*$/i.test(t) || /^\[quiet\](?:`?\.?|\.?`?)[ \t]*$/i.test(t)
+  }
+  const isControlLine = (line: string): boolean => {
+    const trimmed = line.trim()
+    if (trimmed === '') return false
+    return isQuietAnswer(trimmed) || reactionIn(trimmed) !== null
+  }
+  const appendPending = (s: Streaming, chunk: string): void => {
+    if (chunk === '' || s.dead) return
+    const combined = (s.heldLt ? '<' : '') + chunk
+    s.heldLt = combined.endsWith('<')
+    const safe = (s.heldLt ? combined.slice(0, -1) : combined).replace(/<(?=[!@#])/g, '<\u200b')
+    if (safe === '') return
+    // Cap strictly by dropping the tail (never splicing the middle, which could synthesize `<!channel>` or split surrogates).
+    const room = MAX_STREAM_PENDING - s.pending.length
+    if (room > 0) {
+      s.pending += safe.length <= room ? safe : safe.slice(0, cutAt(safe, room))
+    }
+    if (s.timer === null && s.pending !== '') s.timer = setTimeout(() => { s.timer = null; flush(s) }, flushMs)
+  }
+  const flushLead = (s: Streaming, force: boolean): void => {
+    while (!s.leadDone && s.lead !== '') {
+      const nl = s.lead.indexOf('\n')
+      if (nl !== -1) {
+        const line = s.lead.slice(0, nl)
+        if (isControlLine(line)) {
+          s.lead = s.lead.slice(nl + 1)
+          continue
+        }
+        const out = s.lead
+        s.lead = ''
+        s.leadDone = true
+        if (s.lastWasTool) { appendPending(s, '\n\n'); s.lastWasTool = false; s.lastToolCallId = null; s.lastToolMarkedError = false }
+        appendPending(s, out)
+        return
+      }
+      if (!force && couldBeControlPrefix(s.lead)) return
+      if (force && isControlLine(s.lead)) { s.lead = ''; s.leadDone = true; return }
+      const out = s.lead
+      s.lead = ''
+      s.leadDone = true
+      if (s.lastWasTool) { appendPending(s, '\n\n'); s.lastWasTool = false; s.lastToolCallId = null; s.lastToolMarkedError = false }
+      appendPending(s, out)
+      return
+    }
   }
   function stream(target: Target, frame: StreamFrame): void {
     if (stopped || streamRefused || teamId === null || typeof target.threadTs !== 'string' || target.threadTs === '') return
@@ -995,18 +1127,53 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       if (held !== undefined) { streams.delete(key); void end(held, { flush: false, remove: true }) }
       return
     }
-    const text = frame.kind === 'text' ? frame.text : frame.kind === 'tool' ? `\n\n\`▸ ${frame.name.replace(/`/g, '')}\`\n\n` : ''
-    // Reasoning, a tool's result: no text for the thread, but the turn is moving, so the stream is not idle.
-    if (text === '') { if (held !== undefined) keepOpen(key, held); return }
+    if (frame.kind === 'tool.result') {
+      if (held !== undefined) {
+        const matchesLast = held.lastToolCallId === null || held.lastToolCallId === frame.callId
+        if (!frame.ok && held.lastWasTool && matchesLast && !held.lastToolMarkedError) {
+          held.lastToolMarkedError = true
+          appendPending(held, ' ✗')
+        }
+        keepOpen(key, held)
+      }
+      return
+    }
+    if (frame.kind !== 'text' && frame.kind !== 'tool') {
+      if (held !== undefined) keepOpen(key, held)
+      return
+    }
+    if (frame.kind === 'text' && frame.text === '') {
+      if (held !== undefined) keepOpen(key, held)
+      return
+    }
     const user = (target as { user?: unknown }).user
     if (held === undefined && (typeof user !== 'string' || user === '')) return
-    const s = held ?? { target: { channel: target.channel, threadTs: target.threadTs }, user: user as string, ts: null, pending: '', chain: Promise.resolve(), timer: null, idle: null, stopped: false, dead: false }
+    const s = held ?? {
+      target: { channel: target.channel, threadTs: target.threadTs }, user: user as string, ts: null,
+      pending: '', chain: Promise.resolve(), timer: null, idle: null, stopped: false, dead: false,
+      lead: '', leadDone: false, heldLt: false, lastWasTool: false, lastToolCallId: null, lastToolMarkedError: false,
+    }
     streams.set(key, s)
-    // The preview pings nobody: it goes as `markdown_text`, not through toSlackMarkdown, and whether Slack resolves
-    // `<!channel>` there is not known. A zero-width space after every `<`, not only one before `!`, `@` or `#`: a
-    // mention can arrive split across frames, and a batch can end between its `<` and the rest.
-    s.pending += text.replace(/</g, '<\u200b')
-    if (s.timer === null) s.timer = setTimeout(() => { s.timer = null; flush(s) }, flushMs)
+    if (frame.kind === 'tool') {
+      // Flush any buffered pre-tool lead text first so it is neither reordered after the pill nor leaked as `[react:...]`.
+      if (!s.leadDone && s.lead !== '') flushLead(s, true)
+      const label = humanizeToolName(frame.name, undefined, frame.title)
+      const pill = `\`▸ ${label.replace(/`/g, '')}\``
+      const prefix = s.ts === null && s.pending === '' && !s.heldLt ? '' : s.lastWasTool ? ' · ' : '\n\n'
+      appendPending(s, `${prefix}${pill}`)
+      s.lastWasTool = true
+      s.lastToolCallId = typeof frame.callId === 'string' ? frame.callId : null
+      s.lastToolMarkedError = false
+    } else {
+      const clean = stripAnsi(frame.text)
+      if (!s.leadDone) {
+        s.lead += clean
+        flushLead(s, false)
+      } else {
+        if (s.lastWasTool) { appendPending(s, '\n\n'); s.lastWasTool = false; s.lastToolCallId = null; s.lastToolMarkedError = false }
+        appendPending(s, clean)
+      }
+    }
     keepOpen(key, s)
   }
   function keepOpen(key: string, s: Streaming): void {
@@ -1036,9 +1203,10 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
           const r = await settled(api.slackPost<SlackPostResponse>(requireToken(), 'chat.appendStream', { channel, ts: s.ts, markdown_text: text }, sig))
           if (!r.ok) {
             log(`stream: chat.appendStream failed (${r.error})`)
-            if (r.error === 'message_not_in_streaming_state' || r.error === 'stopped_by_user') { s.dead = true; return }
-            // Not lost: it goes with the next batch.
-            s.pending = text + s.pending
+            if (PERMANENT_STREAM_ERRORS.has(String(r.error))) { s.dead = true; return }
+            // Not lost (bounded at a valid UTF-16 boundary): goes with the next batch.
+            const combined = text + s.pending
+            s.pending = combined.length > MAX_STREAM_PENDING ? combined.slice(0, cutAt(combined, MAX_STREAM_PENDING)) : combined
             return
           }
         }
@@ -1056,7 +1224,11 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
   async function endStream(s: Streaming, how: { flush: boolean; remove: boolean }): Promise<void> {
     for (const timer of [s.timer, s.idle]) if (timer !== null) clearTimeout(timer)
     s.timer = null; s.idle = null
-    if (how.flush) flush(s)
+    if (how.flush) {
+      flushLead(s, true)
+      if (s.heldLt) { s.pending += '<'; s.heldLt = false }
+      flush(s)
+    }
     const { channel } = s.target
     s.chain = s.chain.then(async () => {
       if (s.ts === null) return
@@ -1136,7 +1308,7 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       const before = posting.get(key)
       const held = streams.get(key)
       if (held !== undefined) streams.delete(key)
-      const send = () => postChunked(target, text, options?.replace ?? null, options?.buttons ?? [])
+      const send = () => postChunked(target, text, options?.replace ?? null, options?.buttons)
       const mine = (async () => {
         if (before !== undefined) await before
         if (held === undefined) return send()
@@ -1148,6 +1320,8 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
         }
         // What is pending goes out first, so the post comes after it; the stop, tried again over a minute when refused,
         // does not hold the post (an approval request waits for nobody).
+        flushLead(held, true)
+        if (held.heldLt) { held.pending += '<'; held.heldLt = false }
         flush(held)
         await held.chain
         void end(held, { flush: false, remove: false })

@@ -67,6 +67,7 @@ export function planTurnDelivery(opts: {
   quiet: boolean
   isLocal: boolean
   reactions: readonly string[] | null
+  anyUnicodeReactions?: boolean
   say: DeliveryMessages
 }): DeliveryPlan {
   const ok = opts.reason?.kind === 'completed'
@@ -80,6 +81,7 @@ export function planTurnDelivery(opts: {
       quietTurn: opts.quiet,
       reactions: opts.reactions,
       canMute: !opts.isLocal,
+      anyUnicode: opts.anyUnicodeReactions === true,
     })
     reaction = answer.reaction
     if (answer.named !== undefined && reaction === null) {

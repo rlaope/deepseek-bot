@@ -44,11 +44,23 @@ function bullet(header: string[], row: string[]): string {
 export function tablesAsLists(markdown: string): string {
   const lines = markdown.split('\n')
   const out: string[] = []
-  let fence: string | null = null
+  let fence: { char: string; len: number } | null = null
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
-    const mark = /^\s*(```|~~~)/.exec(line)?.[1]
-    if (mark !== undefined && (fence === null || fence === mark)) { fence = fence === null ? mark : null; out.push(line); continue }
+    const fm = /^[ \t]*(`{3,}|~{3,})([^\n]*)$/.exec(line)
+    if (fm !== null) {
+      const [, mark, rest] = fm
+      if (fence === null && (mark[0] !== '`' || !rest.includes('`'))) {
+        fence = { char: mark[0], len: mark.length }
+        out.push(line)
+        continue
+      }
+      if (fence !== null && mark[0] === fence.char && mark.length >= fence.len && rest.trim() === '') {
+        fence = null
+        out.push(line)
+        continue
+      }
+    }
     const next = lines[i + 1]
     const header = fence !== null || !PIPE.test(line) || next === undefined ? null : cells(line)
     if (header === null || separator(next)?.length !== header.length) { out.push(line); continue }

@@ -553,7 +553,7 @@ function message(overrides = {}) {
   // The model's reaction: kept apart from the marks, so the end's cleanup leaves a model 👀, and a model ✅ is the check.
   const rx = reactionsOf(() => 204)
   const trx = await made(rx)
-  check('react: Discord takes the whole list', JSON.stringify(trx.reactions) === JSON.stringify(['👍', '👎', '✅', '❌', '👀', '🙏', '🔥', '🎉', '😂', '❤️', '🤔', '🫡']), JSON.stringify(trx.reactions))
+  check('react: Discord takes the whole list', JSON.stringify(trx.reactions) === JSON.stringify(['👍', '👎', '✅', '❌', '👀', '🙏', '🔥', '🎉', '😂', '❤️', '🤔', '🫡', '🚀', '✨', '👌', '👏', '🙌', '💡', '😅']), JSON.stringify(trx.reactions))
   trx.mark(at, '123', { kind: 'seen' }); await pause()
   trx.react(at, '123', '👀'); await pause()
   trx.mark(at, '123', { kind: 'working', tenths: 3 }); await pause()

@@ -89,6 +89,8 @@ export interface ActionEvent {
 export interface PostedMessage {
   channel: string
   ts: string
+  /** When buttons were attached to a later chunk of a multi-part post, the id of that button-bearing chunk. */
+  buttonTs?: string
 }
 
 export interface AttachmentManifest {
@@ -203,6 +205,8 @@ export interface Transport {
 
   /** The emoji the model may put on a message here (`[react:👍]`): those of the shared list this platform has. */
   readonly reactions?: readonly string[]
+  /** True when the platform natively accepts any single Unicode emoji beyond `reactions` (Discord). */
+  readonly anyUnicodeReactions?: boolean
 
   /**
    * The model's reaction on the person's message, one of `reactions`. Not a progress mark: the marks never take it

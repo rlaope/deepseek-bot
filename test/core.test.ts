@@ -725,7 +725,7 @@ const textOf = (message) => (message?.content ?? []).map((block) => block?.text 
   check('react: "[react:👍🏽]" is the reaction 👍', JSON.stringify(put(tone)) === '["👍@3000.1"]' && said(tone).length === 0, `${JSON.stringify(put(tone))} ${JSON.stringify(said(tone))}`)
   tone.done()
   // A well-formed token for one off the list is never shown as the token: the text after it, or with none, what it named.
-  for (const [text, shown] of [['[react:💯]', '💯'], ['[react:🐙]', '🐙'], ['[react:+1]', '+1'], ['[react:👍👍]', '👍👍'], ['[react:💯]\nnice work', 'nice work']] as const) {
+  for (const [text, shown] of [['[react:💯]', '💯'], ['[react:🐙]', '🐙'], ['[react:👍👍]', '👍👍'], ['[react:💯]\nnice work', 'nice work']] as const) {
     const x = await reacting(text)
     check(`react: "${text.replace(/\n/g, '\\n')}" (off the list) posts ${JSON.stringify(shown)}, with no reaction`, put(x).length === 0 && JSON.stringify(said(x)) === JSON.stringify([shown]), `${JSON.stringify(put(x))} ${JSON.stringify(said(x))}`)
     x.done()
@@ -735,7 +735,7 @@ const textOf = (message) => (message?.content ?? []).map((block) => block?.text 
   check('react: a reaction whose answer was refused is not put, and the turn ends failed', put(pf).length === 0 && kinds(pf).at(-1) === 'failed', `${JSON.stringify(put(pf))} ${JSON.stringify(kinds(pf))}`)
   pf.done()
   // All or nothing: not alone on its line, or not well formed — the whole answer is text.
-  for (const text of ['see [react:👍]', '[react:👍] thanks', '[react:👍', '[react:]', '[react: 👍]', 'thanks\n[react:👍]']) {
+  for (const text of ['see [react:👍]', '[react:👍] thanks', '[react:👍', '[react:]', '[react:foo bar]']) {
     const x = await reacting(text)
     check(`react: "${text.replace(/\n/g, '\\n')}" is posted as text, with no reaction`, put(x).length === 0 && JSON.stringify(said(x)) === JSON.stringify([text.trim()]), `${JSON.stringify(put(x))} ${JSON.stringify(said(x))}`)
     x.done()

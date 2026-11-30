@@ -7,6 +7,25 @@ the caveat about version numbers is at the bottom.
 
 ### Added
 
+- **Slack/Discord presentation, emoji, skill/tool output & approval UX (v0.12)**:
+  - Hardened `toSlackMarkdown` (CommonMark `>=` closing fences, headings containing `**bold**`, `***bold italic***`,
+    balanced parens + `&amp;` escaping + inline-formatted labels in links, nested bullet indentation preserving horizontal
+    rules, ANSI stripping) and decoded Slack inbound HTML entities (`&amp;`/`&lt;`/`&gt;`) plus `<@BOT|label>` mentions.
+  - Fixed `tablesAsLists` single-line ```` ```cmd``` ```` fence tracking and `numberedParts` longer-outer-fence pullback.
+  - Hardened `[react:...]` parsing (spaces, case-insensitivity, common shortcodes like `+1`/`thumbsup`/`:rocket:`,
+    multi/trailing lines), expanded `REACTIONS` to 19 emojis on Slack & Discord, and enabled arbitrary single Unicode
+    emoji reactions on Discord (preserving unencoded `:` for custom `name:id` emojis).
+  - Recognized `SKILL.md` reads as `skill: <name>` and humanized internal/MCP tool names across `progress.ts` and Slack
+    streaming; fixed first-turn progress updates via `liveKeyOf` fallback; buffered line-1 `[react:...]`/`[quiet]` tokens
+    out of Slack streams, narrowed `<` escaping to `<(?=[!@#])` across batches (no `Array<T>`/`<=` corruption), grouped
+    consecutive Slack tool pills inline with `✗` failure markers, and stopped retrying permanent `msg_too_long` stream errors.
+  - Upgraded Discord `post()` with ANSI stripping, `####`–`######` heading downgrade, `replyTo` `message_reference`
+    (without pinging), and `PATCH` button clearing (`components: []`); upgraded Slack `chat.update` to clear blocks with
+    `buttons: []` and keep buttons on long approval bodies.
+  - Code-wrapped destructive commands & `askTools` arguments, stripped ANSI & OS home paths (including Windows `USERPROFILE`)
+    from approval prompts and `runFailed` notices, fixed `messages.ts` bold (`**allow**`/`**허용**`/`**允许**`), allowed
+    unmentioned requester `allow`/`deny` replies when an approval is pending (Discord guild channels, Telegram groups,
+    and Slack `thread`/muted threads), and cleared approval buttons in place on allow/deny/timeout/cancel.
 - **Modular core & durability overhaul**:
   - Extracted `shared/markers.ts`, `core/state.ts`, `core/policy.ts`, `core/harness.ts`, `core/prompt.ts`,
     `core/memory.ts`, `service/profile-yaml.ts`, `service/os-service.ts`, and `tui/transcript-tools.ts` with zero
