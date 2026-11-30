@@ -88,13 +88,15 @@ export function recallStats(indexPath: string): { rows: number; tombstones: numb
   }
 }
 
-/** Jaccard overlap on token sets, used to keep near-duplicate passages from crowding out topN. */
-function jaccard(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 || b.size === 0) return 0
-  const [small, big] = a.size <= b.size ? [a, b] : [b, a]
+/** Near-duplicate check: fuzzy Jaccard >= 0.85 for 4+ token passages; exact normalized text for shorter ones
+ * so short distinctions like "stage 1" vs "stage 2" or "승인 O" vs "승인 X" are never collapsed. */
+function isNearDuplicate(a: { tokens: Set<string>; flatText: string }, b: { tokens: Set<string>; flatText: string }): boolean {
+  if (a.flatText === b.flatText) return true
+  if (Math.min(a.tokens.size, b.tokens.size) < 4) return false
+  const [small, big] = a.tokens.size <= b.tokens.size ? [a.tokens, b.tokens] : [b.tokens, a.tokens]
   let inter = 0
   for (const w of small) if (big.has(w)) inter++
-  return inter / (a.size + b.size - inter)
+  return inter / (a.tokens.size + b.tokens.size - inter) >= 0.85
 }
 
 function loadTombstonesCached(indexPath: string): Tombstone[] {
@@ -301,7 +303,7 @@ export function createRecallContext(options: RecallOptions) {
         const cap = Math.max(1, limit)
         for (const hit of ranked) {
           if (picked.length >= cap) break
-          if (picked.some((p) => jaccard(p.entry.tokens, hit.entry.tokens) >= 0.85)) continue
+          if (picked.some((p) => isNearDuplicate(p.entry, hit.entry))) continue
           picked.push(hit)
         }
         return picked.map(({ entry, score }) => ({
@@ -380,6 +382,7 @@ export function createRecallContext(options: RecallOptions) {
             return {
               row: entry.row,
               tokens: entry.tokens,
+              flatText: entry.flatText,
               score: rawScore > 0 ? rawScore * weightOf(entry, avgLen, nowMs) : 0,
               distinctive: others + spans,
               widened: widened > 0,
@@ -394,11 +397,15 @@ export function createRecallContext(options: RecallOptions) {
         // Never every place: the passage that shares the most words keeps one (a model that chose the four newest
         // pushed out the one the words had found).
         const picked = chosen.filter((row, i) => chosen.findIndex((other) => same(other, row)) === i).slice(0, ranked.length > 0 ? Math.max(0, topN - 1) : topN)
-        const shown: Array<{ row: RecallRow; tokens: Set<string> }> = picked.map((row) => ({ row, tokens: new Set(words(String(row.text ?? ''))) }))
+        const shown: Array<{ row: RecallRow; tokens: Set<string>; flatText: string }> = picked.map((row) => ({
+          row,
+          tokens: new Set(words(String(row.text ?? ''))),
+          flatText: flat(String(row.text ?? '')),
+        }))
         for (const hit of ranked) {
           if (shown.length >= topN) break
-          if (shown.some((s) => same(s.row, hit.row) || jaccard(s.tokens, hit.tokens) >= 0.85)) continue
-          shown.push({ row: hit.row, tokens: hit.tokens })
+          if (shown.some((s) => same(s.row, hit.row) || isNearDuplicate(s, hit))) continue
+          shown.push({ row: hit.row, tokens: hit.tokens, flatText: hit.flatText })
         }
         if (shown.length === 0) return ''
         // Unprompted — no word pointing at the past — only a strong match is worth the interruption.

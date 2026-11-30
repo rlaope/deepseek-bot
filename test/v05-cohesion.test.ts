@@ -59,6 +59,18 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     JSON.stringify(hits.map((h) => h.text.slice(0, 45))))
   const st = recallStats(idx)
   check('recallStats reports indexed row count and tombstone count', st.rows === 5 && st.tombstones === 0, JSON.stringify(st))
+
+  // Short passages with distinct suffixes ("stage 1" vs "stage 2") must not be collapsed by fuzzy dedupe.
+  const idxShort = join(dir, 'v05-recall-short.jsonl')
+  writeFileSync(idxShort, [
+    { ts: now - 2000, role: 'user', sessionId: 'a1', channel: 'C1', text: 'deploy stage 1' },
+    { ts: now - 1000, role: 'user', sessionId: 'a2', channel: 'C1', text: 'deploy stage 2' },
+  ].map((r) => JSON.stringify(r)).join('\n') + '\n')
+  const rcShort = createRecallContext({ indexPath: idxShort, channel: 'C1', now: () => now, topN: 3 })
+  const shortHits = rcShort.search('deploy stage', 3)
+  check('recall does not collapse distinct short passages (<4 tokens)',
+    shortHits.length === 2 && shortHits.some((h) => h.text.includes('stage 1')) && shortHits.some((h) => h.text.includes('stage 2')),
+    JSON.stringify(shortHits.map((h) => h.text)))
 }
 
 // 2. rememberMemory(), searchNotes(), and inspectMemory() hygiene diagnostics.
@@ -72,6 +84,10 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
       && readFileSync(join(home, 'MEMORY.md'), 'utf8').includes('- 2026-11-30 production deploys require two approvals'))
   const dup = rememberMemory(home, 'production deploys require two approvals', { now })
   check('rememberMemory deduplicates repeated facts', dup.ok && dup.duplicate)
+  const dateOnly = rememberMemory(home, '2026-11-30', { now })
+  check('rememberMemory rejects date-only facts instead of colliding with empty lines', !dateOnly.ok && !dateOnly.duplicate)
+  const headingLike = rememberMemory(home, '# Memory', { now })
+  check('rememberMemory does not falsely collide with markdown headings', headingLike.ok && !headingLike.duplicate)
   writeFileSync(join(home, 'memory', 'ops.md'), '# Ops\n- rollback uses blue-green switch\n')
   const found = searchNotes(home, 'two approvals')
   check('searchNotes finds pinned facts in MEMORY.md', found.length === 1 && found[0].file === 'MEMORY.md', JSON.stringify(found))
@@ -137,7 +153,11 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     log: () => {},
     sessionCwd: async () => ws,
     stateDir,
-    rememberMemory: async (_k, fact) => { rememberedArg = fact; return `saved to MEMORY.md: - 2026-11-30 ${fact}` },
+    rememberMemory: async (_k, fact) => {
+      if (fact === 'fail-case') return 'could not remember: invalid fact'
+      rememberedArg = fact
+      return `saved to MEMORY.md: - 2026-11-30 ${fact}`
+    },
   })
   await transport.connect({ onMessage: () => {}, onStatus: () => {} })
   const listenSocket = process.platform === 'win32'
@@ -150,7 +170,11 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   conn.send({ type: 'remember', fact: 'use strict CI gates' })
   await new Promise((r) => setTimeout(r, 150))
   check('local transport handles remember frame and replies with info card',
-    rememberedArg === 'use strict CI gates' && received.some((f) => f.type === 'info' && f.title === 'remember' && f.body.includes('use strict CI gates')))
+    rememberedArg === 'use strict CI gates' && received.some((f) => f.type === 'info' && f.title === 'remember' && f.kind === 'ok' && f.body.includes('use strict CI gates')))
+  conn.send({ type: 'remember', fact: 'fail-case' })
+  await new Promise((r) => setTimeout(r, 150))
+  check('local transport emits kind=error when rememberMemory fails',
+    received.some((f) => f.type === 'info' && f.title === 'remember' && f.kind === 'error' && f.body.includes('could not remember')))
   conn.close()
   await transport.close()
 }
@@ -183,6 +207,12 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   const m3 = tr.findLines('needle', 80)
   check('Transcript.findLines reuses cached block layout across incremental queries',
     layoutCalls === 1 && m1[0] === 0 && m2[0] === 1 && m3[0] === 0,
+    `layoutCalls=${layoutCalls}`)
+
+  const m40 = tr.findLines('beta', 40)
+  const m80Again = tr.findLines('needle', 80)
+  check('Transcript.findLines at alternate width does not clobber viewport width-80 cache',
+    m40[0] === 1 && m80Again[0] === 0 && layoutCalls === 2,
     `layoutCalls=${layoutCalls}`)
 }
 
@@ -243,6 +273,28 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   term.type('\x0b') // Ctrl+K
   clock.advance(20)
   check('Ctrl+K with text in editor still runs killToEnd()', app.picker === null && app.editor.text === 'hello', JSON.stringify(app.editor.text))
+
+  // Ctrl+P with an existing draft stays modal: typing filters palette, Esc/Enter preserves draft without submitting it.
+  app.editor.set('unfinished draft')
+  term.type('\x10') // Ctrl+P
+  clock.advance(20)
+  term.type('compact')
+  clock.advance(20)
+  check('modal Ctrl+P keeps existing editor draft intact while filtering',
+    app.picker !== null && app.editor.text === 'unfinished draft',
+    JSON.stringify(app.editor.text))
+  term.type('\r')
+  clock.advance(20)
+  check('modal Ctrl+P executes selected zero-arg command without touching or submitting draft',
+    app.picker === null && app.compact === false && app.editor.text === 'unfinished draft',
+    `compact=${app.compact} draft=${JSON.stringify(app.editor.text)}`)
+  term.type('\x10') // Ctrl+P again
+  clock.advance(20)
+  term.type('\x1b') // Esc
+  clock.advance(120)
+  check('Esc closes modal Ctrl+P while preserving existing editor draft',
+    app.picker === null && app.editor.text === 'unfinished draft')
+  app.editor.set('')
 
   // Draft badge appears on bottom border for multi-line drafts
   app.editor.set('line one\nline two')

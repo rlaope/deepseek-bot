@@ -126,9 +126,14 @@ export function rememberMemory(
   }
   const stripMeta = (line: string) => line.trim().replace(/^-\s*/, '').replace(/^\[?20\d{2}-\d{2}-\d{2}\]?\s*[-:]?\s*/, '').replace(/\s+/g, ' ').toLowerCase()
   const needle = stripMeta(clean)
+  if (needle.length < 2) {
+    return { ok: false, duplicate: false, file, line: '', overBudget: false, error: 'fact must contain at least 2 characters beyond a date stamp' }
+  }
   for (const line of existing.split('\n')) {
+    const s = line.trim()
+    if (s === '' || s.startsWith('#') || s.startsWith('<!--')) continue
     if (stripMeta(line) === needle) {
-      return { ok: true, duplicate: true, file, line: line.trim(), overBudget: existing.length > (opts.maxFactsChars ?? 4000) }
+      return { ok: true, duplicate: true, file, line: s, overBudget: existing.length > (opts.maxFactsChars ?? 4000) }
     }
   }
   const date = new Date(opts.now ?? Date.now()).toISOString().slice(0, 10)

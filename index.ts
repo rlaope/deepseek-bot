@@ -2717,10 +2717,15 @@ export function apply(ctx, config) {
       const alertCounts = new Map<string, number>()
       if (existsSync(alertsFile)) {
         try {
-          for (const line of readFileSync(alertsFile, 'utf8').split('\n')) {
-            if (line.trim() === '') continue
-            const row = JSON.parse(line)
-            if (typeof row?.watchId === 'string') alertCounts.set(row.watchId, (alertCounts.get(row.watchId) ?? 0) + 1)
+          const st = lstatSync(alertsFile)
+          if (st.isFile() && st.size <= 512 * 1024) {
+            for (const line of readFileSync(alertsFile, 'utf8').split('\n')) {
+              if (line.trim() === '') continue
+              try {
+                const row = JSON.parse(line)
+                if (typeof row?.watchId === 'string') alertCounts.set(row.watchId, (alertCounts.get(row.watchId) ?? 0) + 1)
+              } catch { /* skip malformed ledger line */ }
+            }
           }
         } catch { /* best effort */ }
       }
@@ -3073,7 +3078,7 @@ export function apply(ctx, config) {
         const outcome = rememberMemory(home, fact, { factsFile: cfg.factsFile, maxFactsChars: cfg.maxFactsChars })
         log(`remember in ${key}: ok=${outcome.ok} dup=${outcome.duplicate} file=${outcome.file}`)
         if (!outcome.ok) {
-          await transport.post({ channel, threadTs }, say.runFailed(outcome.error ?? 'write failed'))
+          await transport.post({ channel, threadTs }, say.runFailed(withoutHome(outcome.error ?? 'write failed').slice(0, 300)))
         } else {
           await transport.post({ channel, threadTs }, outcome.duplicate ? say.alreadyRemembered(outcome.file) : say.remembered(outcome.file, outcome.overBudget))
         }

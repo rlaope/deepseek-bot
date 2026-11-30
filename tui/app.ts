@@ -994,8 +994,8 @@ export class App {
       // A final newline ends the last line: it is not another line in the box, nor in what is sent.
       const text = kept.replace(/\r\n?/g, '\n').replace(/\n$/, '')
       if (cut) this.showToast(t().pasteCut(MAX_PASTE_CHARS.toLocaleString('en-US')))
-      // Over a list with nothing typed, a paste is typed into its filter, as keys are.
-      if (this.picker !== null && this.question === null && this.editor.text === '') { this.picker.type(text.replace(/\s+/g, ' ')); this.terminal.requestRender(true); return }
+      // Over a list with nothing typed (or a modal picker like Command Palette), a paste filters the list.
+      if (this.picker !== null && this.question === null && (this.editor.text === '' || this.picker.spec.modal === true)) { this.picker.type(text.replace(/\s+/g, ' ')); this.terminal.requestRender(true); return }
       this.search = null
       this.find = null
       this.shortcuts = false
@@ -1268,8 +1268,8 @@ export class App {
   private onPickerKey(key: KeyEvent): boolean {
     const p = this.picker!
     // Opened over text being typed (it opens when the gateway answers): every key but esc is the text's,
-    // until the box is empty again.
-    if (this.editor.text !== '') {
+    // until the box is empty again — unless this picker is modal (Command Palette), which keeps the draft safe.
+    if (this.editor.text !== '' && p.spec.modal !== true) {
       if (key.name === 'escape' && !key.ctrl) { this.closePicker(); return true }
       return false
     }
@@ -1338,6 +1338,7 @@ export class App {
     if (list.length === 0) return
     this.openPicker({
       title: t().commandPalette,
+      modal: true,
       rows: list.map((cmd) => ({
         label: `/${cmd.name}${cmd.usage ? ` ${cmd.usage}` : ''}`,
         detail: cmd.hint,
@@ -1728,8 +1729,9 @@ export class App {
     const shortcutLines = this.shortcuts ? this.shortcutLines(cols, rows - (headerRows + stripRows) - 1 - (pendingRows + 1 + 1 + panelShown + 1)) : []
     // A choice on screen (a picker, a question's options, an approval) takes the input box's place while
     // nothing is typed, as in Claude Code: one keystroke of text brings the box back.
-    const boxHidden = this.editor.text === '' && this.search === null
-      && ((this.picker !== null && this.question === null) || (this.question !== null && !this.question.typing) || (this.choice !== null && this.question === null) || this.shortcuts)
+    const boxHidden = (this.picker !== null && this.question === null && this.picker.spec.modal === true)
+      || (this.editor.text === '' && this.search === null
+        && ((this.picker !== null && this.question === null) || (this.question !== null && !this.question.typing) || (this.choice !== null && this.question === null) || this.shortcuts))
     const boxRows = boxHidden ? 0 : editorRows + 2
     let fixedBelow = pendingRows + 1 /* divider */ + 1 /* status */ + panelShown + choiceRows + completionLines.length + shortcutLines.length + boxRows + 1 /* hint */
     // An approval on a short pane, within what is left after a row of transcript: its title gives way first (the
@@ -1954,7 +1956,7 @@ export class App {
       // A list longer than its rows says where the highlight is.
       : this.completion !== null ? t().hints.completion(this.completion.items.length > COMPLETION_MAX_ROWS ? this.completion.index + 1 : 0, this.completion.items.length)
       : this.shortcuts ? t().hints.shortcuts
-      : this.picker !== null && this.question === null && this.editor.text === '' ? t().hints.picker(this.picker.hasEfforts)
+      : this.picker !== null && this.question === null && (this.editor.text === '' || this.picker.spec.modal === true) ? t().hints.picker(this.picker.hasEfforts)
       : this.choice !== null && this.question === null && this.editor.text === '' ? t().hints.choice(this.choice.options.length, noOption(this.choice) !== -1)
       : this.question?.typing ? t().hints.typing
       : this.question !== null ? t().hints.question(this.question.current?.multiSelect === true, this.questionFolded ? this.questionWhole === `${this.question.id}:${this.question.index}` ? 'less' : 'more' : null)

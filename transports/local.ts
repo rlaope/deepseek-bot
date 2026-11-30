@@ -478,8 +478,12 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
         if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
         if (typeof frame.fact !== 'string' || frame.fact.trim().length < 2) return refuse(client, 'bad-frame', 'remember needs at least 2 characters')
         const key = `${LOCAL_CHANNEL}:${client.conversation}`
-        const body = await (host.rememberMemory?.(key, frame.fact.trim()) ?? Promise.resolve('remember unavailable')).catch((e) => String((e as Error)?.message ?? e))
-        send(client, { type: 'info', title: 'remember', body, kind: 'ok' })
+        let failed = false
+        const body = await (host.rememberMemory?.(key, frame.fact.trim()) ?? Promise.resolve('could not remember: remember unavailable')).catch((e) => {
+          failed = true
+          return `could not remember: ${String((e as Error)?.message ?? e)}`
+        })
+        send(client, { type: 'info', title: 'remember', body, kind: failed || body.startsWith('could not remember:') ? 'error' : 'ok' })
         return
       }
       case 'recall': {
