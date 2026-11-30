@@ -13,6 +13,7 @@ its services are named `deepbot`.
 | `stop` / `그만` / `停止` | stops the running turn and withdraws what was waiting |
 | `be quiet` / `조용히 해` / `安静` | stops as `stop` does, then stays out of the thread until it is named again; answers with a 🫡 reaction only |
 | `usage` / `사용량` / `用量` | token totals for the thread, without starting a turn |
+| `forget <phrase>` / `잊어줘: <phrase>` / `忘记：<phrase>` | removes matching lines from mutable notes (`USER.md`, `MEMORY.md`, `memory/*.md`) and hides matching past passages from recall |
 | `allow` / `deny` (`허용` / `거부`, `允许` / `拒绝`), or the buttons | answers its request to run something destructive |
 | "what did we decide last time about …?" | recalls past threads **in this channel** and says what they imply |
 | "tell me when … changes" | sets up a watch: a command it runs on a schedule, in a read-only sandbox |

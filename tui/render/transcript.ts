@@ -56,6 +56,42 @@ export class Transcript {
     return this.flat.length
   }
 
+  /** Search all blocks' plain text lines for a case-insensitive substring and return matching line indices. */
+  findLines(query: string, width: number): number[] {
+    const needle = query.trim().toLowerCase()
+    if (needle === '') return []
+    const w = Math.max(10, width)
+    const out: number[] = []
+    let row = 0
+    for (const block of this.blocks) {
+      const lines = block.lines(w)
+      for (const line of lines) {
+        const text = line.spans.map((s) => s.text).join('').toLowerCase()
+        if (text.includes(needle)) out.push(row)
+        row++
+      }
+    }
+    return out
+  }
+
+  /** Jump the viewport to a specific line index and pause auto-follow. */
+  scrollToLine(line: number): void {
+    this.follow = false
+    this.top = Math.max(0, line - 2)
+  }
+
+  /** Export the current transcript blocks as plain readable Markdown text. */
+  exportText(width = 100): string {
+    const w = Math.max(40, width)
+    const lines: string[] = []
+    for (const block of this.blocks) {
+      for (const line of block.lines(w)) {
+        lines.push(line.spans.map((s) => s.text).join('').replace(/\s+$/, ''))
+      }
+    }
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n'
+  }
+
   /**
    * Blocks kept on screen. A long session drops its oldest ones beyond this — the session log
    * keeps the conversation, and a terminal that held every block would grow without end.

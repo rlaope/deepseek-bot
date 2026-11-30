@@ -56,11 +56,11 @@ if (exportLines.length === 0 || built.trim() === 'export {};') {
   fail('dist/index.js has no exports — the harness will say "failed to import". Run: pnpm run build')
 }
 
-// Every module the plugin imports from its own directory must have been published next to it;
+// Every module the plugin imports from its own tree must have been published in dist/;
 // a missing one shows up as a load failure in the harness, which reports it without a reason.
-const published = new Set(readdirSync(new URL('../dist/', import.meta.url)).filter((f) => f.endsWith('.js')))
-for (const match of sourceText.matchAll(/from '\.\/([\w.-]+)\.js'/g)) {
-  if (!published.has(`${match[1]}.js`)) {
+const repoRoot = fileURLToPath(new URL('../', import.meta.url))
+for (const match of sourceText.matchAll(/from '\.\/([\w./-]+)\.js'/g)) {
+  if (!existsSync(`${repoRoot}dist/${match[1]}.js`)) {
     fail(`index.ts imports ./${match[1]}.js but dist/${match[1]}.js does not exist — run: pnpm run build`)
   }
 }
@@ -68,15 +68,20 @@ for (const match of sourceText.matchAll(/from '\.\/([\w.-]+)\.js'/g)) {
 // The indexer is spawned, not imported, so a missing build shows up as recall going quietly stale
 // rather than as a load failure. That happened once: dist/recall was absent and the index stopped
 // updating without a word.
-const repoRoot = fileURLToPath(new URL('../', import.meta.url))
 const indexerSource = `${repoRoot}recall/deepbot-recall.ts`
 if (existsSync(indexerSource) && !existsSync(`${repoRoot}dist/recall/deepbot-recall.js`)) {
   fail('recall/deepbot-recall.ts has no dist/recall/deepbot-recall.js — recall would go stale. Run: pnpm run build')
 }
 
-// The health probe, the watch runner, the tools and `dsh gateway` are run from the build, by their suites
-// and by the installers. A suite run on its own after an edit would otherwise test the build from before it.
-for (const script of ['service/health-check', 'service/gateway', 'tui/cli', 'watch/watch', 'tools/persona-check', 'tools/qa-slack', 'tools/secret-patterns']) {
+// The health probe, the watch runner, the tools, extracted modules, and `dsh gateway` are run from
+// the build, by their suites and by the installers. A suite run on its own after an edit would
+// otherwise test the build from before it.
+for (const script of [
+  'shared/markers', 'core/state', 'core/policy', 'core/harness', 'core/prompt', 'core/memory',
+  'service/health-check', 'service/gateway', 'service/profile-yaml', 'service/os-service',
+  'tui/cli', 'tui/transcript-tools', 'watch/watch', 'recall/deepbot-recall',
+  'tools/persona-check', 'tools/qa-slack', 'tools/qa-discord', 'tools/qa-telegram', 'tools/secret-patterns',
+]) {
   const from = `${repoRoot}${script}.ts`, to = `${repoRoot}dist/${script}.js`
   if (!existsSync(from)) continue
   if (!existsSync(to)) fail(`${script}.ts has no dist/${script}.js — run: pnpm run build`)

@@ -33,6 +33,8 @@
     "recallContext.ts",
     "safeWrite.ts",
     "netPolicy.ts",
+    "core/**/*.ts",
+    "shared/**/*.ts",
     "transports/**/*.ts",
     "types/**/*.ts",
     "tools/**/*.ts",

@@ -59,18 +59,18 @@ function shapeOf(text: string): { blocked: Uint8Array; fenceAt: (at: number) => 
   const block = (from: number, to: number) => { for (let p = Math.max(1, from + 1); p < Math.min(to, text.length); p++) blocked[p] = 1 }
   for (const m of text.matchAll(/<[^\s<>][^<>\n]*>/g)) block(m.index, m.index + m[0].length)
   for (const m of text.matchAll(/&(?:#\d{1,7}|#x[0-9a-f]{1,6}|[a-z][a-z0-9]{1,31});/gi)) block(m.index, m.index + m[0].length)
-  // Code blocks by their fence lines: a run of three or more backticks and an info string without a backtick opens
-  // one, and the next line that is a run at least as long, alone, closes it.
+  // Code blocks by their fence lines: three or more backticks or tildes open a fence (backtick info strings
+  // cannot contain a backtick), and the next line with the same fence character at least as long, alone, closes it.
   const changes: { at: number; fence: Fence | null }[] = []
   let open: Fence | null = null
-  for (const m of text.matchAll(/^[ \t]*(`{3,})([^\n]*)$/gm)) {
+  for (const m of text.matchAll(/^[ \t]*(`{3,}|~{3,})([^\n]*)$/gm)) {
     const lineEnd = m.index + m[0].length
     const [, mark, rest] = m
-    if (open === null && !rest.includes('`')) {
+    if (open === null && (mark[0] !== '`' || !rest.includes('`'))) {
       open = { mark, info: rest }
       block(m.index, lineEnd + 2)
       changes.push({ at: lineEnd, fence: open })
-    } else if (open !== null && mark.length >= open.mark.length && rest.trim() === '') {
+    } else if (open !== null && mark[0] === open.mark[0] && mark.length >= open.mark.length && rest.trim() === '') {
       open = null
       block(m.index - 1, lineEnd)
       changes.push({ at: lineEnd, fence: null })

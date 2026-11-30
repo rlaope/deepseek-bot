@@ -31,11 +31,17 @@ import { StringDecoder } from 'node:string_decoder'
 import { dirname, join, resolve } from 'node:path'
 import { stringWidth } from '../tui/render/width.js'
 import { findSecrets } from '../tools/secret-patterns.js'
+import {
+  blankOrComment, deepbotRow, envSet, envValue, failed, indentOf, mergeIds, parseIds, quoted, readList, readProfile, routeKeys,
+  scalar, storeEntries, storeRefs, TOKEN_SHAPED, whereIs, writeProfile, type DeepbotLists, type ListField, type ListKey, type Where,
+} from './profile-yaml.js'
+import { createServiceController } from './os-service.js'
+
+export { envSet, envValue, mergeIds, parseIds, readProfile, storeRefs, writeProfile, type DeepbotLists }
 
 export const GATEWAY_COMMANDS = new Set(['setup', 'remove', 'start', 'stop', 'restart', 'status', 'manifest', 'mcp'])
 const GATEWAY_LABEL = 'ai.deepbot.gateway'
 const HEALTH_LABEL = 'ai.deepbot.health'
-const LAUNCHCTL = '/bin/launchctl'
 const PLUTIL = '/usr/bin/plutil'
 const DOCS = 'https://github.com/rlaope/deepseek-bot/blob/master/docs/setup.md'
 /** The probe calls a heartbeat older than this stale; status uses the same line. */
@@ -64,6 +70,8 @@ export interface GatewayIO {
   now: () => number
   /** How long a (re)start may take to connect. */
   waitMs?: number
+  /** Target OS platform override for tests (defaults to `process.platform`). */
+  platform?: string
 }
 
 // ── Platforms ─────────────────────────────────────────────────────────────────
@@ -132,298 +140,7 @@ export function slackManifest(): Record<string, unknown> {
 // ── Ids ───────────────────────────────────────────────────────────────────────
 
 const ID = /^[A-Za-z0-9_-]+$/
-/** A Slack token passes for an id by its characters; one pasted at the wrong prompt would land in the profile. */
-const TOKEN_SHAPED = /^(xox[a-z]|xapp)-/i
-
-/** Ids from what was typed: separated by spaces or commas, or `*` alone where that is allowed. Null when one is not an id. */
-export function parseIds(input: string, star: boolean): string[] | null {
-  const text = input.trim()
-  if (star && text === '*') return ['*']
-  const ids = text.split(/[\s,]+/).filter(Boolean)
-  return ids.length > 0 && ids.every((id) => ID.test(id) && !TOKEN_SHAPED.test(id)) ? [...new Set(ids)] : null
-}
-
-/** Ids added to a list. A list that already holds `*` stays as it is; adding `*` makes it `*`. */
-export function mergeIds(current: string[], given: string[]): string[] {
-  if (current.includes('*')) return current
-  if (given.includes('*')) return ['*']
-  return [...current, ...given.filter((id) => !current.includes(id))]
-}
-
-// ── The credential file ───────────────────────────────────────────────────────
-
-// A line ending in \r (a file saved with CRLF) is still the key's line: missed, it was appended twice.
-const envLine = (key: string) => new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=(.*?)\\r?$`)
-
-/** A key's value in a .env text, the last line winning; undefined when absent or empty. */
-export function envValue(text: string, key: string): string | undefined {
-  let value: string | undefined
-  for (const line of text.split('\n')) {
-    const m = envLine(key).exec(line)
-    if (m) value = m[1].trim().replace(/^(['"])(.*)\1$/, '$2')
-  }
-  return value === '' ? undefined : value
-}
-
-/**
- * The text with the key set: its first line replaced, any other line for it removed, or a line appended.
- * A file saved with CRLF keeps CRLF on every line.
- */
-export function envSet(text: string, key: string, value: string): string {
-  const eol = text.includes('\r\n') ? '\r\n' : '\n'
-  const lines = text === '' ? [] : text.replace(/\r?\n$/, '').split(/\r?\n/)
-  const out: string[] = []
-  let placed = false
-  for (const line of lines) {
-    if (!envLine(key).test(line)) { out.push(line); continue }
-    if (!placed) { out.push(`${key}=${value}`); placed = true }
-  }
-  if (!placed) out.push(`${key}=${value}`)
-  return `${out.join(eol)}${eol}`
-}
-
-/**
- * The entries the DeepSeek Harness app holds in its own store, ~/.dsh/.credentials.yaml: the keys directly
- * under `refs:`. Under `records:` are other things (a browser session), not credentials. The values are the
- * secrets themselves (the file is 0600): they are compared in memory where a check needs it, and never
- * printed, logged or copied anywhere.
- *
- * The harness resolves a credential from the process's environment, then this store, then <cwd>/.env, then
- * ~/.dsh/.env (docs/harness-api-notes.md §4). The gateway's environment is launchd's, which carries none,
- * and the launcher moves the agent home's .env aside, so for a running gateway it is the store, then
- * ~/.dsh/.env.
- */
-function storeEntries(text: string): Map<string, string> {
-  const entries = new Map<string, string>()
-  const entry = /^\s*(?:"([A-Za-z_][A-Za-z0-9_]*)"|'([A-Za-z_][A-Za-z0-9_]*)'|([A-Za-z_][A-Za-z0-9_]*))\s*:(.*)$/
-  const add = (part: string) => {
-    const m = entry.exec(part)
-    if (m === null) return
-    const raw = m[4].replace(/\s+#.*$/, '').trim()
-    entries.set(m[1] ?? m[2] ?? m[3], /^(['"])(.*)\1$/.exec(raw)?.[2] ?? raw)
-  }
-  let inRefs = false
-  let indent: string | null = null
-  for (const line of text.split(/\r?\n/)) {
-    // A blank line or a comment does not end a mapping in YAML, at any indent.
-    if (line.trim() === '' || /^\s*#/.test(line)) continue
-    if (/^\S/.test(line)) {
-      const flow = /^refs:\s*\{(.*)\}\s*(#.*)?$/.exec(line)
-      if (flow !== null) for (const part of flow[1].split(',')) add(part)
-      inRefs = flow === null && /^refs:\s*(#.*)?$/.test(line)
-      indent = null
-      continue
-    }
-    if (!inRefs) continue
-    const own = /^\s*/.exec(line)[0]
-    indent ??= own
-    if (own === indent) add(line)
-  }
-  return entries
-}
-
-/** The credential names the DeepSeek Harness app holds (see storeEntries). */
-export function storeRefs(text: string): string[] {
-  return [...storeEntries(text).keys()]
-}
-
-/** Where a running gateway would find a credential: the app's store first, then ~/.dsh/.env; null when neither has it. */
-type Where = 'store' | 'dotenv' | null
-const whereIs = (key: string, held: string[], envText: string): Where =>
-  held.includes(key) ? 'store' : envValue(envText, key) !== undefined ? 'dotenv' : null
-
-/**
- * The credentials the profile's model routes read: the `apiKeyEnv` lines of its `llm-pi-ai` row. Another
- * plugin's row (web search) names keys that are not the model's. None means dsh-base's default route,
- * DeepSeek's own API. A route chosen in the app rather than in this profile is not seen here.
- */
-function routeKeys(profileText: string): string[] {
-  const lines = profileText.split('\n')
-  const names: string[] = []
-  for (let i = 0; i < lines.length; i++) {
-    const head = /^(\s*)- id: ['"]?llm-pi-ai['"]?\s*(#.*)?$/.exec(lines[i])
-    if (head === null) continue
-    for (let j = i + 1; j < lines.length; j++) {
-      const line = lines[j]
-      if (line.trim() === '' || /^\s*#/.test(line)) continue
-      if (/^\s*/.exec(line)[0].length <= head[1].length) break
-      const key = /^\s+apiKeyEnv:\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\s*(#.*)?$/.exec(line)
-      if (key !== null) names.push(key[1])
-    }
-  }
-  return [...new Set(names)]
-}
-
-// With strictNullChecks off, `x !== null && 'error' in x` does not narrow; a guard does.
-const failed = (x: unknown): x is { error: string } => typeof x === 'object' && x !== null && 'error' in x
-
-// ── The profile's deepbot row ─────────────────────────────────────────────────
-
-type ListKey = 'platform' | 'targetChannels' | 'allowedUsers' | 'askTools' | 'replyMode'
-interface ListField { values: string[]; style: 'scalar' | 'flow' | 'block'; line: number; end: number; indent: string; itemIndent: string; comment: string }
-export interface DeepbotLists { platform: string[]; targetChannels: string[]; allowedUsers: string[] }
-
-const SCALAR = /^(?:'((?:[^']|'')*)'|"([^"\\]*)"|([^\s'"[\],#{}]+))$/
-/**
- * A value as YAML reads it, or why it is not one this edits: an unquoted number (YAML reads a number,
- * and a long id loses digits), an alias, a tag, a block scalar, or null.
- */
-function scalar(text: string): string | { error: string } {
-  const m = SCALAR.exec(text.trim())
-  if (m === null) return { error: `\`${text.trim()}\` is not a plain value` }
-  if (m[1] !== undefined) return m[1].replace(/''/g, "'")
-  if (m[2] !== undefined) return m[2]
-  const plain = m[3]
-  if (/^[-+]?(\d[\d_]*(\.\d*)?|\.\d+|0x[\da-f]+|0o[0-7]+)(e[-+]?\d+)?$/i.test(plain)) return { error: `\`${plain}\` is a number to YAML: quote it, '${plain}' — a long id loses digits otherwise` }
-  if (/^[*&!|>%@`]/.test(plain) || /^(~|null|true|false)$/i.test(plain)) return { error: `\`${plain}\` is not a plain value` }
-  return plain
-}
-
-/** The `- id: deepbot` row as [start, end) lines: it runs to the next top-level row or key. */
-function deepbotRow(lines: string[]): { start: number; end: number } | { error: string } {
-  const starts = lines.flatMap((line, i) => (/^- id: ['"]?deepbot['"]?\s*(#.*)?$/.test(line) ? [i] : []))
-  if (starts.length === 0) return { error: 'it has no `- id: deepbot` row' }
-  if (starts.length > 1) return { error: `it has ${starts.length} \`- id: deepbot\` rows` }
-  let end = starts[0] + 1
-  while (end < lines.length && !/^[^\s#]/.test(lines[end])) end++
-  return { start: starts[0], end }
-}
-
-const indentOf = (line: string) => /^\s*/.exec(line)[0]
-const blankOrComment = (line: string) => line.trim() === '' || /^\s*#/.test(line)
-
-/**
- * The indent of the keys under the row's `config:` — the first line below it that is not blank or a
- * comment. A key at any other indent is not the setting: it is in a block of text, or outside config.
- */
-function configIndent(lines: string[], row: { start: number; end: number }): string | { error: string } {
-  const at = lines.findIndex((line, i) => i > row.start && i < row.end && /^\s+config:\s*(#.*)?$/.test(line))
-  if (at === -1) return { error: 'the deepbot row has no `config:` block' }
-  for (let i = at + 1; i < row.end; i++) {
-    if (blankOrComment(lines[i])) continue
-    const indent = indentOf(lines[i])
-    return indent.length > indentOf(lines[at]).length ? indent : { error: 'the deepbot row\'s `config:` block is empty' }
-  }
-  return { error: 'the deepbot row\'s `config:` block is empty' }
-}
-
-/** A list key in the row's config, in any of the three ways YAML writes one; null when absent. */
-function readList(lines: string[], row: { start: number; end: number }, key: ListKey): ListField | null | { error: string } {
-  const keys = configIndent(lines, row)
-  if (failed(keys)) return keys
-  const head = new RegExp(`^(${keys})${key}:(.*)$`)
-  let at = -1
-  for (let i = row.start + 1; i < row.end; i++) {
-    if (!head.test(lines[i])) continue
-    if (at !== -1) return { error: `${key} appears twice in the deepbot row` }
-    at = i
-  }
-  if (at === -1) return null
-  const [, indent, rest] = head.exec(lines[at])
-  const [, body, comment = ''] = /^(.*?)(\s+#.*)?$/.exec(rest)
-  const value = body.trim()
-  const where = `line ${at + 1} (${key})`
-
-  if (value === '') {
-    // A block list: the items below, each `- value` at one indent. Anything else inside it is refused rather than guessed at.
-    let end = at + 1
-    const values: string[] = []
-    let itemIndent: string | null = null
-    while (end < row.end) {
-      const line = lines[end]
-      if (line.trim() === '') break
-      const deeper = indentOf(line).length > indent.length
-      const item = /^(\s*)-\s+(.*?)\s*$/.exec(line)
-      if (item !== null && item[1].length >= indent.length) {
-        if (itemIndent !== null && item[1] !== itemIndent) return { error: `${where}: items at different indents` }
-        const v = scalar(item[2])
-        if (failed(v)) return { error: `${where}: ${v.error}` }
-        itemIndent = item[1]
-        values.push(v)
-        end++
-        continue
-      }
-      if (deeper) return { error: `${where}: a line inside the list that is not an item` }
-      break
-    }
-    // An item after a comment would still belong to the list in YAML.
-    for (let i = end; i < row.end && blankOrComment(lines[i]); i++) {
-      const next = lines[i + 1]
-      if (next !== undefined && /^\s*-\s/.test(next) && indentOf(next).length >= indent.length && i + 1 < row.end) {
-        return { error: `${where}: the list continues after a comment or a blank line` }
-      }
-    }
-    if (values.length === 0) return { error: `${where}: no value` }
-    return { values, style: 'block', line: at, end, indent, itemIndent, comment }
-  }
-  if (value.startsWith('[')) {
-    if (!value.endsWith(']')) return { error: `${where}: a list that does not close on its line` }
-    const inner = value.slice(1, -1).trim()
-    const values = inner === '' ? [] : inner.split(',').map(scalar)
-    const bad = values.find(failed)
-    if (bad !== undefined) return { error: `${where}: ${bad.error}` }
-    return { values: values as string[], style: 'flow', line: at, end: at + 1, indent, itemIndent: `${indent}  `, comment }
-  }
-  const single = scalar(value)
-  if (failed(single)) return { error: `${where}: ${single.error}` }
-  return { values: [single], style: 'scalar', line: at, end: at + 1, indent, itemIndent: `${indent}  `, comment }
-}
-
-const quoted = (v: string) => `'${v.replace(/'/g, "''")}'`
-
-function rewrite(field: ListField, key: ListKey, values: string[]): string[] {
-  if (field.style === 'block' && values.length > 0) {
-    return [`${field.indent}${key}:${field.comment}`, ...values.map((v) => `${field.itemIndent}- ${quoted(v)}`)]
-  }
-  if (field.style === 'scalar' && values.length === 1) return [`${field.indent}${key}: ${quoted(values[0])}${field.comment}`]
-  return [`${field.indent}${key}: [${values.map(quoted).join(', ')}]${field.comment}`]
-}
-
-/** The three lists of the deepbot row, or why they cannot be read. An absent allowedUsers is empty. */
-export function readProfile(text: string): DeepbotLists | { error: string } {
-  // Refused by name: either one used to read as "no deepbot row" or "no platform line".
-  if (text.includes('\r')) return { error: 'it has Windows line endings (CRLF); save it with LF' }
-  if (text.startsWith('\ufeff')) return { error: 'it starts with a byte-order mark; save it without one' }
-  const lines = text.split('\n')
-  const row = deepbotRow(lines)
-  if ('error' in row) return row
-  const lists: Partial<DeepbotLists> = {}
-  for (const key of ['platform', 'targetChannels', 'allowedUsers'] as const) {
-    const field = readList(lines, row, key)
-    if (failed(field)) return field
-    if (field === null && key !== 'allowedUsers') return { error: `the deepbot row has no ${key} line` }
-    lists[key] = field === null ? [] : field.values
-  }
-  return lists as DeepbotLists
-}
-
-/**
- * The profile text with the lists changed, every other line as it was. A list keeps the way it was
- * written; allowedUsers, when absent, is put right after targetChannels.
- */
-export function writeProfile(text: string, next: Partial<DeepbotLists> & { askTools?: string[] }): string | { error: string } {
-  const readable = readProfile(text)
-  if (failed(readable)) return readable
-  let lines = text.split('\n')
-  for (const key of ['platform', 'targetChannels', 'allowedUsers', 'askTools'] as const) {
-    const values = next[key]
-    if (values === undefined) continue
-    const row = deepbotRow(lines)
-    if ('error' in row) return row
-    const field = readList(lines, row, key)
-    if (failed(field)) return field
-    if (field !== null) {
-      if (field.values.join('\n') === values.join('\n')) continue
-      lines = [...lines.slice(0, field.line), ...rewrite(field, key, values), ...lines.slice(field.end)]
-      continue
-    }
-    if (values.length === 0) continue
-    const anchor = readList(lines, row, 'targetChannels')
-    if (anchor === null || failed(anchor)) return { error: `the deepbot row has no targetChannels line to put ${key} after` }
-    lines = [...lines.slice(0, anchor.end), `${anchor.indent}${key}: [${values.map(quoted).join(', ')}]`, ...lines.slice(anchor.end)]
-  }
-  return lines.join('\n')
-}
+// YAML / .env / .credentials.yaml helpers live in ./profile-yaml.ts (re-exported above).
 
 // ── Files ─────────────────────────────────────────────────────────────────────
 
@@ -448,17 +165,21 @@ function writeFile(path: string, text: string, mode: number, exact = false): voi
 
 const readText = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8') : '')
 
+function serviceController(io: GatewayIO) {
+  return createServiceController({ platform: io.platform, uid: io.uid, run: io.run, err: io.err })
+}
+
 function paths(io: GatewayIO) {
   const dsh = join(io.home, '.dsh')
-  const agents = join(io.home, 'Library', 'LaunchAgents')
+  const ctl = serviceController(io)
   return {
     dsh,
     env: join(dsh, '.env'),
     store: join(dsh, '.credentials.yaml'),
     health: join(dsh, 'slack-state', 'health.json'),
     log: join(dsh, 'slack-state', 'deepbot.log'),
-    plist: join(agents, `${GATEWAY_LABEL}.plist`),
-    healthPlist: join(agents, `${HEALTH_LABEL}.plist`),
+    plist: ctl.unitPath(io.home, 'gateway'),
+    healthPlist: ctl.unitPath(io.home, 'health'),
   }
 }
 type Paths = ReturnType<typeof paths>
@@ -468,21 +189,19 @@ const tilde = (io: GatewayIO, path: string) => (path.startsWith(`${io.home}/`) ?
 // ── The service ───────────────────────────────────────────────────────────────
 
 function service(io: GatewayIO, label: string): { loaded: boolean; pid: number | null } {
-  const r = io.run(LAUNCHCTL, ['print', `gui/${io.uid}/${label}`])
-  if (r.status !== 0) return { loaded: false, pid: null }
-  // The job's own lines are indented by one tab; its endpoints' "state = active" sit deeper.
-  const pid = /^\tpid = (\d+)$/m.exec(r.stdout)
-  return { loaded: true, pid: pid === null ? null : Number(pid[1]) }
+  return serviceController(io).inspect(label === HEALTH_LABEL ? 'health' : 'gateway')
 }
 
-function launchctl(io: GatewayIO, args: string[]): boolean {
-  const r = io.run(LAUNCHCTL, args)
-  if (r.status === 0) return true
-  io.err(`launchctl ${args[0]} failed: ${(r.stderr || r.stdout).trim() || `exit ${r.status}`}`)
-  return false
+interface Health {
+  pid?: number
+  startedAt?: number
+  connected?: boolean
+  connectedAt?: number | null
+  lastError?: string | null
+  updatedAt?: number
+  activeTurns?: number
+  platforms?: Record<string, { connected?: boolean; connectedAt?: number | null; disconnectedAt?: number | null; lastError?: string | null }>
 }
-
-interface Health { pid?: number; startedAt?: number; connected?: boolean; connectedAt?: number | null; lastError?: string | null; updatedAt?: number }
 function readHealth(p: Paths): Health | null {
   try { return JSON.parse(readFileSync(p.health, 'utf8')) } catch { return null }
 }
@@ -521,10 +240,24 @@ async function reportConnection(io: GatewayIO, p: Paths, since: number, messenge
   return 0
 }
 
-async function restartGateway(io: GatewayIO, p: Paths, messengers: number): Promise<number> {
+async function restartGateway(io: GatewayIO, p: Paths, messengers: number, drainSeconds = 0): Promise<number> {
+  if (drainSeconds > 0) {
+    const drainDeadline = io.now() + drainSeconds * 1000
+    let current = readHealth(p)
+    const active = () => Number(current?.activeTurns ?? 0)
+    if (active() > 0) {
+      io.out(`draining ${active()} active turn(s) before restart (up to ${drainSeconds}s)…`)
+      while (active() > 0 && io.now() < drainDeadline) {
+        await io.sleep(500)
+        current = readHealth(p)
+      }
+      if (active() > 0) io.out(`drain window elapsed with ${active()} turn(s) still running — restarting now`)
+      else io.out('all active turns finished — restarting now')
+    }
+  }
   io.out('restarting the gateway (a turn running now is cut off, and its conversation is told so)')
   const since = io.now()
-  if (!launchctl(io, ['kickstart', '-k', `gui/${io.uid}/${GATEWAY_LABEL}`])) return 1
+  if (!serviceController(io).restart('gateway', true)) return 1
   return reportConnection(io, p, since, messengers)
 }
 
@@ -533,29 +266,31 @@ async function start(io: GatewayIO, p: Paths, messengers: number): Promise<numbe
     io.err('the gateway service is not installed: run install.sh, or service/install-service.sh in the source checkout')
     return 1
   }
-  const gateway = service(io, GATEWAY_LABEL)
+  const ctl = serviceController(io)
+  const gateway = ctl.inspect('gateway')
   const since = io.now()
   if (!gateway.loaded) {
-    if (!launchctl(io, ['bootstrap', `gui/${io.uid}`, p.plist])) return 1
+    if (!ctl.start('gateway', p.plist)) return 1
   } else if (gateway.pid === null) {
     // Loaded with no process: launchd is between restarts of one that keeps exiting. Start it now and see.
-    if (!launchctl(io, ['kickstart', `gui/${io.uid}/${GATEWAY_LABEL}`])) return 1
+    if (!ctl.restart('gateway', false)) return 1
   }
   // The probe was stopped with it; without it nothing restarts a gateway that drops.
-  if (existsSync(p.healthPlist) && !service(io, HEALTH_LABEL).loaded && !launchctl(io, ['bootstrap', `gui/${io.uid}`, p.healthPlist])) return 1
+  if (existsSync(p.healthPlist) && !ctl.inspect('health').loaded && !ctl.start('health', p.healthPlist)) return 1
   if (gateway.loaded && gateway.pid !== null) { io.out(`already running (pid ${gateway.pid})`); return 0 }
   return reportConnection(io, p, since, messengers)
 }
 
 function stop(io: GatewayIO, p: Paths): number {
-  const gateway = service(io, GATEWAY_LABEL)
-  const probe = service(io, HEALTH_LABEL)
+  const ctl = serviceController(io)
+  const gateway = ctl.inspect('gateway')
+  const probe = ctl.inspect('health')
   if (!gateway.loaded && !probe.loaded) { io.out('not running'); return 0 }
   // The probe first: left running, it would try to restart the gateway, fail, and alert that it is down.
-  if (probe.loaded && !launchctl(io, ['bootout', `gui/${io.uid}/${HEALTH_LABEL}`])) return 1
-  if (gateway.loaded && !launchctl(io, ['bootout', `gui/${io.uid}/${GATEWAY_LABEL}`])) {
+  if (probe.loaded && !ctl.stop('health')) return 1
+  if (gateway.loaded && !ctl.stop('gateway')) {
     // The gateway is still up: put its probe back, or nothing restarts it when it drops.
-    if (probe.loaded && existsSync(p.healthPlist)) launchctl(io, ['bootstrap', `gui/${io.uid}`, p.healthPlist])
+    if (probe.loaded && existsSync(p.healthPlist)) ctl.start('health', p.healthPlist)
     return 1
   }
   io.out('stopped, with its health probe. Both start again at login, or with: dsh gateway start')
@@ -636,22 +371,22 @@ async function discordApp(fetch: Fetch, token: string): Promise<DiscordApp> {
 // ── Arguments ─────────────────────────────────────────────────────────────────
 
 interface Options {
-  positional: string[]; profile?: string; channels?: string; users?: string; verify: boolean; restart: boolean; json: boolean; help: boolean
+  positional: string[]; profile?: string; channels?: string; users?: string; verify: boolean; restart: boolean; json: boolean; help: boolean; drain?: string; add: boolean
   /** mcp add: the server's command line (after --), its environment, a URL instead, and the tools asked for. */
   command: string[] | null; env: string[]; url?: string; bearer?: string; ask: string[]; noAsk: boolean
 }
 
 const ALLOWED: Record<string, string[]> = {
-  setup: ['--profile', '--channels', '--users', '--no-verify', '--no-restart'],
+  setup: ['--profile', '--channels', '--users', '--no-verify', '--no-restart', '--add'],
   remove: ['--profile', '--no-restart'],
-  start: [], stop: [], restart: [],
+  start: [], stop: [], restart: ['--drain'],
   status: ['--profile', '--json'],
   manifest: [],
   mcp: ['--profile', '--no-restart', '--env', '--url', '--bearer', '--ask', '--no-ask'],
 }
 
 function parseOptions(command: string, argv: string[]): Options | { error: string } {
-  const o: Options = { positional: [], verify: true, restart: true, json: false, help: false, command: null, env: [], ask: [], noAsk: false }
+  const o: Options = { positional: [], verify: true, restart: true, json: false, help: false, add: false, command: null, env: [], ask: [], noAsk: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     // What follows -- is the server's own command line, its flags included.
@@ -663,11 +398,12 @@ function parseOptions(command: string, argv: string[]): Options | { error: strin
     else if (a === '--no-restart') o.restart = false
     else if (a === '--json') o.json = true
     else if (a === '--no-ask') o.noAsk = true
+    else if (a === '--add') o.add = true
     else {
       const value = argv[i + 1]
       if (value === undefined || value.startsWith('--')) return { error: `${a} needs a value` }
       if (a === '--env' || a === '--ask') o[a.slice(2) as 'env' | 'ask'].push(value)
-      else o[a.slice(2) as 'profile' | 'channels' | 'users' | 'url' | 'bearer'] = value
+      else o[a.slice(2) as 'profile' | 'channels' | 'users' | 'url' | 'bearer' | 'drain'] = value
       i++
     }
   }
@@ -821,7 +557,7 @@ async function setup(io: GatewayIO, p: Paths, o: Options): Promise<number> {
     }
   }
 
-  const written = commitPlatform(p, profile, platform, tokens, channels, users)
+  const written = commitPlatform(p, profile, platform, tokens, channels, users, false, o.add)
   if (failed(written)) { io.err(`${tilde(io, profile.path)}: ${written.error}. Nothing was written.`); return 1 }
   const { next } = written
   for (const t of tokens) io.out(`${t.key}: saved to ${tilde(io, p.env)} (${t.from})`)
@@ -852,7 +588,7 @@ interface TokenAnswer { key: string; value: string; from: string }
  * list starts again at every channel, and its people are replaced by the ones given (kept when none are,
  * which answers nobody new: closed, not open).
  */
-function commitPlatform(p: Paths, profile: Loaded, platform: Platform, tokens: TokenAnswer[], channels: string[] | undefined, users: string[] | undefined, replaceUsers = false): { error: string } | { next: DeepbotLists; changed: boolean; replaced: string[]; channelsReset: boolean } {
+function commitPlatform(p: Paths, profile: Loaded, platform: Platform, tokens: TokenAnswer[], channels: string[] | undefined, users: string[] | undefined, replaceUsers = false, add = false): { error: string } | { next: DeepbotLists; changed: boolean; replaced: string[]; channelsReset: boolean } {
   const { lists } = profile
   // The gateway refuses to start with replyMode thread or all on Discord or Telegram (Slack's only): said here, before
   // anything is written, rather than as a gateway that does not come up.
@@ -863,7 +599,7 @@ function commitPlatform(p: Paths, profile: Loaded, platform: Platform, tokens: T
     const value = mode === null || failed(mode) ? null : mode.values[0]
     if (value === 'thread' || value === 'all') return { error: `replyMode is ${value}, which works on Slack only: on ${platform} it would do nothing, and the gateway would not start with it. Set replyMode: mention in the deepbot row, then run this again` }
   }
-  const replaced = platform === 'local' ? [] : messengersOf(lists.platform).filter((name) => name !== platform)
+  const replaced = platform === 'local' || add ? [] : messengersOf(lists.platform).filter((name) => name !== platform)
   const kept = lists.platform.filter((name) => !replaced.includes(name))
   const terminal = kept.includes('local') || platform === 'local'
   const switched = replaced.length > 0
@@ -1281,7 +1017,15 @@ export async function gateway(argv: string[], io: GatewayIO): Promise<number> {
   // start and restart wait for a connection only where a messenger is served; an unreadable profile counts as one.
   const loaded = loadProfile(io, p, undefined)
   const messengers = 'error' in loaded ? 1 : messengersOf(loaded.lists.platform).length
-  if (command === 'restart' && service(io, GATEWAY_LABEL).loaded) return restartGateway(io, p, messengers)
+  if (command === 'restart' && service(io, GATEWAY_LABEL).loaded) {
+    let drainSeconds = 0
+    if (o.drain !== undefined) {
+      const parsed = Number(o.drain)
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 600) { io.err(`restart: --drain must be seconds between 0 and 600 (got ${o.drain})`); return 2 }
+      drainSeconds = parsed
+    }
+    return restartGateway(io, p, messengers, drainSeconds)
+  }
   return start(io, p, messengers)
 }
 

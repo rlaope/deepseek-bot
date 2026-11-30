@@ -394,8 +394,125 @@ root_above() {
 }
 
 if [ "$print_only" -eq 1 ]; then
-  profile
-  exit 0
+  if [ "${DEEPBOT_SANDBOX_BACKEND:-}" = "bwrap" ] || { [ "$(uname -s)" = "Linux" ] && [ ! -x /usr/bin/sandbox-exec ]; }; then
+    print_bwrap_args=1
+  else
+    profile
+    exit 0
+  fi
+fi
+
+# Linux bubblewrap (`bwrap`) backend: used on Linux when macOS Seatbelt (`sandbox-exec`) is absent,
+# or when DEEPBOT_SANDBOX_BACKEND=bwrap is forced for profile inspection.
+if [ "${DEEPBOT_SANDBOX_BACKEND:-}" = "bwrap" ] || { [ "$(uname -s)" = "Linux" ] && [ ! -x /usr/bin/sandbox-exec ]; }; then
+  BWRAP="${DEEPBOT_BWRAP:-$(command -v bwrap 2>/dev/null || true)}"
+  REALPATH_BIN="$(command -v realpath 2>/dev/null || echo /bin/realpath)"
+  SHA256_BIN="$(command -v sha256sum 2>/dev/null || true)"
+  # Check commandNetwork fail-closed: bwrap does not yet filter TCP to a single loopback proxy port,
+  # so refuse to run unconfined when commandNetwork (public/local) is active.
+  bwrap_home_real="$("$REALPATH_BIN" "$HOME_DIR" 2>/dev/null || echo "$HOME_DIR")"
+  if [ -n "$SHA256_BIN" ]; then
+    bwrap_home_hash="$(printf '%s' "$bwrap_home_real" | "$SHA256_BIN" | cut -c1-16)"
+  else
+    bwrap_home_hash="$(printf '%s' "$bwrap_home_real" | /usr/bin/shasum -a 256 2>/dev/null | cut -c1-16)"
+  fi
+  bwrap_net_file="${DSH_HOME:-$HOME/.dsh}/deepbot/command-network/${bwrap_home_hash}.json"
+  if [ -n "$bwrap_home_hash" ] && { [ -e "$bwrap_net_file" ] || [ -L "$bwrap_net_file" ]; }; then
+    echo "confined-runner: Linux bwrap backend does not yet enforce commandNetwork proxy isolation; refusing to run unbounded" >&2
+    exit 70
+  fi
+
+  bwrap_args=(--ro-bind / / --dev /dev --proc /proc --die-with-parent --unshare-pid)
+  ro_remounts=()
+  # Mask read-only helper: mount empty read-only tmpfs for directories, /dev/null for files.
+  bwrap_mask() {
+    local target="$1"
+    [ -n "$target" ] || return 0
+    if [ -L "$target" ]; then
+      local resolved="$("$REALPATH_BIN" "$target" 2>/dev/null || true)"
+      if [ -n "$resolved" ] && [ "$resolved" != "$target" ]; then bwrap_mask "$resolved"; fi
+    fi
+    if [ -d "$target" ]; then bwrap_args+=(--tmpfs "$target" --remount-ro "$target")
+    elif [ -f "$target" ]; then bwrap_args+=(--ro-bind /dev/null "$target")
+    fi
+  }
+
+  # 1. Mask $HOME/.dsh and custom $DSH_HOME (deduplicated) BEFORE binding workspace,
+  # keeping dsh-runtimes readable; defer --remount-ro until after child mounts so bwrap
+  # does not hit EROFS creating the dsh-runtimes mountpoint.
+  seen_dsh_reals=":"
+  for dsh_dir in "$HOME/.dsh" "${DSH_HOME:-}"; do
+    [ -n "$dsh_dir" ] && [ -d "$dsh_dir" ] || continue
+    dsh_real="$("$REALPATH_BIN" "$dsh_dir" 2>/dev/null || echo "$dsh_dir")"
+    if [[ "$seen_dsh_reals" == *":$dsh_real:"* ]]; then continue; fi
+    seen_dsh_reals+="$dsh_real:"
+    bwrap_args+=(--tmpfs "$dsh_dir")
+    if [ -d "$dsh_dir/dsh-runtimes" ]; then
+      bwrap_args+=(--ro-bind "$dsh_dir/dsh-runtimes" "$dsh_dir/dsh-runtimes")
+    fi
+    ro_remounts+=("$dsh_dir")
+  done
+
+  # 2. Mask other agent homes, parent agent home (when running inside a tenant), and sibling tenants.
+  ws_real_cmp="$("$REALPATH_BIN" "${workspace_root:-$HOME_DIR}" 2>/dev/null || echo "${workspace_root:-$HOME_DIR}")"
+  seen_agent_reals=":"
+  for other in "$HOME"/dsh-agent* "$HOME_DIR"; do
+    [ -d "$other" ] || continue
+    other_real="$("$REALPATH_BIN" "$other" 2>/dev/null || echo "$other")"
+    if [[ "$seen_agent_reals" == *":$other_real:"* ]]; then continue; fi
+    seen_agent_reals+="$other_real:"
+    if [ "$other_real" = "$ws_real_cmp" ]; then
+      continue
+    elif [[ "$ws_real_cmp" == "$other_real"/* ]]; then
+      # Tenant workspace inside parent agent home: mask the parent with rw tmpfs now, bind the
+      # tenant workspace inside it in step 4, then remount the parent read-only in step 6.
+      bwrap_args+=(--tmpfs "$other")
+      ro_remounts+=("$other")
+    else
+      bwrap_mask "$other"
+    fi
+  done
+  if [ -d "$HOME_DIR/tenants" ]; then
+    for sib in "$HOME_DIR/tenants"/*; do
+      [ -d "$sib" ] || continue
+      sib_real="$("$REALPATH_BIN" "$sib" 2>/dev/null || echo "$sib")"
+      if [ "$sib_real" != "$ws_real_cmp" ]; then bwrap_mask "$sib"; fi
+    done
+  fi
+
+  # 3. Mask credential files.
+  for rel in "${credential_files[@]}"; do
+    bwrap_mask "$HOME/$rel"
+  done
+
+  # 4. In workspace-write mode, bind workspace AFTER base masks, then lock existing .env files read-only.
+  if [ "$mode" = "workspace-write" ] && [ -n "$workspace_root" ]; then
+    bwrap_args+=(--tmpfs /tmp --bind "$workspace_root" "$workspace_root")
+    for envf in "$workspace_root"/.env "$workspace_root"/.env.*; do
+      [ -e "$envf" ] && bwrap_args+=(--ro-bind /dev/null "$envf")
+    done
+  fi
+
+  # 5. Apply DEEPBOT_DENY_READ AFTER workspace bind so denied paths inside workspace stay masked.
+  if [ -n "${DEEPBOT_DENY_READ:-}" ]; then
+    IFS=':' read -r -a extra_deny <<< "$DEEPBOT_DENY_READ"
+    for deny_p in "${extra_deny[@]}"; do bwrap_mask "$deny_p"; done
+  fi
+
+  # 6. Remount parent tmpfs masks read-only after all child binds are in place.
+  for ro_dir in ${ro_remounts[@]+"${ro_remounts[@]}"}; do
+    bwrap_args+=(--remount-ro "$ro_dir")
+  done
+
+  if [ "${print_bwrap_args:-0}" -eq 1 ]; then
+    printf '%s\n' "${bwrap_args[@]}"
+    exit 0
+  fi
+  if [ -z "$BWRAP" ] || [ ! -x "$BWRAP" ]; then
+    echo "confined-runner: neither sandbox-exec nor bwrap is available; refusing to run unconfined" >&2
+    exit 70
+  fi
+  exec "$BWRAP" "${bwrap_args[@]}" -- "${command[@]}"
 fi
 
 if [ ! -x /usr/bin/sandbox-exec ]; then

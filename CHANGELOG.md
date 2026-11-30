@@ -5,6 +5,55 @@ the caveat about version numbers is at the bottom.
 
 ## Unreleased
 
+### Added
+
+- **Modular core & durability overhaul**:
+  - Extracted `shared/markers.ts`, `core/state.ts`, `core/policy.ts`, `core/harness.ts`, `core/prompt.ts`,
+    `core/memory.ts`, `service/profile-yaml.ts`, `service/os-service.ts`, and `tui/transcript-tools.ts` with zero
+    new runtime dependencies.
+  - `sessions.json` now writes atomically (temp sibling + `renameSync`, with Windows `EPERM`/`EBUSY` retry) and backs
+    up unreadable files to `sessions.json.corrupt-<ts>` before starting fresh.
+  - Per-platform health tracking (`health.platforms.<name>`) and `health.activeTurns`, degraded-platform diagnosis in
+    `service/health-check.ts`, graceful turn draining via `dsh gateway restart --drain <seconds>`, and stale sandbox
+    temp directory cleanup in `service/rotate-logs.sh --prune-tmp-days`.
+- **Multi-messenger routing, multi-platform alerts & watch modes**:
+  - `platform` now supports multiple messengers simultaneously (e.g. `[slack, discord, telegram, local]`) with
+    persisted per-channel routing (`state.platformOf`) and `dsh gateway setup <platform> --add`.
+  - `watch/watch.ts` and `service/health-check.ts` support Slack, Discord (`discord:<channelId>`), Telegram
+    (`telegram:<chatId>`), and Webhook (`webhook:<https://...>`, host watches only, metadata/private hosts refused,
+    redirects disabled) alert targets.
+  - Watches support `change`, `exit-nonzero`, `match` (regex for host watches, bounded substring for agent watches),
+    and `threshold` (`above`/`below`) modes, and record delivered alerts to `watch-alerts.jsonl` so the next turn in
+    the channel sees them as external alert context (without `OWN_MARKER` and advancing the pointer only on completed
+    turns).
+  - Added live QA helpers `tools/qa-discord.ts` and `tools/qa-telegram.ts`.
+- **Memory governance, recall speed & background-job recovery**:
+  - In-process recall index and tombstone caching keyed by `(mtimeMs, ctimeMs, size, ino)`; language-aware trigger
+    matching prevents false triggers on `"against"`, `"last_error"`, `"before-hook"`, and `"배포 전에"`.
+  - Chat `forget` command (`forget <phrase>`, `forget: <phrase>`, `잊어줘: <phrase>`, `忘记：<phrase>`) and TUI
+    `/forget` remove matching lines from `USER.md`/`MEMORY.md`/`memory/*.md` via `writeInside` and record a recall
+    tombstone; opt-in `memoryRetentionDays` prunes expired dated lines using the newest date on each line.
+  - `recall/deepbot-recall.ts` filters `[quiet]`, `[SILENT]`, and `NO_REPLY` control messages out of the index.
+  - Persisted active background jobs (`state.backgroundJobs` → `state.restartLostJobs`) so restarts (including graceful
+    unloads) notify conversations whose background jobs were interrupted; woken-turn token usage is recorded on release.
+- **TUI operational commands & Linux readiness**:
+  - Added TUI commands `/memory`, `/recall <query>`, `/forget <query>`, `/watches`, `/status`, `/export [path]`,
+    `/attach <image> [prompt]` (inline PNG/JPG/WebP/GIF vision upload), and `Ctrl+F` in-transcript search.
+  - Added `service/os-service.ts` (`launchd` + Linux `systemd --user` controller and unit renderers) wired into
+    `service/gateway.ts` and `service/health-check.ts`, plus a Linux `bwrap` backend in `service/confined-runner.sh`
+    (failing closed when `commandNetwork` proxy isolation is enabled).
+
+### Fixed
+
+- **Tilde (`~~~`) code fences** are now closed and reopened across split parts in `transports/parts.ts`.
+- **Discord message DELETE** now retries HTTP 429 (`Retry-After`) in `transports/discord.ts`.
+- **Wordless messages with no usable attachments** short-circuit with an honest notice (`say.unusableAttachments`)
+  instead of spending a model turn.
+- **Secondary Slack transports** initialize `botUserId`/`teamId` inside `connect()` when composed with other
+  transports.
+- **Watch runner** prevents agent-written watches from overriding host watch IDs or posting to `webhook:` targets, and
+  only updates rate-limit/baseline state after successful alert delivery.
+
 ### Security
 
 - **An answer could ping a whole channel.** Slack's text was sent with `&`, `<` and `>` as the model wrote them, so

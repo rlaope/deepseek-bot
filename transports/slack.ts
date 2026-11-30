@@ -1051,6 +1051,7 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       onMessage = handlers.onMessage
       onAction = handlers.onAction ?? null
       await authenticate()
+      if (!botUserId) await identity()
       await connectInternal()
       startWatchdog()
     },

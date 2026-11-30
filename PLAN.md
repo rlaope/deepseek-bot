@@ -35,6 +35,7 @@ is built before the thing it stands on. The detailed history of each milestone i
 | M8 Terminal | `dsh` (was `deepbot-tui`): a local socket transport served beside Slack or alone, streaming, approval buttons, a turn's questions and plan reviews, the agent panel (subagents, shells), sessions to resume, a deep interview; recall indexed per workspace; first-turn approvals no longer fail closed; tool calls with their title, diff and result, thinking, tables, highlighted code and links; completion of commands and files, history search and history kept between runs |
 | Round 66 | persona restored to the prompt; the platform's own working indicator; one turn at a time per conversation; recall scoped to its channel; documents uploaded; watches and commands confined (credentials, session store, ssh-agent, the launcher and its logs out of the agent's home; no writes through links) |
 | Round 67 | one-line install; the home's `.env` refused; recall read only by the adapter, ranked by rare words and offered without a trigger word; failures in the bot's voice without host paths, a stop reported once; a restart tells the conversation its turn was lost; the probe alerts on failed scenarios; no agent socket of the user's reachable from the sandbox, hard links pinned by a test; uploads send the checked bytes; approval buttons and uploads on every platform; Markdown rendered on Telegram; review fixes — forged conversation blocks defused, approval buttons tied to their request, the .env gate by case and link, per-thread Slack status, separate alert limits, restart recovery race, one index per home, installer validation and kept service settings |
+| Overhaul v0.3 | core modules extracted (`shared/markers.ts`, `core/{state,policy,harness,prompt,memory}.ts`, `service/{profile-yaml,os-service}.ts`, `tui/transcript-tools.ts`); atomic `sessions.json` writes with corrupt-file backup, per-platform `health.platforms` & `health.activeTurns`, `dsh gateway restart --drain`, `rotate-logs.sh --prune-tmp-days`; multi-messenger routing (`platform: [slack, discord, telegram, local]` + `dsh gateway setup --add`), multi-platform watch & health alerts (`slack`/`discord`/`telegram`/`webhook`), watch modes (`change`/`exit-nonzero`/`match`/`threshold`), watch-alert history folding, `~~~` code fence splitting, Discord DELETE 429 retry, wordless unusable-attachment short-circuit, `tools/qa-discord.ts` & `tools/qa-telegram.ts`; cached recall index with tombstones & language-aware trigger matching, `forget` command & opt-in `memoryRetentionDays`, `[quiet]`/`[SILENT]`/`NO_REPLY` recall filtering, `restartLostJobs` & woken-turn token usage; TUI `/memory`, `/recall`, `/forget`, `/watches`, `/status`, `/export`, `/attach`, `Ctrl+F` transcript search; Linux `systemd --user` & bubblewrap (`bwrap`) backend (fail-closed when `commandNetwork` proxy is active) |
 
 ## Open
 
@@ -49,17 +50,6 @@ is built before the thing it stands on. The detailed history of each milestone i
   answered; after two pages it reads on from halfway between what it read and the question, each call, and what it
   skipped is said ("(earlier messages not shown)"). A thread so dense that 6 calls do not reach the question ends
   "(later messages not shown)", and the log says so. Not fixed.
-- **A watch's alert posted into a conversation already going is left out of its next delta.** With a pointer the
-  bot's own messages are left out, as its answers are in the session; an alert the watch runner posted into that
-  conversation meanwhile is the bot's too, and is not in the session. Not fixed.
-
-- **A wordless turn opens even when no attachment is usable.** A message of files alone is a turn whether or not
-  anything in it can be opened: with `downloadAttachments: false`, a file over `maxAttachmentBytes`, a Slack file with
-  no download URL, a Telegram voice note or animation, a Discord voice message. It costs a model call that can only say
-  it cannot open the file. Not fixed.
-- **The state file is written at once per new inbound event, by a plain write.** `sessions.json` is written without a
-  temporary file and a rename, as every immediate save is; with one write per event that passes the allowlist, a full
-  disk (`ENOSPC`) mid-write can truncate it more often than before. Not fixed.
 - **A Telegram button press sent again after a crash is not deduplicated.** An unconfirmed `callback_query` comes again
   to the next process and is handed over again; it most likely finds no pending request for its id and is answered as
   stale. Not fixed.
@@ -68,19 +58,20 @@ is built before the thing it stands on. The detailed history of each milestone i
 - **An album can be cut in two by getUpdates' page.** While an album is gathered, getUpdates is sent its first update
   as the offset and returns at most 100 updates from there; with more than 100 arriving after its first item inside
   the 1.2 s window, a later item is not seen until the album is taken, and becomes a message of its own. Not fixed.
-- **Workspace temp directories are never removed.** Each workspace (a tenant, a scenario's) leaves a
-  `deepbot-cmd-<hash>` directory in the user's temp; macOS clears it only after days unused. Pruning old ones could
-  join the log rotation job.
 - **The agent's own commands reach the network unbounded by default.** `commandNetwork: public` or `local` bounds
   them (docs/setup.md, The agent's network); the default stays `open`, because a bounded command that ignores a
   proxy (ssh, `git` over ssh, a raw socket) reaches nothing, which an existing deployment would see as breakage.
-  `fetchAllowedHosts` still bounds `web_fetch` only.
+  `fetchAllowedHosts` still bounds `web_fetch` only. On Linux `bwrap`, per-port TCP proxy confinement is not yet
+  implemented, so `confined-runner.sh` fails closed if a `commandNetwork` proxy file is present.
 - **A check-then-write window in `writeInside`.** It checks a directory's real path, then writes by
   path; Node has no `openat` to write relative to a checked directory descriptor. Exploiting it needs
   a process inside the agent's sandbox racing the check. Uploads no longer share the window: the
   bytes are read from the descriptor that was checked.
-- **The live round trip on Discord and Telegram**: typing, uploads, buttons and Telegram's rendering
-  are tested against mocked APIs only (see Unverified).
+- **The live round trip on Discord and Telegram**: typing, uploads, buttons, watch/health alerts, and Telegram's
+  rendering are tested against mocked APIs only (`tools/qa-discord.ts` and `tools/qa-telegram.ts` are ready to run
+  against live bots).
+- **Linux `bwrap` and `systemd --user` on a real Linux host**: verified by profile/unit generation and mocked
+  `systemctl` tests on macOS; not yet exercised on a live Linux machine with `bwrap` and `systemd`.
 - **Working messages that can still be left, or a stop said twice** (found in review, not fixed; since
   `progressAfterMs` is `0` by default, only where a time is set or the platform refuses its indicator):
   - A stop already reported, whose working message's delete is refused, edits that message into the stop's report;
@@ -89,26 +80,18 @@ is built before the thing it stands on. The detailed history of each milestone i
   - A progress edit that fails falls back, in the transport, to a new message, which `progress.ts` does not track
     (it keeps the first id): the answer then deletes or edits only the first working message, and the second stays.
     On Slack too.
-  - Discord's message DELETE, like its sends and edits, has no 429 handling: a rate-limited delete is refused and
-    leaves the working message.
 - **What the part cutter leaves** (`transports/parts.ts`). Not fixed:
-  - a `~~~` fence across a cut is not closed and reopened on Discord and Telegram: `shapeOf` knows backtick fences
-    only (Slack converts `~~~` to backticks before it cuts);
   - a Slack answer whose last part is over 2 900 characters goes without its buttons' Block Kit, as before: the
     person answers by typing.
 - **A background job outlives its turn, within limits.** An agent that owns a running job is kept after
   its turn (up to `backgroundKeepMs` from its first keeping, at most `maxKeptAgents`), the harness's wake turn
-  answers when the job settles, and the agent is released after it. Checked with fakes, and against a real
-  model by `test/scenarios/background-job.json` (4/4 on 2026-10-27, OpenGateway route; not yet in the daily
-  list). Still not:
-  - a restart loses running jobs and says nothing of them (they are in-process, and no in-flight record is
-    kept for one); a woken turn has no working status, no progress message and no in-flight record;
+  answers when the job settles, its token usage is recorded on release, and a restart reports interrupted jobs
+  (`restartLostJobs`). Checked with fakes, and against a real model by `test/scenarios/background-job.json`
+  (4/4 on 2026-10-27, OpenGateway route; not yet in the daily list). Still not:
+  - a woken turn has no working status, no progress message and no in-flight record;
   - woken turns run outside `maxConcurrency`: at most `maxConcurrency + maxKeptAgents` turns at once;
   - with dsh-tool-jobs' `completionDelivery: quiet`, or past its `maxConsecutiveWakes`, the notice is injected
     instead of waking the agent, and is lost when the agent is released;
-  - a woken turn's tokens are counted in the conversation's usage only by the next turn the adapter drives in
-    that session (usage is the session's cumulative projection, read at the end of such a turn), and not as a
-    turn; with none after it, they are not counted;
   - a woken turn that asks a question nobody answers holds the agent until `runTimeoutMs`;
   - a reload of the jobs service drops the adapter's subscription without a word, and kept agents are then
     released only by their deadline;

@@ -30,6 +30,15 @@ const en = {
   unknownReason: 'unknown reason',
   runFailed: (message: string) => `The run failed: ${message}`,
   uploadFailed: (name: string) => `I could not upload ${name}.`,
+  unusableAttachments: 'I could not open any of those files, so I did not start a turn. Try a smaller or supported file, or paste the text.',
+  backgroundRestartLost: (labels: string) => `A restart stopped a background job I was watching: ${labels}`,
+  forgotSummary: (notesRemoved: number, recallMasked: boolean) =>
+    notesRemoved > 0
+      ? `Forgot it: removed ${notesRemoved} matching note line${notesRemoved === 1 ? '' : 's'}${recallMasked ? ' and hid matching past passages from recall' : ''}.`
+      : recallMasked
+        ? 'Hid matching past passages from recall (no note lines matched).'
+        : 'Could not forget it: no note lines matched and the recall tombstone could not be written.',
+  nothingToForget: 'Tell me what to forget (for example: forget <phrase>).',
   charsLeftOut: (n: number) => `(${n} characters left out)`,
   progress: '⏳ {name} is working…',
   working: 'Working…',
@@ -68,6 +77,15 @@ const ko: Messages = {
   unknownReason: '이유 모름',
   runFailed: (message) => `실행에 실패했어: ${message}`,
   uploadFailed: (name) => `${name} 파일을 올리지 못했어.`,
+  unusableAttachments: '보낸 파일 중 열 수 있는 게 없어서 답변을 시작하지 않았어. 지원되는 형식이나 더 작은 파일로 보내거나 내용을 붙여 넣어줘.',
+  backgroundRestartLost: (labels) => `재시작하느라 지켜보던 백그라운드 작업이 끊겼어: ${labels}`,
+  forgotSummary: (notesRemoved, recallMasked) =>
+    notesRemoved > 0
+      ? `잊었어: 메모에서 ${notesRemoved}줄을 지웠고${recallMasked ? ' 리콜에서도 관련 과거 기록을 숨겼어' : ''}.`
+      : recallMasked
+        ? '리콜에서 관련 과거 기록을 숨겼어 (일치하는 메모 줄은 없었어).'
+        : '잊지 못했어: 일치하는 메모 줄도 없고 리콜 숨김 기록도 쓰지 못했어.',
+  nothingToForget: '무엇을 잊을지 같이 말해줘 (예: 잊어줘 <키워드>).',
   charsLeftOut: (n) => `(${n}자 생략)`,
   progress: '⏳ {name} 작업 중…',
   working: '작업 중…',
@@ -103,6 +121,15 @@ const zh: Messages = {
   unknownReason: '原因不明',
   runFailed: (message) => `执行失败：${message}`,
   uploadFailed: (name) => `无法上传 ${name}。`,
+  unusableAttachments: '这些文件都无法打开，因此没有开始处理。请换用支持的格式或更小的文件，或直接粘贴内容。',
+  backgroundRestartLost: (labels) => `重启中断了正在运行的后台任务：${labels}`,
+  forgotSummary: (notesRemoved, recallMasked) =>
+    notesRemoved > 0
+      ? `已遗忘：从笔记中删除了 ${notesRemoved} 行${recallMasked ? '，并已在回忆检索中屏蔽相关历史记录' : ''}。`
+      : recallMasked
+        ? '已在回忆检索中屏蔽相关历史记录（笔记中没有匹配行）。'
+        : '未能遗忘：笔记中没有匹配行，且无法写入回忆屏蔽记录。',
+  nothingToForget: '请说明要遗忘的内容（例如：忘记 <关键词>）。',
   charsLeftOut: (n) => `（省略了 ${n} 个字符）`,
   progress: '⏳ {name} 正在处理…',
   working: '正在处理…',
@@ -125,12 +152,12 @@ export function messages(language: Language): Messages {
  * what the terminal sends for esc, so English leads. A quiet word stops what runs as a cancel word does, and then keeps
  * the bot out of the conversation until it is named again: short and exact, never a part of a sentence.
  */
-const WORDS: Record<Language, { cancel: string[]; quiet: string[]; usage: string[]; approve: string[]; deny: string[] }> = {
-  en: { cancel: ['stop', 'cancel'], quiet: ['quiet', 'be quiet', 'shut up', 'stay out'], usage: ['usage'], approve: ['yes', 'allow', 'ok'], deny: ['no', 'deny'] },
-  ko: { cancel: ['그만', '중단', '취소', '멈춰'], quiet: ['조용히', '조용히 해', '조용히해', '빠져', '그만 끼어들어'], usage: ['사용량', '비용', '토큰', '얼마나 썼어'], approve: ['허용', '승인', '응', 'ㅇㅇ', 'ㅇ'], deny: ['거부', '아니', '안돼', 'ㄴㄴ'] },
-  zh: { cancel: ['停止', '取消', '停下', '别做了'], quiet: ['安静', '别说话'], usage: ['用量', '费用', '花了多少'], approve: ['允许', '批准', '同意', '可以'], deny: ['拒绝', '不行', '不要', '不'] },
+const WORDS: Record<Language, { cancel: string[]; quiet: string[]; usage: string[]; approve: string[]; deny: string[]; forget: string[] }> = {
+  en: { cancel: ['stop', 'cancel'], quiet: ['quiet', 'be quiet', 'shut up', 'stay out'], usage: ['usage'], approve: ['yes', 'allow', 'ok'], deny: ['no', 'deny'], forget: ['forget'] },
+  ko: { cancel: ['그만', '중단', '취소', '멈춰'], quiet: ['조용히', '조용히 해', '조용히해', '빠져', '그만 끼어들어'], usage: ['사용량', '비용', '토큰', '얼마나 썼어'], approve: ['허용', '승인', '응', 'ㅇㅇ', 'ㅇ'], deny: ['거부', '아니', '안돼', 'ㄴㄴ'], forget: ['잊어줘', '잊어', '기억 지워'] },
+  zh: { cancel: ['停止', '取消', '停下', '别做了'], quiet: ['安静', '别说话'], usage: ['用量', '费用', '花了多少'], approve: ['允许', '批准', '同意', '可以'], deny: ['拒绝', '不行', '不要', '不'], forget: ['忘记', '忘掉'] },
 }
 
-export function defaultWords(kind: 'cancel' | 'quiet' | 'usage' | 'approve' | 'deny'): string[] {
+export function defaultWords(kind: 'cancel' | 'quiet' | 'usage' | 'approve' | 'deny' | 'forget'): string[] {
   return LANGUAGES.flatMap((l) => WORDS[l][kind])
 }

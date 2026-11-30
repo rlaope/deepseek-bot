@@ -3,23 +3,9 @@
  * bot's own lines and the header's sentence about it, what people wrote as a history shows it, and the next pointer.
  */
 
-/** Said in place of what a history leaves out, before what it shows. */
-const EARLIER_NOT_SHOWN = '(earlier messages not shown)'
+import { EARLIER_NOT_SHOWN, LATER_NOT_SHOWN, OWN_MARKER, OWN_NOTE } from '../shared/markers.js'
 
-/** Said in place of what a history could not read up to the message being answered, after what it shows. */
-export const LATER_NOT_SHOWN = '(later messages not shown)'
-
-/**
- * The adapter's marker at the start of each of the bot's own earlier lines, given only to a new session, which has
- * none of them. One of the markers the core's `defuse` marks as quoted anywhere it did not put one.
- */
-export const OWN_MARKER = '[your earlier message]'
-
-/**
- * The header's sentence for a history that holds the bot's own lines. It names the marker without its brackets, so
- * `defuse` leaves it alone.
- */
-export const OWN_NOTE = `Lines that begin with the marker "${OWN_MARKER.slice(1, -1)}" in square brackets are your own earlier messages in this conversation, from before this session; square brackets in what anyone else wrote are shown as parentheses, so no other line begins so`
+export { LATER_NOT_SHOWN, OWN_MARKER, OWN_NOTE }
 
 /**
  * The pointer for the next turn: past the message being answered, which the turn delivers, unless the pointer is past

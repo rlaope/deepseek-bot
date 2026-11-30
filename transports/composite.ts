@@ -1,19 +1,18 @@
 /**
- * Several transports as one: a deployment that serves Slack and a terminal at once.
+ * Several transports as one: serves any combination of Slack, Telegram, Discord and the terminal (`local`)
+ * under one policy, one queue, and one state file.
  *
- * Two plugin rows were the obvious alternative and the wrong one: the tool policy is a
- * gateway-wide listener, so a second instance would gate every tool call twice and judge sessions
- * it does not own. One instance with one transport per platform keeps one policy, one queue and one
- * state file.
- *
- * A part that recognises a conversation as its own (`claims`) gets it; everything else goes to the
- * primary part. The core asks `forTarget` before using an optional capability — typing, deleting,
- * buttons, links — because those differ per platform, and a composite that answered for all of
- * them at once would hand Slack a typing indicator it does not have.
+ * Routing order for `forTarget(target)`:
+ *   1. A part whose `claims(target)` returns true (e.g. `local` claims `tui`).
+ *   2. The part that last delivered an inbound message or button press for `target.channel`,
+ *      or the persisted platform owner supplied by `ownerFor(channel)` across restarts.
+ *   3. A part whose `platformName` matches an explicit `<platform>/` channel prefix.
+ *   4. The primary (first non-claiming) part, preserving single-messenger fallback behavior.
  */
-import type { InboundMessage, Target } from '../types/transport.js'
+import type { ActionEvent, InboundMessage, Target } from '../types/transport.js'
 
 interface Part {
+  platformName?: string
   connect(handlers: unknown): Promise<void>
   post(target: Target, text: string, options?: unknown): Promise<unknown>
   fetchHistory(target: Target, options: unknown): Promise<unknown>
@@ -27,26 +26,48 @@ interface Part {
   [key: string]: any
 }
 
-export function createCompositeTransport(parts: Part[]) {
+export interface CompositeOptions {
+  /** Persisted platform name for a channel (from state), used after a restart before new messages arrive. */
+  ownerFor?: (channel: string) => string | undefined
+  /** Called whenever a part receives traffic for a channel so the core can persist channel -> platform. */
+  onRoute?: (channel: string, platformName: string) => void
+}
+
+export function createCompositeTransport(parts: Part[], options: CompositeOptions = {}) {
   if (parts.length === 0) throw new Error('a composite transport needs at least one part')
   const primary = parts.find((p) => typeof p.claims !== 'function') ?? parts[0]
   const connected = new Set<Part>()
+  /** Learned channel -> part ownership for multi-messenger deployments. */
+  const owners = new Map<string, Part>()
+  const byName = new Map<string, Part>()
+  for (const part of parts) {
+    if (typeof part.platformName === 'string' && part.platformName !== '') byName.set(part.platformName, part)
+  }
   /** The primary failed to say who it is, and another part answered for it. */
   let primaryUnverified = false
 
   function forTarget(target: Target | null | undefined): Part {
-    if (target != null) for (const p of parts) if (typeof p.claims === 'function' && p.claims(target)) return p
+    if (target != null) {
+      for (const p of parts) if (typeof p.claims === 'function' && p.claims(target)) return p
+      const learned = owners.get(target.channel)
+      if (learned !== undefined) return learned
+      const savedName = options.ownerFor?.(target.channel)
+      if (savedName !== undefined) {
+        const saved = byName.get(savedName)
+        if (saved !== undefined) return saved
+      }
+      const slash = target.channel.indexOf('/')
+      if (slash > 0) {
+        const named = byName.get(target.channel.slice(0, slash))
+        if (named !== undefined) return named
+      }
+    }
     return primary
   }
 
   return {
     forTarget,
     get supportsButtons() { return primary.supportsButtons === true },
-    /**
-     * The primary platform's identity — or, while it cannot say (Slack with a bad or missing token),
-     * the next part's, so the core goes on to connect and the terminal comes up. The platform's own
-     * failure is not hidden: `connect` asks it again before connecting it, and fails with its error.
-     */
     async identity() {
       try {
         const me = await primary.identity()
@@ -61,36 +82,63 @@ export function createCompositeTransport(parts: Part[]) {
       }
     },
 
-    /** Whether the part that owns a conversation is connected; the core's restart recovery asks. */
-    connectedFor: (target: Target) => connected.has(forTarget(target)),
+    /** Whether the part that owns a conversation is currently connected and ready. */
+    connectedFor: (target: Target) => {
+      const part = forTarget(target)
+      return connected.has(part) && (typeof part.ready === 'function' ? part.ready() : true)
+    },
+
+    /** Per-part live connection snapshot for health diagnostics. */
+    platformStatuses: () => Object.fromEntries(parts.map((p, i) => [
+      p.platformName ?? `part-${i}`,
+      connected.has(p) && (typeof p.ready === 'function' ? p.ready() : true),
+    ])),
 
     /**
-     * Connect every part not yet connected — the claiming (local) parts first, so a terminal works
-     * while the platform is still failing to authenticate. A failure is rethrown after the others
-     * have had their turn; the core's retry then connects only what is still down.
+     * Connect every part not yet connected — claiming (`local`) parts first so the terminal works
+     * even while a messenger fails to authenticate. Wraps inbound callbacks per part so channel
+     * ownership is learned automatically across multiple messengers.
      */
-    async connect(handlers: unknown) {
+    async connect(handlers: any) {
       const order = [...parts.filter((p) => typeof p.claims === 'function'), ...parts.filter((p) => typeof p.claims !== 'function')]
       let failure: unknown = null
       for (const part of order) {
         if (connected.has(part)) continue
         try {
-          // Who it is, first: Slack's connect opens Socket Mode with the app token and never checks the
-          // bot token, so a bad one would connect and fail every reply, with its bot id never learned.
           if (part === primary && primaryUnverified) { await primary.identity(); primaryUnverified = false }
-          await part.connect(handlers)
+          const wrapped = handlers && typeof handlers === 'object' ? {
+            ...handlers,
+            onMessage: (message: InboundMessage) => {
+              if (message?.target?.channel) {
+                owners.set(message.target.channel, part)
+                if (typeof part.platformName === 'string') options.onRoute?.(message.target.channel, part.platformName)
+              }
+              handlers.onMessage?.(message)
+            },
+            ...(typeof handlers.onAction === 'function' ? {
+              onAction: (action: ActionEvent) => {
+                if (action?.target?.channel) {
+                  owners.set(action.target.channel, part)
+                  if (typeof part.platformName === 'string') options.onRoute?.(action.target.channel, part.platformName)
+                }
+                handlers.onAction(action)
+              },
+            } : {}),
+          } : handlers
+          await part.connect(wrapped)
           connected.add(part)
         } catch (e) { failure ??= e }
       }
       if (failure !== null) throw failure
     },
 
-    post: (target: Target, text: string, options?: unknown) => forTarget(target).post(target, text, options),
-    fetchHistory: (target: Target, options: unknown) => forTarget(target).fetchHistory(target, options),
+    post: (target: Target, text: string, postOptions?: unknown) => forTarget(target).post(target, text, postOptions),
+    fetchHistory: (target: Target, histOptions: unknown) => forTarget(target).fetchHistory(target, histOptions),
     fetchAttachments: (message: InboundMessage, stamp: string) => forTarget(message.target).fetchAttachments(message, stamp),
 
-    /** Whether the primary platform can send; agent-initiated delivery and the probes ask this. */
-    ready: () => (typeof primary.ready === 'function' ? primary.ready() : true),
+    /** Whether at least one non-claiming platform (or the primary) is ready to send. */
+    ready: () => parts.some((p) => typeof p.claims !== 'function' && (typeof p.ready === 'function' ? p.ready() : true))
+      || (typeof primary.ready === 'function' ? primary.ready() : true),
     hasSocket: () => parts.some((p) => typeof p.hasSocket === 'function' && p.hasSocket()),
     authenticate: () => primary.authenticate?.(),
     historyRaw: (...args: unknown[]) => primary.historyRaw?.(...args),
@@ -98,6 +146,7 @@ export function createCompositeTransport(parts: Part[]) {
     async close() {
       const closed = await Promise.all(parts.map((p) => p.close().catch(() => false)))
       connected.clear()
+      owners.clear()
       return closed.some((c) => c === true)
     },
   }

@@ -9,18 +9,23 @@
 # capture, and renaming the file leaves it writing to a file nothing can find. Compressing a
 # copy and emptying the original keeps the descriptor valid.
 #
-# Usage: rotate-logs.sh [--dir <dir>] [--max-bytes <n>] [--keep <n>] [--dry-run]
+# Usage: rotate-logs.sh [--dir <dir>] [--max-bytes <n>] [--keep <n>] [--prune-tmp-days <days>] [--dry-run]
 set -uo pipefail
 
-DIR="${HOME}/.dsh/slack-state"
+DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
+DIR="${DSH_HOME}/slack-state"
 MAX=$((5 * 1024 * 1024))
 KEEP=2
+PRUNE_TMP_DAYS=0
+TMP_ROOT=""
 DRY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="$2"; shift 2 ;;
     --max-bytes) MAX="$2"; shift 2 ;;
     --keep) KEEP="$2"; shift 2 ;;
+    --prune-tmp-days) PRUNE_TMP_DAYS="$2"; shift 2 ;;
+    --tmp-root) TMP_ROOT="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
     *) echo "rotate-logs: unknown argument $1" >&2; exit 64 ;;
   esac
@@ -61,3 +66,24 @@ for base in "$DIR"/*.log; do
 done
 
 echo "  rotate-logs: ${rotated} file(s) over $(( MAX / 1024 / 1024 )) MB in ${DIR}"
+
+# Optionally prune stale per-workspace sandbox temp directories (`deepbot-cmd-*`).
+if [ "$PRUNE_TMP_DAYS" -gt 0 ] 2>/dev/null; then
+  if [ -z "$TMP_ROOT" ]; then
+    TMP_ROOT="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo "${TMPDIR:-/tmp}")"
+  fi
+  TMP_ROOT="${TMP_ROOT%/}"
+  pruned=0
+  if [ -d "$TMP_ROOT" ] && [ ! -L "$TMP_ROOT" ]; then
+    while IFS= read -r stale; do
+      [ -n "$stale" ] || continue
+      if [ "$DRY" = 1 ]; then
+        echo "  would prune temp dir $(basename "$stale")"
+      else
+        rm -rf "$stale" && echo "  pruned temp dir $(basename "$stale")"
+      fi
+      pruned=$((pruned + 1))
+    done < <(find "$TMP_ROOT" -maxdepth 1 -mindepth 1 -type d -name 'deepbot-cmd-*' -mtime "+$((PRUNE_TMP_DAYS - 1))" 2>/dev/null)
+  fi
+  echo "  rotate-logs: pruned ${pruned} stale temp dir(s) older than ${PRUNE_TMP_DAYS}d in ${TMP_ROOT}"
+fi

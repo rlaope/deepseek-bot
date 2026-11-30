@@ -6,8 +6,9 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve, win32 } from 'node:path'
 import type { App } from './app.js'
-import { NAME, type ClientFrame, type ConversationItem, type ModelChoice, type ModelItem, type ServerFrame } from './protocol.js'
+import { NAME, type ClientFrame, type ConversationItem, type InlineAttachment, type ModelChoice, type ModelItem, type ServerFrame } from './protocol.js'
 import { interviewPrompt } from './interview.js'
+import { exportTranscriptMarkdown, loadLocalImageAttachment } from './transcript-tools.js'
 import type { CommandInfo } from './complete.js'
 import type { PickerSpec } from './picker.js'
 import { stringWidth } from './render/width.js'
@@ -106,6 +107,9 @@ export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
     case 'history':
       app.history(frame.items)
       return
+    case 'info':
+      app.notice(`${frame.title}\n${frame.body}`, frame.kind ?? 'info')
+      return
     case 'panel':
       app.setPanel(frame.agents, frame.jobs)
       app.setStatus({ tokens: frame.usage.tokens, tokensIn: frame.usage.input ?? null, tokensOut: frame.usage.output ?? null, tokensCached: frame.usage.cached ?? null, contextPct: frame.usage.contextPct })
@@ -158,7 +162,7 @@ export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
 }
 
 /** The /commands the terminal handles itself. Anything else — "/Users/me/x" included — is sent as text. */
-export const COMMANDS = ['new', 'sessions', 'resume', 'tenant', 'interview', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
+export const COMMANDS = ['new', 'sessions', 'resume', 'tenant', 'interview', 'memory', 'recall', 'forget', 'watches', 'status', 'export', 'attach', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
 export type CommandName = (typeof COMMANDS)[number]
 
 export function parseCommand(text: string): { name: CommandName; args: string } | null {
@@ -168,7 +172,11 @@ export function parseCommand(text: string): { name: CommandName; args: string } 
 }
 
 /** Which commands need an argument. /tenant and /model take one they can do without: chosen from the list, they run. */
-const TAKES_ARGS: Record<CommandName, boolean> = { new: false, sessions: false, resume: true, tenant: false, interview: true, usage: false, clear: false, help: false, quit: false, exit: false, model: false }
+const TAKES_ARGS: Record<CommandName, boolean> = {
+  new: false, sessions: false, resume: true, tenant: false, interview: true,
+  memory: false, recall: true, forget: true, watches: false, status: false, export: false, attach: true,
+  usage: false, clear: false, help: false, quit: false, exit: false, model: false,
+}
 
 /** What each command takes and does: the source of /help and of the completion list. */
 export function commandInfo(): Array<CommandInfo & { name: CommandName }> {
@@ -293,6 +301,41 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           app.startInterview(args)
           app.sendAs(`${t().interview}: ${args}`, interviewPrompt(args))
           break
+        case 'memory':
+          send({ type: 'memory' })
+          break
+        case 'recall':
+          if (args === '') { app.notice(t().recallUsage, 'error'); break }
+          send({ type: 'recall', query: args })
+          break
+        case 'forget':
+          if (args.length < 2) { app.notice(t().forgetUsage, 'error'); break }
+          send({ type: 'forget', query: args })
+          break
+        case 'watches':
+          send({ type: 'watches' })
+          break
+        case 'status':
+          send({ type: 'status' })
+          break
+        case 'export': {
+          const exported = exportTranscriptMarkdown(app.exportMarkdown(), app.status.workspace, link.conversation ?? app.status.session, args)
+          if ('error' in exported) app.notice(t().exportFailed(exported.error), 'error')
+          else app.notice(t().exportedTo(exported.path, exported.lines), 'ok')
+          break
+        }
+        case 'attach': {
+          if (args === '') { app.notice(t().attachUsage, 'error'); break }
+          // Support quoted path ("my image.png" caption) or unquoted first token (img.png caption).
+          const qm = /^"([^"]+)"(?:\s+(.*))?$/s.exec(args) ?? /^'([^']+)'(?:\s+(.*))?$/s.exec(args) ?? /^(\S+)(?:\s+(.*))?$/s.exec(args)
+          const rawPath = qm?.[1] ?? args
+          const caption = (qm?.[2] ?? '').trim()
+          const loaded = loadLocalImageAttachment(rawPath, app.status.workspace)
+          if ('error' in loaded) { app.notice(t().attachFailed(loaded.error), 'error'); break }
+          const text = caption !== '' ? caption : `(attached image: ${loaded.attachment.name})`
+          app.sendAs(`[image: ${loaded.attachment.name}] ${caption}`.trim(), text, [loaded.attachment])
+          break
+        }
         case 'usage':
           if (!link.send({ type: 'usage' })) offline()
           break
