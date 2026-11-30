@@ -6,8 +6,9 @@
  */
 import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
+import { isIP } from 'node:net'
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
-import { isMetadataHost, requestHost } from '../netPolicy.js'
+import { addressKind, isMetadataHost, requestHost } from '../netPolicy.js'
 
 /**
  * The user's credential files and directories, under the home: refused to the file tools here and to the agent's
@@ -102,15 +103,21 @@ export function readRootsFor(cfg: Record<string, any>, resolvedCwd: string | nul
   return roots
 }
 
-/** Whether `path` lies under at least one root, resolving symlinks when the path exists. */
+/** Fold path casing on case-insensitive volumes (macOS/Windows). */
+const foldPath = (p: string): string => (process.platform === 'linux' ? p : p.toLowerCase())
+
+/** Whether `path` lies under at least one root, resolving symlinks and volume casing when the path exists. */
 export function isInside(path: string, roots: string[]): boolean {
   let real: string
   let exists = true
-  try { real = realpathSync(path) } catch { exists = false; real = resolve(path) }
+  try { real = realpathSync.native(path) } catch { exists = false; real = resolve(path) }
   const lexical = resolve(path)
-  const under = (candidate: string, base: string) =>
-    candidate === base || candidate.startsWith(base.endsWith(sep) ? base : base + sep)
-  const canonicalRoots = roots.map((root) => { try { return realpathSync(root) } catch { return resolve(root) } })
+  const under = (candidate: string, base: string) => {
+    const c = foldPath(candidate)
+    const b = foldPath(base)
+    return c === b || c.startsWith(b.endsWith(sep) ? b : b + sep)
+  }
+  const canonicalRoots = roots.map((root) => { try { return realpathSync.native(root) } catch { return resolve(root) } })
   if (exists) return canonicalRoots.some((base) => under(real, base))
   return canonicalRoots.some((base) => under(real, base) || under(lexical, base))
     || roots.map((root) => resolve(root)).some((base) => under(lexical, base))
@@ -165,18 +172,33 @@ export function evaluateEnvFileWrite(
   const editor = name === 'str_replace_editor' && exec?.arguments?.command !== 'view'
   if (name !== 'write' && name !== 'edit' && !editor) return null
   const target = editor ? exec?.arguments?.path : exec?.arguments?.file_path
-  if (typeof target !== 'string' || target === '' || resolvedCwd === null) return null
-  const home = resolve(resolvedCwd)
+  if (typeof target !== 'string' || target === '') return null
   const sessionCwd = exec?.agent?.session?.header?.cwd
-  const base = typeof sessionCwd === 'string' && sessionCwd !== '' ? resolve(sessionCwd) : home
-  const path = resolve(base, target)
+  const hasSessionCwd = typeof sessionCwd === 'string' && sessionCwd !== ''
   const envName = (file: string) => /^\.env(\..*)?$/i.test(basename(file))
+  if (resolvedCwd === null && !hasSessionCwd) {
+    if (envName(target)) {
+      log(`write to .env denied (workspace not ready yet): ${name} ${target}`)
+      return { kind: 'deny', reason: 'workspace confinement is still initializing; try again in a moment.' }
+    }
+    return null
+  }
+  const protectedDirs = [
+    ...(resolvedCwd !== null ? [resolve(resolvedCwd)] : []),
+    ...(hasSessionCwd ? [resolve(sessionCwd)] : []),
+  ]
+  const base = hasSessionCwd ? resolve(sessionCwd) : protectedDirs[0]
+  const path = resolve(base, target)
   const identity = (dir: string) => { try { const s = statSync(dir); return `${s.dev}:${s.ino}` } catch { return null } }
-  const homeId = identity(home)
-  const isHome = (dir: string) => (homeId !== null ? identity(dir) === homeId : trueName(dir) === trueName(home))
+  const dirMatchers = protectedDirs.map((dir) => {
+    const id = identity(dir)
+    const real = trueName(dir)
+    return (candidate: string) => (id !== null ? identity(candidate) === id : trueName(candidate) === real)
+  })
+  const isProtected = (dir: string) => dirMatchers.some((match) => match(dir))
   const landed = process.platform === 'win32' ? landsOnWindows(target, trueName(base)) : landsOn(target, trueName(base))
-  const onHome = (file: string) => envName(file) && isHome(dirname(file))
-  if (!onHome(path) && landed !== null && !onHome(landed)) return null
+  const onProtected = (file: string) => envName(file) && isProtected(dirname(file))
+  if (!onProtected(path) && landed !== null && !onProtected(landed)) return null
   log(`write to the home's .env denied: ${name} ${path}`)
   return { kind: 'deny', reason: 'the .env in this directory is read as credentials, so it cannot be written. Ask the user to change credentials themselves.' }
 }
@@ -196,22 +218,68 @@ export function evaluateReadScope(
   const name = exec?.name ?? exec?.toolName
   if (!Array.isArray(cfg.readScopeTools) || !cfg.readScopeTools.includes(name)) return null
   const args = exec?.arguments ?? {}
-  const candidates: string[] = [args.file_path, args.path, args.dir]
+  const rawCandidates: string[] = [args.file_path, args.path, args.dir]
     .filter((value: unknown): value is string => typeof value === 'string' && value !== '')
-  if (name === 'glob' && typeof args.pattern === 'string' && isAbsolute(args.pattern)) candidates.push(args.pattern)
-  if (candidates.length === 0) return null
+  if (name === 'glob' && typeof args.pattern === 'string' && isAbsolute(args.pattern)) rawCandidates.push(args.pattern)
+  if (rawCandidates.length === 0) return null
+  // Fail closed while startup cwd resolution is still pending.
+  if (resolvedCwd === null) {
+    log(`read scope denied (workspace not ready yet): ${name} ${rawCandidates[0]}`)
+    return { kind: 'deny', reason: 'workspace confinement is still initializing; try again in a moment.' }
+  }
+  const sessionCwd = typeof exec?.agent?.session?.header?.cwd === 'string' && exec.agent.session.header.cwd !== ''
+    ? resolve(exec.agent.session.header.cwd)
+    : null
+  const baseCwd = sessionCwd ?? resolvedCwd
+  // Resolve relative tool paths against the session's own cwd rather than the gateway's process.cwd().
+  const candidates = rawCandidates.map((c) => (isAbsolute(c) ? c : resolve(baseCwd, c)))
   const sessionKey = callConversation(exec) ?? null
-  const tenant = tenantOf(sessionKey)
-  const roots = resolvedCwd === null
-    ? [] as string[]
-    : tenant !== null
-      ? [join(typeof cfg.tenantRoot === 'string' && cfg.tenantRoot !== '' ? cfg.tenantRoot : join(resolvedCwd, 'tenants'), tenant)]
-      : readRootsFor(cfg, resolvedCwd)
+  let tenant = tenantOf(sessionKey)
+  const tenantBase = typeof cfg.tenantRoot === 'string' && cfg.tenantRoot !== '' ? resolve(cfg.tenantRoot) : join(resolve(resolvedCwd), 'tenants')
+  // Delegated subagents have their own child sessionId (absent from state.sessions/liveOrigins).
+  // Under tenantIsolation, derive their tenant root from session.header.cwd (or tenantDefault) so a
+  // tenant's subagent can never fall back to the shared agent home and read another tenant's files.
+  if (sessionKey === null && cfg.tenantIsolation === true) {
+    if (sessionCwd !== null && isInside(sessionCwd, [tenantBase])) {
+      let realBase = tenantBase
+      try { realBase = realpathSync.native(tenantBase) } catch { /* lexical fallback */ }
+      let realSess = sessionCwd
+      try { realSess = realpathSync.native(sessionCwd) } catch { /* lexical fallback */ }
+      const extractSub = (candidate: string, base: string): string | null => {
+        const cFold = foldPath(candidate)
+        const bFold = foldPath(base)
+        const prefix = bFold.endsWith(sep) ? bFold : bFold + sep
+        if (!cFold.startsWith(prefix)) return null
+        const sub = candidate.slice(prefix.length).split(/[\\/]/)[0]
+        return sub && sub !== '.' && sub !== '..' ? sub : null
+      }
+      tenant = extractSub(realSess, realBase) ?? extractSub(sessionCwd, tenantBase)
+    }
+    if (tenant === null && typeof cfg.tenantDefault === 'string' && cfg.tenantDefault !== '') {
+      tenant = cfg.tenantDefault
+    }
+  }
+  const roots = tenant !== null
+    ? [join(tenantBase, tenant)]
+    : readRootsFor(cfg, resolvedCwd)
   if (roots.length === 0) return null
+  const writes = name === 'str_replace_editor' && args.command !== 'view'
+  // Even when an unmapped session runs in the shared home under tenantIsolation, block reads inside tenantBase.
+  if (cfg.tenantIsolation === true && tenant === null) {
+    const tenantHit = candidates.find((c) => isInside(c, [tenantBase]))
+    if (tenantHit !== undefined) {
+      log(`${writes ? 'write' : 'read'} outside the sandbox denied: ${name} ${tenantHit}`)
+      return {
+        kind: 'deny',
+        reason: `reading inside isolated tenant workspaces (${tenantBase}) from a shared session is not allowed.`,
+      }
+    }
+  }
   const outside = candidates.filter((candidate) => !isInside(candidate, roots))
   if (outside.length === 0) return null
-  const writes = name === 'str_replace_editor' && args.command !== 'view'
-  const key = cfg.readOutside === 'ask' && !writes && tenant === null && !outside.some(credentialPath) ? callConversation(exec) : undefined
+  const key = cfg.readOutside === 'ask' && !writes && tenant === null && !outside.some(credentialPath)
+    ? callConversation(exec)
+    : undefined
   if (key !== undefined) {
     const where = outside.map((path) => {
       const given = resolve(path)
@@ -251,7 +319,7 @@ export function evaluateFetch(
     return { kind: 'deny', reason: `only http and https can be fetched, not ${parsed.protocol}` }
   }
   const host = requestHost(parsed.hostname)
-  if (isMetadataHost(host)) {
+  if (isMetadataHost(host) || (isIP(host) !== 0 && addressKind(host) === 'metadata')) {
     opts.log(`fetch denied: metadata address ${host}`)
     return { kind: 'deny', reason: 'that address is the cloud metadata service, which answers with credentials rather than content' }
   }
@@ -300,7 +368,7 @@ export function evaluateDestructiveCommand(
   if (pattern === undefined) return null
   const key = opts.callConversation(exec)
   if (key === undefined) {
-    opts.log(`destructive command "${pattern}" with no conversation to ask in — leaving it to the sandbox`)
+    opts.log(`destructive command "${pattern}" deferred: no conversation to ask in`)
     return null
   }
   opts.log(`asking for approval: "${pattern}" in ${key}`)

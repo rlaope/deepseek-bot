@@ -391,7 +391,7 @@ export function forgetMemory(
   for (const rel of targets) {
     const full = join(home, rel)
     if (!existsSync(full)) continue
-    try { if (!lstatSync(full).isFile()) continue } catch { continue }
+    try { if (!lstatSync(full).isFile() || !resolvesInside(home, full)) continue } catch { continue }
     let original: string
     try { original = readFileSync(full, 'utf8') } catch { continue }
     const lines = original.split('\n')
@@ -453,7 +453,7 @@ export function pruneExpiredNotes(
   for (const rel of targets) {
     const full = join(home, rel)
     if (!existsSync(full)) continue
-    try { if (!lstatSync(full).isFile()) continue } catch { continue }
+    try { if (!lstatSync(full).isFile() || !resolvesInside(home, full)) continue } catch { continue }
     let original: string
     try { original = readFileSync(full, 'utf8') } catch { continue }
     const lines = original.split('\n')

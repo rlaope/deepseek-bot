@@ -40,6 +40,9 @@ export function deltaLines(entries: ReadonlyArray<{ line: string; own: boolean }
 export function quoted(text: string): string {
   return String(text ?? '')
     .replace(/[^\0-\x7f]|[[\]]/gu, (c) => {
+      // Fast-path Hangul syllables & CJK unified ideographs: they never decompose to brackets under NFKC.
+      const cp = c.codePointAt(0)!
+      if ((cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0x4e00 && cp <= 0x9fff)) return c
       const form = /[\p{Ps}\p{Pe}]/u.test(c) ? c : c.normalize('NFKC')
       const shown = form.replace(/[\p{Ps}]/gu, (b) => (b === '(' || b === '{' ? b : '(')).replace(/[\p{Pe}]/gu, (b) => (b === ')' || b === '}' ? b : ')'))
       return shown === form ? c : shown

@@ -19,7 +19,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { basename } from 'node:path'
-import { writeAttachments, type AttachmentSource } from './attachments.js'
+import { readBoundedBytes, writeAttachments, type AttachmentSource } from './attachments.js'
 import { tablesAsLists } from './tables.js'
 import { numberedParts } from './parts.js'
 import { reactionMarks, type MarkOutcome } from './marks.js'
@@ -158,25 +158,54 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
     })
   }
 
-  /** Per-conversation ring of what we have seen, since the API offers no history. */
+  /** Per-conversation ring of what we have seen, since the API offers no history (bounded LRU). */
+  const MAX_SEEN_CHATS = 500
   const seenMessages = new Map<string, Array<{ ts: string; who: string; text: string }>>()
   const HISTORY_PER_CHAT = 50
+  const typingByChat = new Map<string, { refs: number; timer: ReturnType<typeof setInterval> | null; failed: boolean; callbacks: Set<() => void> }>()
 
   function requireToken(): string {
     if (typeof token !== 'string' || token === '') throw new Error('telegram transport is not authenticated')
     return token
   }
 
+  const MAX_RATE_LIMIT_RETRIES = 3
+  const MAX_RETRY_AFTER_MS = 10_000
+  const sleepRetry = (ms: number, sig: AbortSignal) => new Promise<void>((resolve, reject) => {
+    if (sig.aborted) { reject(sig.reason ?? new Error('aborted')); return }
+    const timer = setTimeout(() => { sig.removeEventListener('abort', onAbort); resolve() }, ms)
+    const onAbort = () => { clearTimeout(timer); reject(sig.reason ?? new Error('aborted')) }
+    sig.addEventListener('abort', onAbort, { once: true })
+  })
+
   async function call<T = any>(method: string, body: Record<string, unknown> = {}, timeoutMs = 20_000): Promise<T> {
-    const res = await doFetch(`${API_BASE}/bot${requireToken()}/${method}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: reqSignal(timeoutMs),
-    })
-    const payload = await res.json() as { ok: boolean; result?: T; description?: string; error_code?: number }
-    if (!payload.ok) throw new Error(`telegram ${method} failed: ${payload.description ?? res.status}`)
-    return payload.result as T
+    for (let attempt = 0; ; attempt++) {
+      const sig = reqSignal(timeoutMs)
+      const res = await doFetch(`${API_BASE}/bot${requireToken()}/${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: sig,
+      })
+      let payload: { ok: boolean; result?: T; description?: string; error_code?: number; parameters?: { retry_after?: number } }
+      if (typeof res.text === 'function') {
+        const raw = await res.text().catch(() => '')
+        try { payload = raw !== '' ? JSON.parse(raw) : { ok: false, description: `HTTP ${res.status}` } }
+        catch { payload = { ok: false, description: `HTTP ${res.status} ${raw.slice(0, 120)}`.trim() } }
+      } else {
+        payload = await res.json() as typeof payload
+      }
+      if ((res.status === 429 || payload.error_code === 429) && method !== 'getUpdates' && attempt < MAX_RATE_LIMIT_RETRIES) {
+        const hdr = Number(res.headers?.get?.('retry-after') ?? NaN)
+        const sec = Number(payload.parameters?.retry_after ?? hdr)
+        const waitMs = Number.isFinite(sec) && sec > 0 ? Math.min(Math.ceil(sec * 1000), MAX_RETRY_AFTER_MS) : 1000 * (attempt + 1)
+        await sleepRetry(waitMs, sig)
+        if (stopped) throw new Error(`telegram ${method} aborted during rate-limit backoff`)
+        continue
+      }
+      if (!payload.ok) throw new Error(`telegram ${method} failed: ${payload.description ?? res.status}`)
+      return payload.result as T
+    }
   }
 
   /**
@@ -214,26 +243,48 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
    */
   function startTyping(target: Target, onUnavailable?: () => void): () => void {
     if (stopped) return () => {}
+    const key = `${target.channel}:${target.threadTs ?? ''}`
     const intervalMs = Number(cfg.typingIntervalMs) > 0 ? Number(cfg.typingIntervalMs) : 4000
-    let timer: ReturnType<typeof setInterval> | null = null
-    let failed = false
-    const stop = () => {
-      activeTypingStops.delete(stop)
-      if (timer !== null) { clearInterval(timer); timer = null }
+    let state = typingByChat.get(key)
+    if (state === undefined) {
+      state = { refs: 0, timer: null, failed: false, callbacks: new Set() }
+      typingByChat.set(key, state)
+    }
+    const entry = state
+    entry.refs++
+    if (onUnavailable !== undefined) {
+      if (entry.failed) onUnavailable()
+      else entry.callbacks.add(onUnavailable)
     }
     const send = () => {
-      if (failed || stopped) return
+      if (entry.failed || stopped) return
       call('sendChatAction', { chat_id: target.channel, ...inTopic(target), action: 'typing' }).catch((e) => {
-        if (failed || stopped) return
-        failed = true
-        stop()
+        if (entry.failed || stopped) return
+        entry.failed = true
+        if (entry.timer !== null) { clearInterval(entry.timer); entry.timer = null }
         log(`telegram typing failed: ${String((e as Error)?.message ?? e)}`)
-        onUnavailable?.()
+        for (const cb of [...entry.callbacks]) cb()
+        entry.callbacks.clear()
       })
     }
+    if (entry.refs === 1) {
+      send()
+      entry.timer = setInterval(send, intervalMs)
+      entry.timer.unref?.()
+    }
+    let released = false
+    const stop = () => {
+      if (released) return
+      released = true
+      activeTypingStops.delete(stop)
+      if (onUnavailable !== undefined) entry.callbacks.delete(onUnavailable)
+      entry.refs = Math.max(0, entry.refs - 1)
+      if (entry.refs === 0) {
+        if (entry.timer !== null) { clearInterval(entry.timer); entry.timer = null }
+        if (typingByChat.get(key) === entry) typingByChat.delete(key)
+      }
+    }
     activeTypingStops.add(stop)
-    send()
-    timer = setInterval(send, intervalMs)
     return stop
   }
 
@@ -360,7 +411,13 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
       text: text.replace(/\n+/g, ' ').slice(0, 500),
     })
     while (ring.length > HISTORY_PER_CHAT) ring.shift()
+    seenMessages.delete(chat)
     seenMessages.set(chat, ring)
+    while (seenMessages.size > MAX_SEEN_CHATS) {
+      const oldest = seenMessages.keys().next().value
+      if (oldest === undefined) break
+      seenMessages.delete(oldest)
+    }
   }
 
   /** One message, or an album's items in order: its text is the caption, wherever it is, and its files every item's. */
@@ -534,9 +591,12 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
   async function downloadFile(fileId: string): Promise<Buffer> {
     const file = await call<{ file_path?: string }>('getFile', { file_id: fileId })
     if (!file.file_path) throw new Error('getFile returned no path')
+    if (!/^[A-Za-z0-9._/-]+$/.test(file.file_path) || file.file_path.includes('..') || file.file_path.startsWith('/')) {
+      throw new Error('refused unsafe telegram file_path')
+    }
     const res = await doFetch(`${API_BASE}/file/bot${requireToken()}/${file.file_path}`, { signal: reqSignal(60_000) })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    return Buffer.from(await res.arrayBuffer())
+    return readBoundedBytes(res, cfg.maxAttachmentBytes)
   }
 
   return {
@@ -652,6 +712,10 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
       backoffResolve?.()
       for (const stop of [...activeTypingStops]) stop()
       activeTypingStops.clear()
+      for (const entry of typingByChat.values()) {
+        if (entry.timer !== null) { clearInterval(entry.timer); entry.timer = null }
+      }
+      typingByChat.clear()
       // An album still being gathered, and what waits behind it, are left unconfirmed, for the next process to take.
       for (const entry of [...waiting.values()].flat()) if (entry.timer !== null) clearTimeout(entry.timer)
       waiting.clear()

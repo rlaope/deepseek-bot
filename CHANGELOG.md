@@ -7,6 +7,29 @@ the caveat about version numbers is at the bottom.
 
 ### Added
 
+- **Message gate stability, security, 429 retry & load performance (v0.13)**:
+  - Confined delegated subagents under `tenantIsolation` by deriving tenant scope from `session.header.cwd` (and
+    blocking unmapped shared sessions from reading inside `tenantRoot`), failed closed when `resolvedCwd` is pending or
+    `startToolPolicy` throws, protected `<tenantCwd>/.env` in `evaluateEnvFileWrite`, blocked IPv6-mapped metadata SSRF
+    in `evaluateFetch`, validated proxy ports (`1..65535`) with safe error handling in `netPolicy.ts`, eliminated
+    polynomial ReDoS in `injection.ts`, guarded recalled past passages through `guardFetchedText`, and verified
+    `resolvesInside` before `readFileSync` in `core/memory.ts`.
+  - Added channel binding, allowlist verification, and stale-notice deduplication to `handleAction`; added bounded
+    per-conversation (`maxQueuePerConversation`) and global (`maxTotalQueued`) queue backpressure with stale queue-wait
+    TTL (`maxQueueWaitMs`), startup validation of `maxConcurrency`, batched `withdrawWaiting` state writes, and O(1)
+    `sessionToKey` reverse lookups across turn events, approvals, and recall.
+  - Added bounded HTTP 429 retry (honoring `Retry-After` / `retry_after` and Discord `X-RateLimit-Global`) and safe
+    text-before-JSON error parsing across Slack, Discord, and Telegram; added per-channel/chat typing refcounting on
+    Discord & Telegram, Discord gateway 20s handshake timeout, Slack in-flight `loadNames()` deduplication, and
+    non-mutating `fetchHistory` overrides.
+  - Added streaming byte-capped attachment downloads (`readBoundedBytes`), post-download size/count/duplicate-name and
+    total inline excerpt caps in `writeAttachments`, Slack HTTPS + non-HTML content checks, and Telegram `file_path`
+    traversal rejection.
+  - Eliminated event-loop `fsyncSync` stalls on `health.json` and `alreadySeen()` (atomic rename with `{ fsync: false }`
+    plus coalesced counter health writes), cached & tail-bounded `watch-alerts.jsonl` reads, memoized `recallContext`
+    candidates with live file-change invalidation, fast-pathed Hangul/CJK in `transports/history.ts`, bounded all
+    long-lived Maps/Sets (`state.seen`, `composite.owners`, `requesterOf`, Slack `nameCache`, Discord/Telegram caches),
+    pruned orphaned `state.platformOf` entries, and disposed all listeners/timers cleanly on plugin unload.
 - **Slack/Discord presentation, emoji, skill/tool output & approval UX (v0.12)**:
   - Hardened `toSlackMarkdown` (CommonMark `>=` closing fences, headings containing `**bold**`, `***bold italic***`,
     balanced parens + `&amp;` escaping + inline-formatted labels in links, nested bullet indentation preserving horizontal

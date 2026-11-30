@@ -49,15 +49,18 @@ function normalizeTsMs(ts: unknown): number {
   return n < 1e12 ? n * 1000 : n
 }
 
+const EMPTY_ROWS: PreparedRow[] = []
+const EMPTY_TOMBSTONES: Tombstone[] = []
+
 function loadRowsCached(indexPath: string): PreparedRow[] {
-  if (!existsSync(indexPath)) { rowCache.delete(indexPath); return [] }
+  if (!existsSync(indexPath)) { rowCache.delete(indexPath); return EMPTY_ROWS }
   let st
-  try { st = statSync(indexPath) } catch { rowCache.delete(indexPath); return [] }
+  try { st = statSync(indexPath) } catch { rowCache.delete(indexPath); return EMPTY_ROWS }
   const hit = rowCache.get(indexPath)
   if (hit !== undefined && hit.mtimeMs === st.mtimeMs && hit.ctimeMs === st.ctimeMs && hit.size === st.size && hit.ino === st.ino) return hit.rows
   const rows: PreparedRow[] = []
   let text: string
-  try { text = readFileSync(indexPath, 'utf8') } catch { rowCache.delete(indexPath); return [] }
+  try { text = readFileSync(indexPath, 'utf8') } catch { rowCache.delete(indexPath); return EMPTY_ROWS }
   for (const line of text.split('\n')) {
     if (line.trim() === '') continue
     try {
@@ -101,14 +104,14 @@ function isNearDuplicate(a: { tokens: Set<string>; flatText: string }, b: { toke
 
 function loadTombstonesCached(indexPath: string): Tombstone[] {
   const path = recallTombstonePath(indexPath)
-  if (!existsSync(path)) { tombstoneCache.delete(path); return [] }
+  if (!existsSync(path)) { tombstoneCache.delete(path); return EMPTY_TOMBSTONES }
   let st
-  try { st = statSync(path) } catch { tombstoneCache.delete(path); return [] }
+  try { st = statSync(path) } catch { tombstoneCache.delete(path); return EMPTY_TOMBSTONES }
   const hit = tombstoneCache.get(path)
   if (hit !== undefined && hit.mtimeMs === st.mtimeMs && hit.ctimeMs === st.ctimeMs && hit.size === st.size && hit.ino === st.ino) return hit.items
   const items: Tombstone[] = []
   let text: string
-  try { text = readFileSync(path, 'utf8') } catch { tombstoneCache.delete(path); return [] }
+  try { text = readFileSync(path, 'utf8') } catch { tombstoneCache.delete(path); return EMPTY_TOMBSTONES }
   for (const line of text.split('\n')) {
     if (line.trim() === '') continue
     try {
@@ -241,18 +244,29 @@ export function createRecallContext(options: RecallOptions) {
     return loadRowsCached(options.indexPath)
   }
 
-  /** The rows this conversation may recall: its channel's, not its own session's, and not forgotten. */
+  /** The rows this conversation may recall: its channel's, not its own session's, and not forgotten (memoized while backing files are unchanged). */
+  let cachedRowsRef: PreparedRow[] | null = null
+  let cachedTombstonesRef: Tombstone[] | null = null
+  let cachedCandidates: PreparedRow[] | null = null
   function candidates(): PreparedRow[] {
+    const allRows = load()
+    const rawTombstones = loadTombstonesCached(options.indexPath)
+    if (cachedCandidates !== null && allRows === cachedRowsRef && rawTombstones === cachedTombstonesRef) {
+      return cachedCandidates
+    }
     const channel = options.channel ?? null
     const own = options.sessionId ?? null
-    const tombstones = loadTombstonesCached(options.indexPath)
+    const tombstones = rawTombstones
       .filter((t) => t.channel === null || channel === null || t.channel === channel)
-    return load()
+    cachedRowsRef = allRows
+    cachedTombstonesRef = rawTombstones
+    cachedCandidates = allRows
       .filter(({ row }) => channel === null
         // The adapter's mapping first: a row's own channel was read from text, the mapping was not.
         || ((row.sessionId !== undefined ? options.sessionChannel?.(row.sessionId) : null) ?? row.channel ?? null) === channel)
       .filter(({ row }) => own === null || row.sessionId !== own)
       .filter(({ lower }) => tombstones.length === 0 || !tombstones.some((t) => lower.includes(t.query)))
+    return cachedCandidates
   }
 
   /** Gentle BM25-lite length factor + recency boost (kept mild so stronger lexical matches always lead). */

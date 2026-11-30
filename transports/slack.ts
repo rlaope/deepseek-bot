@@ -22,7 +22,7 @@ import type {
   SlackPostResponse, SlackResponse, SlackUserInfoResponse,
 } from '../types/slack.js'
 import type { AttachmentManifest, InboundMessage, PostedMessage, StreamFrame, Target, Transport, ActionButton, ActionEvent } from '../types/transport.js'
-import { writeAttachments, type AttachmentSource } from './attachments.js'
+import { readBoundedBytes, writeAttachments, type AttachmentSource } from './attachments.js'
 import { tablesAsLists } from './tables.js'
 import { numberedParts } from './parts.js'
 import { reactionMarks, type MarkOutcome } from './marks.js'
@@ -36,21 +36,51 @@ export function createSlackApi({ cfg, log, sessionCwd, signal }: { cfg: any; log
     const t = AbortSignal.timeout(ms)
     return signal !== undefined ? AbortSignal.any([t, signal]) : t
   }
-  // ── Slack Web API (built-in fetch) ────────────────────────────────────────
+  // ── Slack Web API (built-in fetch with bounded 429 retry & safe non-JSON handling) ──
+  const RATE_LIMIT_RETRIES = 3
+  const MAX_RETRY_AFTER_MS = 10_000
+  const waitRetry = (ms: number, sig?: AbortSignal) => new Promise<void>((resolve, reject) => {
+    if (sig?.aborted) { reject(sig.reason ?? new Error('aborted')); return }
+    const timer = setTimeout(() => { sig?.removeEventListener('abort', onAbort); resolve() }, ms)
+    const onAbort = () => { clearTimeout(timer); reject(sig?.reason ?? new Error('aborted')) }
+    sig?.addEventListener('abort', onAbort, { once: true })
+  })
+  async function parseSlackResponse<T extends SlackResponse>(res: Response): Promise<T> {
+    if (typeof res.text === 'function') {
+      const raw = await res.text().catch(() => '')
+      if (raw !== '') {
+        try { return JSON.parse(raw) as T } catch { /* fall through */ }
+      }
+      if (!res.ok) return { ok: false, error: `http_${res.status}` } as T
+    }
+    try { return (await res.json()) as T } catch {
+      return { ok: false, error: `http_${res.status || 0}` } as T
+    }
+  }
+  async function slackFetch<T extends SlackResponse>(url: string | URL, init: RequestInit, overrideSignal?: AbortSignal): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      const sig = overrideSignal ?? reqSignal(HTTP_TIMEOUT_MS)
+      const res = await fetch(url, { ...init, signal: sig })
+      if (res.status === 429 && attempt < RATE_LIMIT_RETRIES) {
+        const hdr = Number(res.headers?.get?.('retry-after') ?? NaN)
+        const waitMs = Number.isFinite(hdr) && hdr > 0 ? Math.min(hdr * 1000, MAX_RETRY_AFTER_MS) : 1000 * (attempt + 1)
+        await waitRetry(waitMs, sig)
+        continue
+      }
+      return parseSlackResponse<T>(res)
+    }
+  }
   async function slackPost<T extends SlackResponse = SlackResponse>(token: string, method: string, body: Record<string, unknown>, overrideSignal?: AbortSignal): Promise<T> {
-    const res = await fetch(`https://slack.com/api/${method}`, {
+    return slackFetch<T>(`https://slack.com/api/${method}`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify(body ?? {}),
-      signal: overrideSignal ?? reqSignal(HTTP_TIMEOUT_MS),
-    })
-    return (await res.json()) as T
+    }, overrideSignal)
   }
   async function slackGet<T extends SlackResponse = SlackResponse>(token: string, method: string, params: Record<string, string> = {}): Promise<T> {
     const url = new URL(`https://slack.com/api/${method}`)
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v)
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: reqSignal(HTTP_TIMEOUT_MS) })
-    return (await res.json()) as T
+    return slackFetch<T>(url, { headers: { Authorization: `Bearer ${token}` } })
   }
 
   /**
@@ -61,26 +91,36 @@ export function createSlackApi({ cfg, log, sessionCwd, signal }: { cfg: any; log
    * the cursor, and falls back to users.info for anything still unknown — an id
    * past the page limit, a guest, or someone who joined after startup.
    */
+  const MAX_NAME_CACHE = 5000
   const nameCache = new Map()
+  let loadingNames: Promise<void> | null = null
   const MAX_NAME_PAGES = 10
   /** Calls one history makes of a thread at most, 200 messages each, and how many it pages before jumping ahead. */
   const MAX_REPLY_CALLS = 6
   const PAGES_BEFORE_JUMP = 2
   function rememberMember(member) {
     const name = member?.profile?.display_name || member?.real_name || member?.name || member?.id
-    if (member?.id && name) nameCache.set(member.id, name)
+    if (member?.id && name) {
+      nameCache.delete(member.id)
+      nameCache.set(member.id, name)
+      if (nameCache.size > MAX_NAME_CACHE) nameCache.delete(nameCache.keys().next().value)
+    }
   }
   async function loadNames(botToken) {
     if (nameCache.size > 0) return
-    let cursor
-    for (let page = 0; page < MAX_NAME_PAGES; page++) {
-      const r = await slackGet<SlackMembersResponse>(botToken, 'users.list', { limit: '200', ...(cursor ? { cursor } : {}) })
-      if (!r.ok) { log(`users.list failed (${r.error}) — history will show raw ids`); return }
-      for (const member of r.members ?? []) rememberMember(member)
-      cursor = r.response_metadata?.next_cursor
-      if (!cursor) break
-    }
-    log(`resolved ${nameCache.size} member name(s)`)
+    if (loadingNames !== null) return loadingNames
+    loadingNames = (async () => {
+      let cursor
+      for (let page = 0; page < MAX_NAME_PAGES; page++) {
+        const r = await slackGet<SlackMembersResponse>(botToken, 'users.list', { limit: '200', ...(cursor ? { cursor } : {}) })
+        if (!r.ok) { log(`users.list failed (${r.error}) — history will show raw ids`); return }
+        for (const member of r.members ?? []) rememberMember(member)
+        cursor = r.response_metadata?.next_cursor
+        if (!cursor) break
+      }
+      log(`resolved ${nameCache.size} member name(s)`)
+    })().finally(() => { loadingNames = null })
+    return loadingNames
   }
   /** Resolve ids the list did not cover, bounded so one odd message cannot fan out. */
   async function resolveMissingNames(botToken, ids) {
@@ -118,10 +158,11 @@ export function createSlackApi({ cfg, log, sessionCwd, signal }: { cfg: any; log
    * whose log is gone, a conversation pruned) has none of it, so it is given, marked as the bot's own. The pointer
    * returned is the message being answered, which the turn itself delivers.
    */
-  async function fetchHistoryText(botToken, channel, threadTs, currentTs, sinceTs = null, selfId: string | null = null) {
+  async function fetchHistoryText(botToken, channel, threadTs, currentTs, sinceTs = null, selfId: string | null = null, overrideLimit?: number, overrideMaxChars?: number) {
     if (!cfg.fetchHistory) return { text: '', lastTs: null }
     await loadNames(botToken)
-    const limit = Math.max(1, Math.min(200, Number(cfg.historyLimit)))
+    const limit = Math.max(1, Math.min(200, Number(overrideLimit ?? cfg.historyLimit)))
+    const maxChars = Number(overrideMaxChars ?? cfg.historyMaxChars)
     // A ts Slack takes as `latest`; the history probe's stand-in is none.
     const latest = /^\d+(\.\d+)?$/.test(String(currentTs)) ? { latest: String(currentTs) } : {}
     const failed = (r: SlackHistoryResponse) => {
@@ -211,7 +252,7 @@ export function createSlackApi({ cfg, log, sessionCwd, signal }: { cfg: any; log
       })
       .filter((entry) => !entry.empty)
     const newest = shown.slice(-limit)
-    const { lines, hasOwn } = deltaLines(newest, cfg.historyMaxChars, olderUnread || newest.length < shown.length)
+    const { lines, hasOwn } = deltaLines(newest, maxChars, olderUnread || newest.length < shown.length)
     const lastTs = pointerAfter(currentTs, sinceTs)
     if (lines.length === 0) return { text: '', lastTs }
     if (newerUnread) lines.push(LATER_NOT_SHOWN)
@@ -244,9 +285,16 @@ export function createSlackApi({ cfg, log, sessionCwd, signal }: { cfg: any; log
       fetchBytes: async () => {
         const url = file.url_private_download ?? file.url_private
         if (!url) throw new Error('no download url on this file')
+        let parsed: URL
+        try { parsed = new URL(url) } catch { throw new Error('invalid download url') }
+        if (parsed.protocol !== 'https:') throw new Error(`refused download protocol ${parsed.protocol}`)
         const res = await fetch(url, { headers: { Authorization: `Bearer ${botToken}` }, signal: reqSignal(TRANSFER_TIMEOUT_MS) })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        return Buffer.from(await res.arrayBuffer())
+        const ct = String(res.headers?.get?.('content-type') ?? '').toLowerCase()
+        if (ct.includes('text/html') && !String(file.mimetype ?? '').toLowerCase().includes('html')) {
+          throw new Error('unexpected HTML response (check files:read scope)')
+        }
+        return readBoundedBytes(res, cfg.maxAttachmentBytes)
       },
     }))
     return writeAttachments(sources, {
@@ -682,12 +730,10 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
         return
       }
       if (env.type === 'events_api' && env.payload?.event) {
-        const message = parseEvent(env.payload.event, env.payload.event_id ?? '')
-        if (message !== null) {
-          attempts++
-          onHealth({ connectAttempts: attempts })
-          if (onMessage) onMessage(message)
-        }
+        const ev = env.payload.event
+        const fallbackId = ev.channel && ev.ts ? `slack-${ev.channel}-${ev.ts}` : ''
+        const message = parseEvent(ev, env.payload.event_id || fallbackId)
+        if (message !== null && onMessage) onMessage(message)
       }
     })
 
@@ -870,10 +916,11 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
   // One status call at a time per thread, in order: a clear sent while a re-set was still on its way
   // could reach Slack first and leave "processing" behind.
   const threadCalls = new Map<string, Promise<unknown>>()
+  const activeTypingStops = new Set<() => void>()
 
   function startTyping(target: Target, onUnavailable?: () => void): () => void {
     const thread = typeof target.threadTs === 'string' && target.threadTs !== '' ? target.threadTs : null
-    if (thread === null || (sessionsStatus === false && assistantStatus === false)) {
+    if (stopped || thread === null || (sessionsStatus === false && assistantStatus === false)) {
       onUnavailable?.()
       return () => {}
     }
@@ -905,6 +952,35 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       log(`working status: ${method} refused (${r.error ?? 'unknown'})`)
       return LASTING_REFUSALS.has(String(r.error)) ? false : null
     }
+    const stop = () => {
+      activeTypingStops.delete(stop)
+      if (over) return
+      over = true
+      if (refresh !== null) { clearInterval(refresh); refresh = null }
+      const left = (working.get(where) ?? 1) - 1
+      if (left > 0) {
+        working.set(where, left)
+        // Another message here is still working. A reply clears the assistant status on Slack's side, so
+        // it is set again once this one's reply has gone out.
+        const again = shown
+        if (again !== null && !stopped) {
+          setTimeout(() => {
+            if (stopped || !working.has(where)) return
+            showing(where, again)
+            if (again === 'sessions') void set('agents.sessions.setStatus', 'processing').catch(() => {})
+            else void set('assistant.threads.setStatus', workingText).catch(() => {})
+          }, REASSERT_MS).unref?.()
+        }
+        return
+      }
+      working.delete(where)
+      if (!stopped) clear()
+      // Forget the thread's call chain once it is idle, also when clear() had nothing to send and so
+      // queued nothing that would forget it.
+      const tail = threadCalls.get(where)
+      void tail?.then(() => { if (threadCalls.get(where) === tail && !working.has(where)) threadCalls.delete(where) })
+    }
+    activeTypingStops.add(stop)
     void (async () => {
       const sessions = await attempt('agents.sessions.setStatus', 'processing', sessionsStatus)
       if (sessions === true) {
@@ -919,7 +995,11 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
           assistantStatus = true
           shown = 'assistant'
           showing(where, 'assistant')
-          refresh = setInterval(() => { void set('assistant.threads.setStatus', workingText).catch(() => {}) }, ASSISTANT_REFRESH_MS)
+          refresh = setInterval(() => {
+            if (stopped || over) { if (refresh !== null) { clearInterval(refresh); refresh = null } return }
+            void set('assistant.threads.setStatus', workingText).catch(() => {})
+          }, ASSISTANT_REFRESH_MS)
+          refresh.unref?.()
         } else {
           if (assistant === false) assistantStatus = false
           if (!over) onUnavailable?.()
@@ -927,35 +1007,9 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
         }
       }
       // The turn may have ended while the status was being set.
-      if (over) { if (refresh !== null) clearInterval(refresh); if (!working.has(where)) clear() }
+      if (over) { if (refresh !== null) { clearInterval(refresh); refresh = null } if (!working.has(where) && !stopped) clear() }
     })()
-    return () => {
-      if (over) return
-      over = true
-      if (refresh !== null) clearInterval(refresh)
-      const left = (working.get(where) ?? 1) - 1
-      if (left > 0) {
-        working.set(where, left)
-        // Another message here is still working. A reply clears the assistant status on Slack's side, so
-        // it is set again once this one's reply has gone out.
-        const again = shown
-        if (again !== null) {
-          setTimeout(() => {
-            if (!working.has(where)) return
-            showing(where, again)
-            if (again === 'sessions') void set('agents.sessions.setStatus', 'processing').catch(() => {})
-            else void set('assistant.threads.setStatus', workingText).catch(() => {})
-          }, REASSERT_MS).unref?.()
-        }
-        return
-      }
-      working.delete(where)
-      clear()
-      // Forget the thread's call chain once it is idle, also when clear() had nothing to send and so
-      // queued nothing that would forget it.
-      const tail = threadCalls.get(where)
-      void tail?.then(() => { if (threadCalls.get(where) === tail && !working.has(where)) threadCalls.delete(where) })
-    }
+    return stop
   }
 
   /**
@@ -1334,15 +1388,7 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     },
 
     async fetchHistory(target: Target, options: { currentTs: string; sinceTs: string | null; limit: number; maxChars: number }) {
-      const previous = { historyLimit: cfg.historyLimit, historyMaxChars: cfg.historyMaxChars }
-      cfg.historyLimit = options.limit
-      cfg.historyMaxChars = options.maxChars
-      try {
-        return await api.fetchHistoryText(requireToken(), target.channel, target.threadTs, options.currentTs, options.sinceTs, botUserId)
-      } finally {
-        cfg.historyLimit = previous.historyLimit
-        cfg.historyMaxChars = previous.historyMaxChars
-      }
+      return await api.fetchHistoryText(requireToken(), target.channel, target.threadTs, options.currentTs, options.sinceTs, botUserId, options.limit, options.maxChars)
     },
 
     async fetchAttachments(message: InboundMessage, stamp: string) {
@@ -1363,6 +1409,8 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       connecting = false
       connGen++
       shutdownAbort.abort()
+      for (const stop of [...activeTypingStops]) stop()
+      activeTypingStops.clear()
       if (openTimer !== null) { clearTimeout(openTimer); openTimer = null }
       if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null }
       if (watchdogTimer !== null) { clearInterval(watchdogTimer); watchdogTimer = null }
