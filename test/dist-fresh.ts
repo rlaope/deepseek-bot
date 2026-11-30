@@ -79,7 +79,7 @@ if (existsSync(indexerSource) && !existsSync(`${repoRoot}dist/recall/deepbot-rec
 for (const script of [
   'shared/markers', 'core/state', 'core/policy', 'core/harness', 'core/prompt', 'core/memory',
   'service/health-check', 'service/gateway', 'service/profile-yaml', 'service/os-service',
-  'tui/cli', 'tui/transcript-tools', 'watch/watch', 'recall/deepbot-recall',
+  'tui/cli', 'tui/prefs', 'tui/transcript-tools', 'watch/watch', 'recall/deepbot-recall',
   'tools/persona-check', 'tools/qa-slack', 'tools/qa-discord', 'tools/qa-telegram', 'tools/secret-patterns',
 ]) {
   const from = `${repoRoot}${script}.ts`, to = `${repoRoot}dist/${script}.js`

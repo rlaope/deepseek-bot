@@ -11,7 +11,8 @@ import { interviewPrompt } from './interview.js'
 import { exportTranscriptMarkdown, loadLocalImageAttachment } from './transcript-tools.js'
 import type { CommandInfo } from './complete.js'
 import type { PickerSpec } from './picker.js'
-import { stringWidth } from './render/width.js'
+import { fit, stringWidth } from './render/width.js'
+import { currentTheme, isThemeName, THEME_LIST, THEME_NAMES } from './render/style.js'
 import { t } from './strings.js'
 import { GATEWAY_COMMANDS } from '../service/gateway.js'
 
@@ -108,7 +109,7 @@ export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
       app.history(frame.items)
       return
     case 'info':
-      app.notice(`${frame.title}\n${frame.body}`, frame.kind ?? 'info')
+      app.card(frame.title, frame.body, frame.kind ?? 'info')
       return
     case 'panel':
       app.setPanel(frame.agents, frame.jobs)
@@ -162,7 +163,7 @@ export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
 }
 
 /** The /commands the terminal handles itself. Anything else — "/Users/me/x" included — is sent as text. */
-export const COMMANDS = ['new', 'sessions', 'resume', 'tenant', 'interview', 'memory', 'recall', 'forget', 'watches', 'status', 'export', 'attach', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
+export const COMMANDS = ['new', 'sessions', 'resume', 'tenant', 'interview', 'memory', 'recall', 'forget', 'watches', 'status', 'export', 'attach', 'theme', 'compact', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
 export type CommandName = (typeof COMMANDS)[number]
 
 export function parseCommand(text: string): { name: CommandName; args: string } | null {
@@ -171,10 +172,11 @@ export function parseCommand(text: string): { name: CommandName; args: string } 
   return { name: m[1] as CommandName, args: (m[2] ?? '').trim() }
 }
 
-/** Which commands need an argument. /tenant and /model take one they can do without: chosen from the list, they run. */
+/** Which commands need an argument. /tenant, /model and /theme take one they can do without: chosen from the list, they run. */
 const TAKES_ARGS: Record<CommandName, boolean> = {
   new: false, sessions: false, resume: true, tenant: false, interview: true,
   memory: false, recall: true, forget: true, watches: false, status: false, export: false, attach: true,
+  theme: false, compact: false, copy: false,
   usage: false, clear: false, help: false, quit: false, exit: false, model: false,
 }
 
@@ -189,13 +191,40 @@ export function commandInfo(): Array<CommandInfo & { name: CommandName }> {
 
 const column = (text: string, width: number) => text + ' '.repeat(Math.max(1, width - stringWidth(text)))
 
-/** /help: the commands, then the keys. */
-export function help(): string {
-  return [
-    ...commandInfo().map((c) => `${column(`/${c.name}${c.usage ? ` ${c.usage}` : ''}`, 18)}${c.hint}`),
-    '',
-    ...t().helpKeys,
-  ].join('\n')
+/** /help: width-aware command grid (2 columns when room >= 70, single column on narrow screens), then keys. */
+export function help(room = 84): string {
+  const entries = commandInfo().map((c) => ({
+    label: `/${c.name}${c.usage ? ` ${c.usage}` : ''}`,
+    hint: c.hint,
+  }))
+  const rows: string[] = []
+  if (room >= 70) {
+    const colW = Math.floor((room - 1) / 2)
+    const maxLabel = Math.min(19, Math.max(14, Math.floor(colW * 0.52)))
+    const wide = entries.filter((e) => stringWidth(e.label) > maxLabel)
+    const normal = entries.filter((e) => stringWidth(e.label) <= maxLabel)
+    const cell = (e: { label: string; hint: string }) => {
+      const head = column(e.label, Math.min(maxLabel + 1, Math.max(15, stringWidth(e.label) + 1)))
+      const hintRoom = Math.max(6, colW - stringWidth(head))
+      return `${head}${fit(e.hint, hintRoom)}`
+    }
+    const half = Math.ceil(normal.length / 2)
+    for (let i = 0; i < half; i++) {
+      const left = cell(normal[i])
+      const right = normal[i + half] !== undefined ? cell(normal[i + half]) : ''
+      rows.push(right !== '' ? `${column(left, colW)} ${right}` : left)
+    }
+    for (const e of wide) {
+      const hintRoom = Math.max(8, room - stringWidth(e.label) - 2)
+      rows.push(`${e.label}  ${fit(e.hint, hintRoom)}`)
+    }
+  } else {
+    for (const e of entries) {
+      const hintRoom = Math.max(8, room - stringWidth(e.label) - 2)
+      rows.push(`${e.label}  ${fit(e.hint, hintRoom)}`)
+    }
+  }
+  return [...rows, '', ...t().helpKeys].join('\n')
 }
 
 function ago(ms: number, now: number): string {
@@ -336,6 +365,37 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           app.sendAs(`[image: ${loaded.attachment.name}] ${caption}`.trim(), text, [loaded.attachment])
           break
         }
+        case 'theme': {
+          const wanted = args.trim().toLowerCase()
+          if (wanted === '') {
+            const active = currentTheme()
+            app.openPicker({
+              title: t().pickTheme,
+              rows: THEME_LIST.map((item) => ({
+                label: item.label,
+                detail: item.description,
+                current: item.id === active,
+              })),
+              onPick: (i) => {
+                const chosen = THEME_LIST[i]
+                if (chosen !== undefined) app.setTheme(chosen.id)
+              },
+            })
+            break
+          }
+          if (!isThemeName(wanted)) {
+            app.notice(t().unknownTheme(args, THEME_NAMES.join(', ')), 'error')
+            break
+          }
+          app.setTheme(wanted)
+          break
+        }
+        case 'compact':
+          app.toggleCompact()
+          break
+        case 'copy':
+          app.copyLastAnswer()
+          break
         case 'usage':
           if (!link.send({ type: 'usage' })) offline()
           break
@@ -343,7 +403,7 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           app.clear(true)
           break
         case 'help':
-          app.notice(help(), 'info')
+          app.card('help', help(Math.max(24, Math.min(app.columns - 2, 92) - 4)), 'info')
           break
         case 'quit':
         case 'exit':

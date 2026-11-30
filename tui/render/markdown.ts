@@ -20,9 +20,14 @@ export interface MarkdownStyles {
   strike: string
   code: string
   heading: string
+  heading2?: string
+  heading3?: string
   quote: string
+  quoteBar?: string
   codeBlock: string
+  codeBar?: string
   dim: string
+  ok?: string
   link: string
   keyword: string
   string: string
@@ -380,12 +385,12 @@ function piece(raws: string[], complete: number, width: number, s: MarkdownStyle
     if (run !== null && fence === null && !(run[1][0] === '`' && run[2].includes('`'))) {
       const lang = run[2].trim().split(/\s+/)[0]
       fence = { mark: run[1][0], size: run[1].length, lang }
-      if (lang !== '') lines.push({ spans: lead([{ text: lang, style: s.dim }]), soft: false })
+      if (lang !== '') lines.push({ spans: lead([{ text: lang, style: s.codeBar ?? s.dim }]), soft: false })
       keep(i)
       continue
     }
     if (run !== null && fence !== null && run[1][0] === fence.mark && run[1].length >= fence.size && run[2].trim() === '') { fence = null; keep(i); continue }
-    if (fence !== null) { emit(highlight(raw, fence.lang, s), [{ text: '│ ', style: s.dim }], true); keep(i); continue }
+    if (fence !== null) { emit(highlight(raw, fence.lang, s), [{ text: '│ ', style: s.codeBar ?? s.dim }], true); keep(i); continue }
     // A table needs a separator row with as many cells as its header (so "a | b" over a rule is not one).
     if (isRow(raw) && i + 1 < raws.length && isSeparator(raws[i + 1]) && cellsOf(raws[i + 1]).length === cellsOf(raw).length) {
       const header = cellsOf(raw)
@@ -404,10 +409,24 @@ function piece(raws: string[], complete: number, width: number, s: MarkdownStyle
       continue
     }
     const heading = /^(#{1,6})\s+(.*)$/.exec(raw)
-    if (heading !== null) { emit(inline(heading[2], s.heading, s), []); kept(i, raw); continue }
+    if (heading !== null) {
+      const level = heading[1].length
+      const hStyle = level === 1 ? s.heading : level === 2 ? (s.heading2 ?? s.heading) : (s.heading3 ?? s.heading)
+      emit(inline(heading[2], hStyle, s), [])
+      kept(i, raw)
+      continue
+    }
     if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(raw)) { lines.push({ spans: lead([{ text: '─'.repeat(Math.max(1, Math.min(width - 2, 40))), style: s.dim }]), soft: false }); kept(i, raw); continue }
     const quote = /^>\s?(.*)$/.exec(raw)
-    if (quote !== null) { emit(inline(quote[1], s.quote, s), [{ text: '│ ', style: s.dim }]); kept(i, raw); continue }
+    if (quote !== null) { emit(inline(quote[1], s.quote, s), [{ text: '│ ', style: s.quoteBar ?? s.dim }]); kept(i, raw); continue }
+    const task = /^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(raw)
+    if (task !== null) {
+      const done = task[2] !== ' '
+      const mark = `${task[1]}${done ? '☑ ' : '☐ '}`
+      emit(inline(task[3], done ? s.dim : s.text, s), [{ text: mark, style: done ? (s.ok ?? s.bold) : s.dim }], false, [{ text: ' '.repeat(stringWidth(mark)), style: s.dim }])
+      kept(i, raw)
+      continue
+    }
     const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(raw)
     if (bullet !== null) { item(inline(bullet[2], s.text, s), `${bullet[1]}• `); kept(i, raw); continue }
     const numbered = /^(\s*)(\d+)[.)]\s+(.*)$/.exec(raw)
