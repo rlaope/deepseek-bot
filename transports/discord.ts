@@ -399,6 +399,7 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
       text: addressed ? stripMention(content) : content,
       user: message.author?.id ?? 'unknown',
       addressed,
+      ...(message.guild_id === undefined ? { isDm: true } : {}),
       files,
       raw: message,
     }

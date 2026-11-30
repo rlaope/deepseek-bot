@@ -539,8 +539,12 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
       case 'stats': {
         if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
         const key = `${LOCAL_CHANNEL}:${client.conversation}`
-        const body = host.usageDashboard?.(key) ?? 'usage stats unavailable'
-        send(client, { type: 'info', title: 'stats', body, kind: 'info' })
+        try {
+          const body = host.usageDashboard?.(key) ?? 'usage stats unavailable'
+          send(client, { type: 'info', title: 'stats', body, kind: 'info' })
+        } catch (e) {
+          send(client, { type: 'info', title: 'stats', body: String((e as Error)?.message ?? e), kind: 'error' })
+        }
         return
       }
       case 'action': {

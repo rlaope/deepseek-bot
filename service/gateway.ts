@@ -37,7 +37,7 @@ import {
 } from './profile-yaml.js'
 import { createServiceController } from './os-service.js'
 import { readGatewayLogs, runDoctor } from './ops.js'
-import { approvePairing, listPairing, pairingFile, rejectPairing } from '../core/pairing.js'
+import { approvePairing, isValidPairingUser, listPairing, PAIRING_CODE_RE, pairingFile, rejectPairing } from '../core/pairing.js'
 
 export { envSet, envValue, mergeIds, parseIds, readProfile, storeRefs, writeProfile, type DeepbotLists }
 
@@ -1006,38 +1006,53 @@ async function pair(io: GatewayIO, p: Paths, o: Options): Promise<number> {
   const file = pairingFile(join(p.dsh, 'slack-state'))
   const sub = o.positional[0] ?? 'list'
   const now = typeof io.now === 'function' ? io.now() : Date.now()
+  const clean = (s: string) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/[\x00-\x1f\x7f-\x9f]/g, '')
   if (sub === 'list') {
+    if (o.positional.length > 1) { io.err(`pair list: unexpected ${o.positional.slice(1).join(' ')}`); return 2 }
     const entries = listPairing(file, now)
     if (entries.length === 0) { io.out('no pending pairing requests'); return 0 }
     for (const e of entries) {
       const mins = Math.max(1, Math.ceil((e.expiresAt - now) / 60_000))
-      io.out(`  ${e.code}  ${e.platform.padEnd(10)} user=${e.user}  channel=${e.channel}  (expires in ${mins}m)`)
+      io.out(`  ${clean(e.code)}  ${clean(e.platform).padEnd(10)} user=${clean(e.user)}  channel=${clean(e.channel)}  (expires in ${mins}m)`)
     }
     return 0
   }
   if (sub === 'reject') {
     const code = o.positional[1]
     if (!code) { io.err('pair reject: give the 6-character code'); return 2 }
-    const res = rejectPairing(file, code, now)
+    const norm = code.trim().toUpperCase()
+    if (!PAIRING_CODE_RE.test(norm)) { io.err('pair reject: invalid pairing code format (expected 6 alphanumeric chars)'); return 2 }
+    const res = rejectPairing(file, norm, now)
     if ('reason' in res) { io.err(`pair reject: ${res.reason}`); return 1 }
-    io.out(`rejected pairing code ${res.entry.code} (${res.entry.platform} user ${res.entry.user})`)
+    io.out(`rejected pairing code ${clean(res.entry.code)} (${clean(res.entry.platform)} user ${clean(res.entry.user)})`)
     return 0
   }
   if (sub === 'approve') {
     const code = o.positional[1]
     if (!code) { io.err('pair approve: give the 6-character code'); return 2 }
+    const norm = code.trim().toUpperCase()
+    if (!PAIRING_CODE_RE.test(norm)) { io.err('pair approve: invalid pairing code format (expected 6 alphanumeric chars)'); return 2 }
     const profile = loadProfile(io, p, o.profile)
     if ('error' in profile) { io.err(profile.error); return profile.code }
     // Peek first so a profile write error never consumes a valid code.
-    const match = listPairing(file, now).find((e) => e.code === code.trim().toUpperCase())
-    if (match === undefined) { io.err(`pair approve: pairing code ${code.trim().toUpperCase()} not found or expired`); return 1 }
-    const nextUsers = mergeIds(profile.lists.allowedUsers, [match.user])
+    const match = listPairing(file, now).find((e) => e.code === norm)
+    if (match === undefined) { io.err(`pair approve: pairing code ${norm} not found or expired`); return 1 }
+    const parsedUser = parseIds(match.user, false)
+    if (!isValidPairingUser(match.user) || 'error' in parsedUser || parsedUser.length !== 1) {
+      io.err('pair approve: refused invalid user id in pairing request')
+      return 1
+    }
+    const nextUsers = mergeIds(profile.lists.allowedUsers, parsedUser)
     const text = writeProfile(profile.text, { allowedUsers: nextUsers })
     if (typeof text !== 'string') { io.err(`${tilde(io, profile.path)}: ${text.error}. Nothing was written.`); return 1 }
     writeFile(profile.path, text, 0o644)
-    const consumed = approvePairing(file, code, now)
-    if ('reason' in consumed) { io.err(`pair approve: ${consumed.reason}`); return 1 }
-    io.out(`profile ${profile.name}: approved ${match.user} (${match.platform}, code ${match.code})`)
+    const consumed = approvePairing(file, norm, now)
+    if ('reason' in consumed) {
+      try { writeFile(profile.path, profile.text, 0o644) } catch { /* best-effort rollback */ }
+      io.err(`pair approve: ${consumed.reason}`)
+      return 1
+    }
+    io.out(`profile ${profile.name}: approved ${clean(match.user)} (${clean(match.platform)}, code ${clean(match.code)})`)
     return applyChange(io, p, o, profile.lists.platform)
   }
   io.err(`pair: unknown subcommand ${sub} (use list, approve <CODE>, or reject <CODE>)`)

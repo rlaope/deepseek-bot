@@ -94,11 +94,11 @@ export function createUsageTracker(options: UsageOptions) {
     overall(): { turns: number; uncached: number; cached: number; written: number; output: number; conversations: number } {
       const sum = { turns: 0, uncached: 0, cached: 0, written: 0, output: 0, conversations: 0 }
       for (const totals of Object.values(store.conversations)) {
-        sum.turns += totals.turns
-        sum.uncached += totals.uncached
-        sum.cached += totals.cached
-        sum.written += totals.written
-        sum.output += totals.output
+        sum.turns += number(totals?.turns)
+        sum.uncached += number(totals?.uncached)
+        sum.cached += number(totals?.cached)
+        sum.written += number(totals?.written)
+        sum.output += number(totals?.output)
         sum.conversations++
       }
       return sum
@@ -112,9 +112,9 @@ export function createUsageTracker(options: UsageOptions) {
       const mine = this.totalsFor(key)
       const all = this.overall()
       const line = (label: string, t: { turns: number; uncached: number; cached: number; output: number }): string => {
-        const input = t.uncached + t.cached
-        const share = input > 0 ? Math.round((t.cached / input) * 100) : 0
-        return say.usageLine(label, t.turns, input.toLocaleString('en-US'), share, t.output.toLocaleString('en-US'))
+        const input = number(t.uncached) + number(t.cached)
+        const share = input > 0 ? Math.min(100, Math.max(0, Math.round((number(t.cached) / input) * 100))) : 0
+        return say.usageLine(label, number(t.turns), input.toLocaleString('en-US'), share, number(t.output).toLocaleString('en-US'))
       }
       const lines = [line(say.usageThis, mine ?? { turns: 0, uncached: 0, cached: 0, output: 0 })]
       if (all.conversations > 1) lines.push(line(say.usageAll(all.conversations), all))
@@ -124,26 +124,44 @@ export function createUsageTracker(options: UsageOptions) {
 
     /** Structured visual token & cache-efficiency dashboard for TUI `/stats`. */
     dashboard(currentKey: string, titles: Record<string, string> = {}): string {
+      const clampPct = (pct: number) => (Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0)
       const bar = (pct: number) => {
-        const filled = Math.round(Math.max(0, Math.min(100, pct)) / 20)
+        const filled = Math.round(clampPct(pct) / 20)
         return `${'▰'.repeat(filled)}${'▱'.repeat(5 - filled)}`
+      }
+      const sanitizeTitle = (raw: string): string => {
+        const clean = raw
+          .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+          .replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ')
+          .replace(/\[/g, '(')
+          .replace(/\]/g, ')')
+          .trim()
+        return Array.from(clean).slice(0, 28).join('')
       }
       const all = this.overall()
       const allInput = all.uncached + all.cached
-      const allShare = allInput > 0 ? Math.round((all.cached / allInput) * 100) : 0
-      const mine = this.totalsFor(currentKey) ?? { turns: 0, uncached: 0, cached: 0, output: 0, written: 0, lastAt: 0 }
-      const myInput = mine.uncached + mine.cached
-      const myShare = myInput > 0 ? Math.round((mine.cached / myInput) * 100) : 0
+      const allShare = allInput > 0 ? clampPct(Math.round((all.cached / allInput) * 100)) : 0
+      const mine = this.totalsFor(currentKey)
+      const myTurns = number(mine?.turns)
+      const myUncached = number(mine?.uncached)
+      const myCached = number(mine?.cached)
+      const myOutput = number(mine?.output)
+      const myInput = myUncached + myCached
+      const myShare = myInput > 0 ? clampPct(Math.round((myCached / myInput) * 100)) : 0
       const lines: string[] = [
         '[overall]',
         `turns: ${all.turns} across ${all.conversations} conversation(s)`,
         `input: ${allInput.toLocaleString('en-US')} tokens · cache hit ${allShare}% ${bar(allShare)}`,
         `output: ${all.output.toLocaleString('en-US')} tokens${all.written > 0 ? ` · cache write ${all.written.toLocaleString('en-US')}` : ''}`,
         '[this conversation]',
-        `turns: ${mine.turns} · input ${myInput.toLocaleString('en-US')} (cache ${myShare}%) · output ${mine.output.toLocaleString('en-US')}`,
+        `turns: ${myTurns} · input ${myInput.toLocaleString('en-US')} (cache ${myShare}%) · output ${myOutput.toLocaleString('en-US')}`,
       ]
       const ranked = Object.entries(store.conversations)
-        .map(([k, t]) => ({ key: k, turns: t.turns, total: t.uncached + t.cached + t.output }))
+        .map(([k, t]) => {
+          const turns = number(t?.turns)
+          const total = number(t?.uncached) + number(t?.cached) + number(t?.output)
+          return { key: k, turns, total }
+        })
         .filter((r) => r.total > 0 || r.turns > 0)
         .sort((a, b) => b.total - a.total || b.turns - a.turns)
         .slice(0, 5)
@@ -151,8 +169,11 @@ export function createUsageTracker(options: UsageOptions) {
         const peak = Math.max(1, ranked[0].total)
         lines.push('[top conversations]')
         ranked.forEach((r, i) => {
-          const pct = Math.round((r.total / peak) * 100)
-          const label = (titles[r.key] ?? r.key).slice(0, 28)
+          const pct = clampPct(Math.round((r.total / peak) * 100))
+          const rawLabel = Object.hasOwn(titles, r.key) && typeof titles[r.key] === 'string' && titles[r.key].trim() !== ''
+            ? titles[r.key]
+            : r.key
+          const label = sanitizeTitle(rawLabel) || 'conversation'
           lines.push(`${i + 1}. [${label}] ${bar(pct)} ${r.turns} turn(s) · ${r.total.toLocaleString('en-US')} tok`)
         })
       }

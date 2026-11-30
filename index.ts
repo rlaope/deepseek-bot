@@ -60,7 +60,7 @@ import { safeFileName } from './transports/attachments.js'
 import { classifyAnswer, MARKS_MODES, NOT_ADDRESSED, OWN_MARKER, REACTIONS, saysNothing } from './shared/markers.js'
 import { atomicWriteFileSync, createStateStore } from './core/state.js'
 import { compactMemory, forgetMemory, inspectMemory, pruneExpiredNotes, rememberMemory, searchNotes } from './core/memory.js'
-import { PAIRING_TTL_MS, pairingFile, requestPairing } from './core/pairing.js'
+import { PAIRING_TTL_MS, pairingFile, rejectPairing, requestPairing } from './core/pairing.js'
 import {
   classifyApprovalReply, isChannelAllowed, isMutedForMessage, isUserAllowed, isWordlessText,
   matchForgetCommand, matchRememberCommand, shouldHearQuiet,
@@ -405,6 +405,11 @@ export function apply(ctx, config) {
     problems.push(Array.isArray(cfg.allowedUsers) && cfg.allowedUsers.some((u) => typeof u === 'number')
       ? "allowedUsers: quote each id ('123456789') — unquoted, YAML reads a number, and a long one loses digits"
       : 'allowedUsers: a list of user ids (empty: anyone who can reach the bot)')
+  }
+  if (typeof cfg.pairing !== 'boolean') {
+    problems.push(`pairing: must be true or false (got: ${String(cfg.pairing)})`)
+  } else if (cfg.pairing === true && Array.isArray(cfg.allowedUsers) && cfg.allowedUsers.filter((u) => typeof u === 'string' && u.trim() !== '').length === 0) {
+    problems.push('pairing: true requires at least one user id in allowedUsers (otherwise everyone is already allowed)')
   }
   // A misspelt platform ('slak') used to fall through to Slack.
   const knownPlatforms = ['slack', 'telegram', 'discord', 'local']
@@ -2664,7 +2669,10 @@ export function apply(ctx, config) {
       if (report.duplicateFacts > 0) tips.push('tip: run /memory compact to deduplicate')
       if (nearBudget.length > 0) {
         const names = nearBudget.map((f) => `${f.name} (${Math.round((f.chars / f.budget!) * 100)}%)`).join(', ')
-        tips.push(`tip: nearing budget (${names}) — run /memory compact or /memory edit`)
+        const anyOver = nearBudget.some((f) => f.chars > f.budget!)
+        const hasFacts = nearBudget.some((f) => f.name === cfg.factsFile)
+        const action = hasFacts ? '/memory compact or /memory edit' : '/memory edit <soul|user|agents>'
+        tips.push(`tip: ${anyOver ? 'over' : 'nearing'} budget (${names}) — run ${action}`)
       }
       const lines = [
         ...header,
@@ -3049,13 +3057,22 @@ export function apply(ctx, config) {
     if (isMutedForMessage(quiet, message.byMode, state.muted?.[keyOf(target)])) return
     // Nor for anyone outside allowedUsers — silently ignored unless opt-in DM pairing is enabled.
     if (!mayTalk(message.user, channel)) {
-      if (cfg.pairing === true && channel !== LOCAL_CHANNEL && message.user.trim() !== '' && message.addressed) {
-        if (alreadySeen(message.eventId)) return
-        const plat = state.platformOf?.[channel] ?? (Array.isArray(cfg.platform) ? String(cfg.platform[0] ?? 'chat') : String(cfg.platform ?? 'chat'))
-        const res = requestPairing(pairingFile(stateDir), { user: message.user, platform: plat, channel })
+      if (cfg.pairing === true && channel !== LOCAL_CHANNEL && message.isDm === true && message.byMode !== true && message.addressed && message.user.trim() !== '' && message.user !== 'unknown') {
+        const plat = state.platformOf?.[channel] ?? platforms.find((p) => p !== 'local') ?? 'chat'
+        const pFile = pairingFile(stateDir)
+        const res = requestPairing(pFile, { user: message.user, platform: plat, channel })
         if (res.ok && !res.existing) {
           log(`pairing code issued for ${message.user} on ${plat} (channel=${channel})`)
-          await transport.post(target, say.pairingCode(res.entry.code, Math.round(PAIRING_TTL_MS / 60_000))).catch(() => {})
+          let posted: string | null = null
+          try {
+            posted = await transport.post(target, say.pairingCode(res.entry.code, Math.round(PAIRING_TTL_MS / 60_000)))
+          } catch (err: any) {
+            log(`pairing code post failed for ${message.user}: ${String(err?.message ?? err)}`)
+          }
+          if (posted === null) {
+            rejectPairing(pFile, res.entry.code)
+            log(`pairing code rolled back for ${message.user} after post failure`)
+          }
         } else {
           log(`ignored: ${message.user} is not in allowedUsers (channel=${channel}; pairing=${'reason' in res ? res.reason : 'existing'})`)
         }

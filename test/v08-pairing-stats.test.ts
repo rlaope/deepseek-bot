@@ -83,6 +83,29 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   const over = requestPairing(capFile, { user: 'U_50', platform: 'slack', channel: 'D1' }, t0)
   check('requestPairing enforces 50-entry pending cap', allOk && !over.ok)
 
+  // Reject invalid user IDs (wildcard, newline, control chars, reserved names, token prefixes).
+  for (const badUser of ['*', 'local', 'unknown', 'U1\nbad', 'xoxb-secret', 'user with space']) {
+    const r = requestPairing(file, { user: badUser, platform: 'slack', channel: 'D1' }, t0)
+    check(`requestPairing rejects invalid user id ${JSON.stringify(badUser)}`, !r.ok)
+  }
+
+  // Tampered pairing.json entries (wildcard user, I/O in code, ANSI in channel) are filtered/sanitized.
+  const tamperDir = join(dir, 'pair-tamper')
+  mkdirSync(tamperDir, { recursive: true })
+  const tamperFile = pairingFile(tamperDir)
+  writeFileSync(tamperFile, JSON.stringify([
+    { code: 'ABCDEF', user: '*', platform: 'slack', channel: 'D1', createdAt: t0, expiresAt: t0 + PAIRING_TTL_MS },
+    { code: 'ABCDIO', user: 'U_OK', platform: 'slack', channel: 'D1', createdAt: t0, expiresAt: t0 + PAIRING_TTL_MS },
+    { code: 'A2B3C4', user: 'U_GOOD', platform: 'sl\x1b[31mack', channel: 'D1\nFAKE', createdAt: t0, expiresAt: t0 + PAIRING_TTL_MS },
+  ]))
+  const sanitized = listPairing(tamperFile, t0 + 1000)
+  check('listPairing filters wildcard/invalid codes and strips ANSI/control chars from labels',
+    sanitized.length === 1
+      && sanitized[0].user === 'U_GOOD'
+      && sanitized[0].platform === 'slack'
+      && !sanitized[0].channel.includes('\n'),
+    JSON.stringify(sanitized))
+
   if (process.platform !== 'win32') {
     const symDir = join(dir, 'pair-sym')
     mkdirSync(symDir, { recursive: true })
@@ -91,6 +114,13 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     symlinkSync(outside, pairingFile(symDir))
     const blocked = requestPairing(pairingFile(symDir), { user: 'U_SYM', platform: 'slack', channel: 'D1' }, t0)
     check('pairing refuses symlink pairing.json', !blocked.ok && readFileSync(outside, 'utf8') === '[]')
+
+    const realParent = join(dir, 'pair-real-parent')
+    mkdirSync(realParent, { recursive: true })
+    const symParent = join(dir, 'pair-sym-parent')
+    symlinkSync(realParent, symParent)
+    const blockedParent = requestPairing(pairingFile(symParent), { user: 'U_SYM2', platform: 'slack', channel: 'D1' }, t0)
+    check('pairing refuses symlink parent stateDir', !blockedParent.ok && !existsSync(pairingFile(realParent)))
   }
 }
 
@@ -162,6 +192,8 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
       rejected.code === 0 && listPairing(pairingFile(stateDir)).length === 0)
   }
   check('gateway pair approve without code exits 2', (await runGw(['pair', 'approve'])).code === 2)
+  check('gateway pair approve with malformed code exits 2', (await runGw(['pair', 'approve', 'BAD'])).code === 2)
+  check('gateway pair list with unexpected extra arg exits 2', (await runGw(['pair', 'list', 'extra'])).code === 2)
   check('gateway pair unknown subcommand exits 2', (await runGw(['pair', 'bogus'])).code === 2)
 
   // Profile write error must NOT consume a valid code.
@@ -189,21 +221,30 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     `code=${failedApprove.code} err=${failedApprove.err}`)
 }
 
-// 3. index.ts opt-in DM pairing gate (`pairing: false` default vs `pairing: true`).
+// 3. index.ts opt-in DM pairing gate (`pairing: false` default vs `pairing: true`) & config validation.
 {
+  // Config validation rejects non-boolean `pairing` and `pairing: true` with empty `allowedUsers`.
+  const homeCfg = mkdtempSync(join(tmpdir(), 'v08-pair-cfg-'))
+  let threwType = false
+  try { bootAround(createFakeTransport(), homeCfg, { pairing: 'yes', allowedUsers: ['U1'] }) } catch { threwType = true }
+  let threwEmpty = false
+  try { bootAround(createFakeTransport(), homeCfg, { pairing: true, allowedUsers: [] }) } catch { threwEmpty = true }
+  check('config validation rejects non-boolean pairing and pairing=true with empty allowedUsers', threwType && threwEmpty)
+  rmSync(homeCfg, { recursive: true, force: true })
+
   // Default: pairing is false → unlisted user is silently ignored.
   const homeOff = mkdtempSync(join(tmpdir(), 'v08-pair-off-'))
   const fakeOff = createFakeTransport()
   const coreOff = bootAround(fakeOff, homeOff, { allowedUsers: ['U_OWNER'], language: 'en' }, { answer: 'ok' })
   await new Promise((r) => setTimeout(r, 80))
-  fakeOff.deliver(fakeOff.message({ user: 'U_STRANGER', target: { channel: 'C1', threadTs: 't1' }, text: 'hello' }))
+  fakeOff.deliver(fakeOff.message({ user: 'U_STRANGER', isDm: true, target: { channel: 'D1', threadTs: 't1' }, text: 'hello' }))
   await new Promise((r) => setTimeout(r, 150))
   check('default pairing=false silently ignores unlisted user',
     coreOff.texts().length === 0 && fakeOff.posted.length === 0)
   coreOff.done()
   rmSync(homeOff, { recursive: true, force: true })
 
-  // Opt-in: pairing=true → issues one code once per 15 min, does not start a turn, does not spam on 2nd DM.
+  // Opt-in: pairing=true → DM-only, issues one code once per 15 min, does not start a turn, does not spam on 2nd DM.
   const homeOn = mkdtempSync(join(tmpdir(), 'v08-pair-on-'))
   const stateOn = join(dir, 'v08-pair-on-state')
   mkdirSync(stateOn, { recursive: true })
@@ -216,28 +257,45 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   }, { answer: 'ok' })
   await new Promise((r) => setTimeout(r, 80))
 
-  // Unaddressed message from stranger should not trigger pairing.
-  fakeOn.deliver(fakeOn.message({ user: 'U_STRANGER', addressed: false, target: { channel: 'C1', threadTs: 't1' }, text: 'lurk' }))
-  await new Promise((r) => setTimeout(r, 100))
-  check('pairing=true ignores unaddressed messages from unlisted users', fakeOn.posted.length === 0)
+  // Public channel mention, byMode chatter, unaddressed message, and 'unknown' user must NOT trigger pairing.
+  fakeOn.deliver(fakeOn.message({ user: 'U_STRANGER', isDm: false, target: { channel: 'C1', threadTs: 't1' }, text: 'public mention' }))
+  fakeOn.deliver(fakeOn.message({ user: 'U_STRANGER', isDm: true, byMode: true, target: { channel: 'D1', threadTs: 't1' }, text: 'mode only' }))
+  fakeOn.deliver(fakeOn.message({ user: 'U_STRANGER', isDm: true, addressed: false, target: { channel: 'D1', threadTs: 't1' }, text: 'lurk' }))
+  fakeOn.deliver(fakeOn.message({ user: 'unknown', isDm: true, target: { channel: 'D1', threadTs: 't1' }, text: 'anon' }))
+  await new Promise((r) => setTimeout(r, 120))
+  check('pairing=true ignores public channels, byMode messages, unaddressed messages, and unknown users',
+    fakeOn.posted.length === 0 && listPairing(pairingFile(stateOn)).length === 0)
 
-  // First addressed message triggers a single pairing code reply.
-  fakeOn.deliver(fakeOn.message({ user: 'U_STRANGER', target: { channel: 'C1', threadTs: 't1' }, text: 'hi' }))
+  // First addressed DM triggers a single pairing code reply.
+  fakeOn.deliver(fakeOn.message({ user: 'U_STRANGER', isDm: true, target: { channel: 'D1', threadTs: 't1' }, text: 'hi' }))
   await new Promise((r) => setTimeout(r, 150))
   const postedAfterFirst = fakeOn.posted.length
   const entries = listPairing(pairingFile(stateOn))
-  check('pairing=true issues one pairing code and posts approval command without starting a turn',
+  check('pairing=true issues one pairing code in DM and posts approval command without starting a turn',
     coreOn.texts().length === 0
       && postedAfterFirst === 1
       && entries.length === 1
       && fakeOn.posted[0].text.includes(`dsh gateway pair approve ${entries[0].code}`),
     `posted=${JSON.stringify(fakeOn.posted.map((p) => p.text))}`)
 
-  // Second addressed message from same user within TTL must NOT spam another code reply.
-  fakeOn.deliver(fakeOn.message({ user: 'U_STRANGER', target: { channel: 'C1', threadTs: 't1' }, text: 'hello again' }))
+  // Second addressed DM from same user within TTL must NOT spam another code reply.
+  fakeOn.deliver(fakeOn.message({ user: 'U_STRANGER', isDm: true, target: { channel: 'D1', threadTs: 't1' }, text: 'hello again' }))
   await new Promise((r) => setTimeout(r, 150))
   check('pairing=true does not spam duplicate replies while code is active',
     coreOn.texts().length === 0 && fakeOn.posted.length === 1)
+
+  // Post failure rolls back the pairing code so the user is not stranded for 15 minutes.
+  const origPost = fakeOn.post.bind(fakeOn)
+  fakeOn.post = async () => { throw new Error('network hiccup') }
+  fakeOn.deliver(fakeOn.message({ user: 'U_RETRY', isDm: true, target: { channel: 'D2', threadTs: 't2' }, text: 'first try' }))
+  await new Promise((r) => setTimeout(r, 150))
+  const afterFail = listPairing(pairingFile(stateOn)).filter((e) => e.user === 'U_RETRY')
+  fakeOn.post = origPost
+  fakeOn.deliver(fakeOn.message({ user: 'U_RETRY', isDm: true, target: { channel: 'D2', threadTs: 't2' }, text: 'second try' }))
+  await new Promise((r) => setTimeout(r, 150))
+  const afterRetry = listPairing(pairingFile(stateOn)).filter((e) => e.user === 'U_RETRY')
+  check('pairing=true rolls back code on post failure so retry succeeds',
+    afterFail.length === 0 && afterRetry.length === 1 && fakeOn.posted.length === 2)
 
   coreOn.done()
   rmSync(homeOn, { recursive: true, force: true })
@@ -265,13 +323,27 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
       && dash.includes('Release prep'),
     dash)
 
-  // Local transport handles `{ type: 'stats' }` frame.
+  // Edge cases: prototype key, brackets/ANSI/newlines/emoji in title, NaN fields.
+  const edgeStore = emptyUsageStore()
+  edgeStore.conversations.toString = { turns: 1, uncached: 100, cached: 50, written: 0, output: 25, lastAt: 1 }
+  edgeStore.conversations['C_BRACKET'] = { turns: Number.NaN, uncached: Number.NaN, cached: 500, written: 0, output: 100, lastAt: 1 }
+  const edgeTracker = createUsageTracker({ store: edgeStore })
+  const edgeDash = edgeTracker.dashboard('toString', { 'C_BRACKET': '[WIP] \x1b[31mFix\n[overall] 🚀' })
+  check('usage.dashboard sanitizes brackets/ANSI/newlines, avoids NaN, and handles prototype keys safely',
+    !edgeDash.includes('NaN')
+      && !edgeDash.includes('\x1b')
+      && edgeDash.includes('[(WIP) Fix (overall) 🚀]')
+      && edgeDash.includes('[toString]'),
+    edgeDash)
+
+  // Local transport handles `{ type: 'stats' }` frame (and catches throwing usageDashboard safely).
   const stateDir = join(dir, 'v08-stats-state')
   const statsWs = join(dir, 'v08-stats-ws')
   mkdirSync(stateDir, { recursive: true })
   mkdirSync(statsWs, { recursive: true })
   const socketPath = join(stateDir, 'tui.sock')
   let receivedStatsKey = ''
+  let failStats = false
   const transport = createLocalTransport({
     cfg: { tuiSocket: socketPath, tuiName: 'v08stats' },
     log: () => {},
@@ -279,26 +351,30 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     stateDir,
     usageDashboard: (key) => {
       receivedStatsKey = key
+      if (failStats) throw new Error('stats store unreadable')
       return tracker.dashboard(key, { 'tui:main': 'Active chat' })
     },
   })
   await transport.connect({ onMessage: () => {}, onStatus: () => {} })
-  const listenSocket = process.platform === 'win32'
-    ? JSON.parse(readFileSync(join(process.env.DSH_HOME!, 'run', 'deepbot-tui', 'v08stats.json'), 'utf8')).socket
-    : socketPath
+  const listenSocket = JSON.parse(readFileSync(join(process.env.DSH_HOME!, 'run', 'deepbot-tui', 'v08stats.json'), 'utf8')).socket
   const frames: any[] = []
   const conn = new Connection({ socketPath: listenSocket, onFrame: (f) => frames.push(f), onState: () => {} })
   conn.start()
   await new Promise((r) => setTimeout(r, 150))
   conn.send({ type: 'stats' })
   await new Promise((r) => setTimeout(r, 150))
-  const statsFrame = frames.find((f) => f.type === 'info' && f.title === 'stats')
+  const statsFrame = frames.find((f) => f.type === 'info' && f.title === 'stats' && f.kind === 'info')
   check('local transport responds to stats frame with visual dashboard info card',
     receivedStatsKey.startsWith('tui:')
       && statsFrame !== undefined
       && statsFrame.body.includes('[overall]')
       && statsFrame.body.includes('Active chat'),
     JSON.stringify({ receivedStatsKey, statsFrame }))
+  failStats = true
+  conn.send({ type: 'stats' })
+  await new Promise((r) => setTimeout(r, 150))
+  check('local transport returns error info card if usageDashboard throws',
+    frames.some((f) => f.type === 'info' && f.title === 'stats' && f.kind === 'error' && f.body.includes('stats store unreadable')))
   conn.close()
   await transport.close()
 
@@ -335,13 +411,18 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
   const clock = fakeClock()
   const opened: string[] = []
   const sentFrames: any[] = []
+  let cancelNextOpen = false
   const app = new App({
     io: term.io,
     clock,
     env: { COLORTERM: 'truecolor' },
     platform: 'darwin',
     commands: () => commandInfo(ws),
-    openFile: (filePath) => { opened.push(filePath); return { ok: true } },
+    openFile: (filePath) => {
+      if (cancelNextOpen) { cancelNextOpen = false; return null }
+      opened.push(filePath)
+      return { ok: true }
+    },
     backend: { send: () => true, cancel() {}, action() {} },
     onExit() {},
   })
@@ -368,7 +449,20 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     opened.length === 2 && opened[1] === join(ws, 'SOUL.md') && existsSync(join(ws, 'SOUL.md')))
 
   cmds.intercept('/memory edit bogus')
-  check('/memory edit rejects unknown target without opening editor', opened.length === 2)
+  cmds.intercept('/memory edit constructor')
+  cmds.intercept('/memory edit memory extra')
+  check('/memory edit rejects unknown target, prototype key, and extra args without opening editor', opened.length === 2)
+
+  // Directory at target path must be refused (not a regular file).
+  mkdirSync(join(ws, 'AGENTS.md'))
+  cmds.intercept('/memory edit agents')
+  check('/memory edit refuses directory target', opened.length === 2)
+
+  // Cancelled openFile (returns null) must NOT refresh /memory.
+  const beforeCancel = sentFrames.length
+  cancelNextOpen = true
+  cmds.intercept('/memory edit')
+  check('/memory edit returning null does not refresh /memory', sentFrames.length === beforeCancel)
 
   if (process.platform !== 'win32') {
     const outside = join(dir, 'outside-user.md')
@@ -394,9 +488,7 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     language: 'en',
   }, { answer: 'ok' })
   await new Promise((r) => setTimeout(r, 150))
-  const listenBudget = process.platform === 'win32'
-    ? JSON.parse(readFileSync(join(process.env.DSH_HOME!, 'run', 'deepbot-tui', 'v08budget.json'), 'utf8')).socket
-    : sockBudget
+  const listenBudget = JSON.parse(readFileSync(join(process.env.DSH_HOME!, 'run', 'deepbot-tui', 'v08budget.json'), 'utf8')).socket
   const framesB: any[] = []
   const connB = new Connection({ socketPath: listenBudget, onFrame: (f) => framesB.push(f), onState: () => {} })
   connB.start()
@@ -414,6 +506,7 @@ process.env.DSH_HOME = join(dir, 'dsh-home')
     JSON.stringify(liveStatsFrame))
   connB.close()
   coreBudget.done()
+  await new Promise((r) => setTimeout(r, 80))
   rmSync(homeBudget, { recursive: true, force: true })
 }
 

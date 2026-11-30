@@ -100,6 +100,7 @@ function main(): void {
         app.terminal.invalidate()
         app.terminal.start()
         if (run.error) return { error: run.error.message }
+        if (run.signal) return { error: `${parts[0]} terminated by ${run.signal}` }
         if (run.status !== null && run.status !== 0) return { error: `${parts[0]} exited with status ${run.status}` }
         return readFileSync(tmp, 'utf8').replace(/\r\n?/g, '\n').replace(/\n$/, '')
       } catch (e: any) {
@@ -120,6 +121,7 @@ function main(): void {
         app.terminal.invalidate()
         app.terminal.start()
         if (run.error) return { error: run.error.message }
+        if (run.signal) return { error: `${parts[0]} terminated by ${run.signal}` }
         if (run.status !== null && run.status !== 0) return { error: `${parts[0]} exited with status ${run.status}` }
         return { ok: true }
       } catch (e: any) {

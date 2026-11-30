@@ -14,7 +14,7 @@
  * opens just above the box.
  */
 import { answerBlock, infoCardBlock, interruptedBlock, welcomeBlock, noticeBlock, outputBlock, spacerBlock, thinkingBlock, toolBlock, toolCallBlock, userBlock, type AnswerBlock, type Detail, type NoticeKind, type ThinkingBlock, type ToolCallBlock, type ToolStep } from './blocks.js'
-import { existsSync, lstatSync } from 'node:fs'
+import { lstatSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolvesInside, writeInside } from '../safeWrite.js'
 import { complete, type CommandInfo, type Completion } from './complete.js'
@@ -660,24 +660,41 @@ export class App {
       return false
     }
     const full = join(this.status.workspace, relName)
-    if (lstatSync(full, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
-      this.notice(t().editorFailed(`refusing symlink ${relName}`), 'error')
+    let st: ReturnType<typeof lstatSync>
+    try {
+      st = lstatSync(full, { throwIfNoEntry: false })
+    } catch (e: any) {
+      this.notice(t().editorFailed(String(e?.message ?? e)), 'error')
       return false
     }
-    if (!existsSync(full)) {
+    if (st !== undefined) {
+      if (st.isSymbolicLink()) {
+        this.notice(t().editorFailed(`refusing symlink ${relName}`), 'error')
+        return false
+      }
+      if (!st.isFile()) {
+        this.notice(t().editorFailed(`${relName} is not a regular file`), 'error')
+        return false
+      }
+      if (!resolvesInside(this.status.workspace, full)) {
+        this.notice(t().editorFailed(`${relName} resolves outside workspace`), 'error')
+        return false
+      }
+    } else {
       try { writeInside(this.status.workspace, full, `${defaultHeader}\n`) } catch (e: any) {
         this.notice(t().editorFailed(String(e?.message ?? e)), 'error')
         return false
       }
-    } else if (!resolvesInside(this.status.workspace, full)) {
-      this.notice(t().editorFailed(`${relName} resolves outside workspace`), 'error')
-      return false
     }
     const res = this.o.openFile(full)
     this.lastTitle = ''
     this.terminal.invalidate()
     this.syncTitle()
-    if (res !== null && 'error' in res) {
+    if (res === null) {
+      this.terminal.requestRender(true)
+      return false
+    }
+    if ('error' in res) {
       this.notice(t().editorFailed(res.error), 'error')
       this.terminal.requestRender(true)
       return false

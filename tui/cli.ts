@@ -402,7 +402,7 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
               agents: ['AGENTS.md', '# Agents'],
             }
             const key = parts[1] ?? 'memory'
-            const entry = targetMap[key]
+            const entry = parts.length <= 2 && Object.hasOwn(targetMap, key) ? targetMap[key] : undefined
             if (entry === undefined) {
               app.notice(t().memoryEditUsage, 'error')
             } else if (app.openWorkspaceFile(entry[0], entry[1])) {

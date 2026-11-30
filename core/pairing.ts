@@ -3,11 +3,11 @@
  * manually copying platform user IDs, while keeping `allowedUsers` strictly operator-approved.
  *
  * Stored atomically (`0o600`) at `$DSH_HOME/slack-state/pairing.json`. Codes expire after 15 min,
- * are single-use on approval, and refuse symlinks.
+ * are single-use on approval, validate user IDs strictly, and refuse symlinks.
  */
 import { randomInt } from 'node:crypto'
 import { existsSync, lstatSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { atomicWriteFileSync } from './state.js'
 
 export interface PairingEntry {
@@ -23,37 +23,61 @@ const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const CODE_LEN = 6
 export const PAIRING_TTL_MS = 15 * 60_000
 const MAX_PENDING = 50
-const CODE_RE = /^[A-Z2-9]{6}$/
+export const PAIRING_CODE_RE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/
+export const PAIRING_USER_RE = /^[A-Za-z0-9_-]{1,128}$/
+const DISALLOWED_USERS = new Set(['local', 'unknown'])
+const TOKEN_PREFIX_RE = /^(?:xox[a-z]-|xapp-|sk-|ghp_|gho_)/i
 
 export function pairingFile(stateDir: string): string {
   return join(stateDir, 'pairing.json')
+}
+
+export function isValidPairingUser(user: string): boolean {
+  if (!PAIRING_USER_RE.test(user)) return false
+  if (DISALLOWED_USERS.has(user.toLowerCase())) return false
+  if (TOKEN_PREFIX_RE.test(user)) return false
+  return true
+}
+
+function sanitizeLabel(value: string, maxLen: number): string {
+  return value.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim().slice(0, maxLen)
 }
 
 function isSymlink(path: string): boolean {
   try { return lstatSync(path).isSymbolicLink() } catch { return false }
 }
 
+function hasSymlinkPath(file: string): boolean {
+  return isSymlink(file) || isSymlink(dirname(file))
+}
+
 function readEntries(file: string, now: number): PairingEntry[] {
-  if (!existsSync(file) || isSymlink(file)) return []
+  if (!existsSync(file) || hasSymlinkPath(file)) return []
   try {
     if (!lstatSync(file).isFile()) return []
     const parsed = JSON.parse(readFileSync(file, 'utf8'))
     if (!Array.isArray(parsed)) return []
-    return parsed.filter((e: any): e is PairingEntry =>
-      typeof e?.code === 'string' && CODE_RE.test(e.code)
-      && typeof e?.user === 'string' && e.user.trim() !== ''
-      && typeof e?.platform === 'string'
-      && typeof e?.channel === 'string'
-      && typeof e?.createdAt === 'number' && Number.isFinite(e.createdAt)
-      && typeof e?.expiresAt === 'number' && Number.isFinite(e.expiresAt)
-      && e.expiresAt > now)
+    return parsed
+      .filter((e: any): e is PairingEntry =>
+        typeof e?.code === 'string' && PAIRING_CODE_RE.test(e.code)
+        && typeof e?.user === 'string' && isValidPairingUser(e.user)
+        && typeof e?.platform === 'string'
+        && typeof e?.channel === 'string'
+        && typeof e?.createdAt === 'number' && Number.isFinite(e.createdAt)
+        && typeof e?.expiresAt === 'number' && Number.isFinite(e.expiresAt)
+        && e.expiresAt > now)
+      .map((e) => ({
+        ...e,
+        platform: sanitizeLabel(e.platform, 32) || 'chat',
+        channel: sanitizeLabel(e.channel, 128),
+      }))
   } catch {
     return []
   }
 }
 
 function writeEntries(file: string, entries: PairingEntry[]): boolean {
-  if (isSymlink(file)) return false
+  if (hasSymlinkPath(file)) return false
   try {
     atomicWriteFileSync(file, `${JSON.stringify(entries, null, 2)}\n`, { mode: 0o600 })
     return true
@@ -80,18 +104,20 @@ export function requestPairing(
   now: number = Date.now(),
 ): { ok: true; entry: PairingEntry; existing: boolean } | { ok: false; reason: string } {
   const user = req.user.trim()
-  if (user === '') return { ok: false, reason: 'missing user id' }
-  if (isSymlink(file)) return { ok: false, reason: 'refusing symlink pairing file' }
+  if (!isValidPairingUser(user)) return { ok: false, reason: 'invalid user id' }
+  if (hasSymlinkPath(file)) return { ok: false, reason: 'refusing symlink pairing file' }
+  const platform = sanitizeLabel(req.platform, 32) || 'chat'
+  const channel = sanitizeLabel(req.channel, 128)
   const entries = readEntries(file, now)
-  const existing = entries.find((e) => e.user === user && e.platform === req.platform)
+  const existing = entries.find((e) => e.user === user && e.platform === platform)
   if (existing !== undefined) return { ok: true, entry: existing, existing: true }
   if (entries.length >= MAX_PENDING) return { ok: false, reason: 'pairing queue full' }
   const taken = new Set(entries.map((e) => e.code))
   const entry: PairingEntry = {
     code: generateCode(taken),
     user,
-    platform: req.platform,
-    channel: req.channel,
+    platform,
+    channel,
     createdAt: now,
     expiresAt: now + PAIRING_TTL_MS,
   }
@@ -112,8 +138,8 @@ export function approvePairing(
   now: number = Date.now(),
 ): { ok: true; entry: PairingEntry } | { ok: false; reason: string } {
   const code = rawCode.trim().toUpperCase()
-  if (!CODE_RE.test(code)) return { ok: false, reason: 'invalid pairing code format (expected 6 alphanumeric chars)' }
-  if (isSymlink(file)) return { ok: false, reason: 'refusing symlink pairing file' }
+  if (!PAIRING_CODE_RE.test(code)) return { ok: false, reason: 'invalid pairing code format (expected 6 alphanumeric chars)' }
+  if (hasSymlinkPath(file)) return { ok: false, reason: 'refusing symlink pairing file' }
   const entries = readEntries(file, now)
   const idx = entries.findIndex((e) => e.code === code)
   if (idx === -1) return { ok: false, reason: `pairing code ${code} not found or expired` }
