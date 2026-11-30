@@ -9,7 +9,7 @@ import { banner, BANNER_WIDTHS } from './render/banner.js'
 import { t } from './strings.js'
 import { palette, sgr, theme, type ColorMode } from './render/style.js'
 import { blink, currentFrame, shimmer } from './render/motion.js'
-import { expandTabs, fit, stringWidth, stripControls } from './render/width.js'
+import { expandTabs, fit, graphemes, graphemeWidth, stringWidth, stripControls } from './render/width.js'
 import { layout, type Line, type Span } from './render/text.js'
 import { markdownStream, type MarkdownStyles } from './render/markdown.js'
 import { lineDiff } from './render/linediff.js'
@@ -390,13 +390,57 @@ export function noticeBlock(text: string, kind: NoticeKind, mode: ColorMode): Bl
   }
 }
 
+/** Wrap styled spans into lines no wider than `room`, preserving per-span styles and removed-space gaps for copy. */
+function wrapStyledSpans(spans: Span[], room: number): Array<{ spans: Span[]; soft: boolean; gap: string }> {
+  const max = Math.max(1, room)
+  const cells: Array<{ g: string; w: number; style: string }> = []
+  for (const sp of spans) {
+    for (const g of graphemes(sp.text)) cells.push({ g, w: graphemeWidth(g), style: sp.style })
+  }
+  const out: Array<{ cells: typeof cells; gap: string }> = []
+  let line: typeof cells = []
+  let used = 0
+  let gap = ''
+  for (const cell of cells) {
+    if (used + cell.w > max && line.length > 0) {
+      let cut = line.length
+      if (cell.g !== ' ') {
+        const space = line.map((c) => c.g).lastIndexOf(' ')
+        if (space > 0) cut = space
+      }
+      const kept = line.slice(0, cut)
+      let rest = line.slice(cut)
+      let removed = ''
+      while (kept.length > 0 && kept[kept.length - 1].g === ' ') removed = kept.pop()!.g + removed
+      while (rest.length > 0 && rest[0].g === ' ') { removed += rest[0].g; rest = rest.slice(1) }
+      out.push({ cells: kept, gap })
+      gap = removed
+      line = rest
+      used = line.reduce((n, c) => n + c.w, 0)
+    }
+    if (line.length === 0 && cell.g === ' ' && out.length > 0) { gap += ' '; continue }
+    line.push(cell)
+    used += cell.w
+  }
+  out.push({ cells: line, gap })
+  return out.map(({ cells: cs, gap: g }, idx) => {
+    const grouped: Span[] = []
+    for (const c of cs) {
+      const prev = grouped[grouped.length - 1]
+      if (prev !== undefined && prev.style === c.style) prev.text += c.g
+      else grouped.push({ text: c.g, style: c.style })
+    }
+    return { spans: grouped, soft: idx > 0, gap: g }
+  })
+}
+
 /**
  * A structured rounded-border card for operational panels (`/memory`, `/recall`, `/watches`,
  * `/status`, `/help`). Border glyphs are marked `decor: true` so drag-to-copy extracts clean text.
  */
 export function infoCardBlock(title: string, body: string, kind: NoticeKind, mode: ColorMode): Block {
-  const cleanTitle = stripControls(title).replace(/\s+/g, ' ').trim() || 'info'
-  const rawLines = stripControls(body).split('\n')
+  const cleanTitle = expandTabs(stripControls(title), 8).replace(/\s+/g, ' ').trim() || 'info'
+  const rawLines = expandTabs(stripControls(body), 8).split('\n')
   return {
     id: nextId('card'),
     version: 0,
@@ -486,13 +530,13 @@ export function infoCardBlock(title: string, body: string, kind: NoticeKind, mod
             soft: false,
           })
         } else {
-          // Wrap long lines cleanly inside the card room.
-          const wrapped = layout(plain, room, spans[0].style, { first: pad(''), rest: pad('') })
-          for (const wLine of wrapped) {
-            const used = widthOf(wLine)
+          // Wrap long lines cleanly inside the card room while keeping per-span colors and copy gaps.
+          for (const wLine of wrapStyledSpans(spans, room)) {
+            const used = wLine.spans.reduce((n, sp) => n + stringWidth(sp.text), 0)
             rows.push({
               spans: [pad(' '), pad('│ ', borderStyle), ...wLine.spans, pad(' '.repeat(Math.max(0, room - used))), pad(' │', borderStyle)],
               soft: wLine.soft,
+              ...(wLine.soft ? { gap: wLine.gap } : {}),
             })
           }
         }

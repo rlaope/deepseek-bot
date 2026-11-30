@@ -191,28 +191,39 @@ export function commandInfo(): Array<CommandInfo & { name: CommandName }> {
 
 const column = (text: string, width: number) => text + ' '.repeat(Math.max(1, width - stringWidth(text)))
 
-/** /help: the commands in a compact grid so every command stays visible on one screen, then the keys. */
-export function help(): string {
-  const entries = commandInfo().map((c) => {
-    const label = `/${c.name}${c.usage ? ` ${c.usage}` : ''}`
-    return { label, hint: c.hint }
-  })
-  const wide = entries.filter((e) => stringWidth(e.label) > 19)
-  const normal = entries.filter((e) => stringWidth(e.label) <= 19)
-  const colW = 41
-  const cell = (e: { label: string; hint: string }) => {
-    const head = column(e.label, Math.min(20, Math.max(15, stringWidth(e.label) + 1)))
-    const room = Math.max(8, colW - stringWidth(head) - 1)
-    return `${head}${fit(e.hint, room)}`
-  }
+/** /help: width-aware command grid (2 columns when room >= 70, single column on narrow screens), then keys. */
+export function help(room = 84): string {
+  const entries = commandInfo().map((c) => ({
+    label: `/${c.name}${c.usage ? ` ${c.usage}` : ''}`,
+    hint: c.hint,
+  }))
   const rows: string[] = []
-  const half = Math.ceil(normal.length / 2)
-  for (let i = 0; i < half; i++) {
-    const left = cell(normal[i])
-    const right = normal[i + half] !== undefined ? cell(normal[i + half]) : ''
-    rows.push(right !== '' ? `${column(left, colW)} ${right}` : left)
+  if (room >= 70) {
+    const colW = Math.floor((room - 1) / 2)
+    const maxLabel = Math.min(19, Math.max(14, Math.floor(colW * 0.52)))
+    const wide = entries.filter((e) => stringWidth(e.label) > maxLabel)
+    const normal = entries.filter((e) => stringWidth(e.label) <= maxLabel)
+    const cell = (e: { label: string; hint: string }) => {
+      const head = column(e.label, Math.min(maxLabel + 1, Math.max(15, stringWidth(e.label) + 1)))
+      const hintRoom = Math.max(6, colW - stringWidth(head))
+      return `${head}${fit(e.hint, hintRoom)}`
+    }
+    const half = Math.ceil(normal.length / 2)
+    for (let i = 0; i < half; i++) {
+      const left = cell(normal[i])
+      const right = normal[i + half] !== undefined ? cell(normal[i + half]) : ''
+      rows.push(right !== '' ? `${column(left, colW)} ${right}` : left)
+    }
+    for (const e of wide) {
+      const hintRoom = Math.max(8, room - stringWidth(e.label) - 2)
+      rows.push(`${e.label}  ${fit(e.hint, hintRoom)}`)
+    }
+  } else {
+    for (const e of entries) {
+      const hintRoom = Math.max(8, room - stringWidth(e.label) - 2)
+      rows.push(`${e.label}  ${fit(e.hint, hintRoom)}`)
+    }
   }
-  for (const e of wide) rows.push(`${e.label}  ${fit(e.hint, 44)}`)
   return [...rows, '', ...t().helpKeys].join('\n')
 }
 
@@ -392,7 +403,7 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
           app.clear(true)
           break
         case 'help':
-          app.card('help', help(), 'info')
+          app.card('help', help(Math.max(24, Math.min(app.columns - 2, 92) - 4)), 'info')
           break
         case 'quit':
         case 'exit':

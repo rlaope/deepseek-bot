@@ -15,12 +15,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { App } from '../dist/tui/app.js'
-import { bind, createCommands, parseCommand } from '../dist/tui/cli.js'
+import { bind, createCommands, help, parseCommand } from '../dist/tui/cli.js'
 import { infoCardBlock } from '../dist/tui/blocks.js'
 import { loadTuiPrefs, saveTuiPrefs } from '../dist/tui/prefs.js'
 import { markdown } from '../dist/tui/render/markdown.js'
 import { currentTheme, palette, sgr, theme, THEME_NAMES, themeGeneration, useBackground, useTheme } from '../dist/tui/render/style.js'
 import { extract } from '../dist/tui/render/text.js'
+import { stringWidth } from '../dist/tui/render/width.js'
 import { fakeClock, fakeTerminal } from './tui-fakes.ts'
 
 const results: Array<{ name: string; ok: boolean }> = []
@@ -105,6 +106,26 @@ const dir = mkdtempSync(join(tmpdir(), 'deepbot-tui-design-'))
   const narrow = card.lines(20).map((l) => l.spans.map((sp) => sp.text).join('')).join('\n')
   check('infoCardBlock falls back cleanly on narrow terminals (<26 cols)',
     narrow.includes('◆ memory') && !narrow.includes('╭'))
+
+  // Wrapped recall hit preserves spaces on extract() AND keeps distinct span styles across wrap.
+  const wrapCard = infoCardBlock('recall', '1. [2026-11-30 · user] alpha beta gamma delta epsilon zeta eta theta', 'info', 'truecolor')
+  const wrapLines = wrapCard.lines(40)
+  const extractedWrap = extract(wrapLines, { line: 1, col: 0 }, { line: wrapLines.length - 2, col: 39 })
+  check('infoCardBlock preserves spaces when copying soft-wrapped lines',
+    extractedWrap.includes('epsilon zeta') && !extractedWrap.includes('epsilonzeta'),
+    JSON.stringify(extractedWrap))
+  check('infoCardBlock keeps multi-span colors on wrapped recall hits',
+    wrapLines[1].spans.some((sp) => sp.text.includes('[2026-11-30') && sp.style === sgr(theme.thinking, 'truecolor'))
+      && wrapLines[1].spans.some((sp) => sp.text.includes('1. ') && sp.style === sgr(theme.accent, 'truecolor')))
+
+  // /help fits cleanly inside an 80-col terminal card room (room = 74) without wrapping command rows.
+  const help80 = help(74).split('\n')
+  const cmdRows80 = help80.slice(0, help80.indexOf(''))
+  check('/help 2-column grid fits cleanly within 80-col card room (74 cols)',
+    cmdRows80.every((r) => stringWidth(r) <= 74) && cmdRows80.some((r) => r.includes('/resume <n|id>')),
+    `max=${Math.max(...cmdRows80.map(stringWidth))}`)
+  const help50 = help(44).split('\n')
+  check('/help falls back to single column on narrow widths', help50.every((r) => !r.includes('/resume') || stringWidth(r) <= 44))
 }
 
 // 5. End-to-end App UX: /theme picker, /compact, /copy & Ctrl+Y, Ctrl+F highlight, focus border, scroll %.
@@ -187,34 +208,57 @@ const dir = mkdtempSync(join(tmpdir(), 'deepbot-tui-design-'))
   clock.advance(20)
   check('info frame renders via infoCardBlock with rounded header', term.screen.text().includes('╭─ ◆ status '))
 
-  // Ctrl+F visually highlights matched cells on screen
-  term.type('\x06') // Ctrl+F
-  term.type('needle-word')
+  // Ctrl+F visually highlights matched cells on screen — including after Unicode case-expansion ('İ') & wide chars.
+  app.message('a2', 'İstanbul 한글 🚀 target-end', null, true)
   clock.advance(20)
-  const hitPos = term.screen.find('needle-word')
+  term.type('\x06') // Ctrl+F
+  term.type('target-end')
+  clock.advance(20)
+  const hitPos = term.screen.find('target-end')
   const hitStyle = hitPos !== null ? term.screen.grid[hitPos.row * 100 + hitPos.col].style : ''
-  check('Ctrl+F visually highlights active match cell with matchCurrent style',
-    hitPos !== null && hitStyle === sgr(theme.matchCurrent, 'truecolor'),
-    `${hitStyle} vs ${sgr(theme.matchCurrent, 'truecolor')}`)
+  const prevCharStyle = hitPos !== null ? term.screen.grid[hitPos.row * 100 + hitPos.col - 1].style : ''
+  check('Ctrl+F aligns highlight accurately after Turkish İ, Hangul, and emoji',
+    hitPos !== null && hitStyle === sgr(theme.matchCurrent, 'truecolor') && prevCharStyle !== sgr(theme.matchCurrent, 'truecolor'),
+    JSON.stringify({ hitPos, same: hitStyle === sgr(theme.matchCurrent, 'truecolor') }))
   term.type('\x1b') // close find
   clock.advance(50)
 
-  // Scroll position indicator appears on divider when scrolled up
+  // Scroll position indicator appears on divider when scrolled up, and /compact does not fabricate unseen lines.
   for (let i = 0; i < 30; i++) app.message(`m-${i}`, `long scroll line ${i}`, null, true)
   clock.advance(20)
-  app.transcript.scroll(-10, 20)
+  app.transcript.scroll(-10)
   app.terminal.requestRender(true)
   clock.advance(20)
   check('divider displays scroll percentage badge when scrolled up',
     /↑ \d+%/.test(term.screen.text()) || term.screen.text().includes(' top '),
     term.screen.text().split('\n').find((l) => l.includes('───')) ?? '')
 
-  // /compact toggles compact mode, hides banner letters, and persists preference
-  app.transcript.toBottom()
+  // /compact toggles compact mode off/on while scrolled up without inflating unseen count.
+  const unseenBefore = app.transcript.unseen
   commands.intercept('/compact')
   clock.advance(20)
-  check('/compact enables compact mode and persists preference',
-    app.compact === true && savedPrefs.some((p) => p.compact === true))
+  commands.intercept('/compact')
+  clock.advance(20)
+  check('/compact refolds banner without adding false unseen lines while scrolled up',
+    app.transcript.unseen === unseenBefore && savedPrefs.some((p) => p.compact === true),
+    `unseen ${unseenBefore} -> ${app.transcript.unseen}`)
+  commands.intercept('/compact')
+  clock.advance(20)
+
+  // /copy works after history() (resumed conversation) AND after streamed delta() ended via turnEnded().
+  app.clear(false)
+  app.history([{ role: 'user', text: 'earlier q' }, { role: 'assistant', text: 'resumed answer body' }])
+  clock.advance(20)
+  commands.intercept('/copy')
+  clock.advance(20)
+  check('/copy copies assistant answer restored by history()', copied[copied.length - 1] === 'resumed answer body', copied[copied.length - 1])
+  app.turnStarted()
+  app.delta('streamed partial answer')
+  app.turnEnded()
+  clock.advance(20)
+  commands.intercept('/copy')
+  clock.advance(20)
+  check('/copy copies streamed answer finalized by closeAnswer()', copied[copied.length - 1] === 'streamed partial answer', copied[copied.length - 1])
 
   app.stop(0)
   useTheme('deepseek')

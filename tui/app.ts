@@ -31,7 +31,7 @@ import { backgroundOf, currentTheme, detectColorMode, palette, sgr, theme, useBa
 import { currentFrame, setFrame, shimmer } from './render/motion.js'
 import { Terminal, type TerminalIO } from './render/terminal.js'
 import { Transcript, type Block } from './render/transcript.js'
-import { expandTabs, fit, graphemes, stringWidth, stripControls } from './render/width.js'
+import { expandTabs, fit, graphemes, graphemeWidth, stringWidth, stripControls } from './render/width.js'
 import type { InlineAttachment } from './protocol.js'
 
 export interface Backend {
@@ -539,11 +539,18 @@ export class App {
     this.showToast(t().themeSet(name))
   }
 
+  /** Current terminal column count (used by width-aware commands such as `/help`). */
+  get columns(): number {
+    return this.o.io.columns()
+  }
+
   /** Toggle compact density mode (hides welcome art and tightens vertical spacing). */
   toggleCompact(): void {
     this.compact = !this.compact
-    this.banner.refresh()
-    this.transcript.touch()
+    const cols = this.o.io.columns()
+    const before = this.transcript.count(cols)
+    this.transcript.refold(cols, () => this.banner.refresh())
+    if (!this.transcript.follow) this.transcript.top = Math.max(0, this.transcript.top + this.transcript.count(cols) - before)
     this.terminal.invalidate()
     this.o.onPrefsChange?.({ theme: currentTheme(), compact: this.compact })
     this.showToast(t().compactToggled(this.compact))
@@ -852,7 +859,10 @@ export class App {
     this.notice(t().earlier(items.length), 'info')
     for (const item of items) {
       if (item.role === 'user') this.shown(item.text)
-      else { const block = answerBlock(this.mode); block.finish(item.text); this.transcript.push(block) }
+      else {
+        if (item.text.trim() !== '') this.lastAnswerText = item.text
+        const block = answerBlock(this.mode); block.finish(item.text); this.transcript.push(block)
+      }
     }
     this.notice(t().continuedHere, 'info')
     this.terminal.requestRender()
@@ -943,6 +953,7 @@ export class App {
     if (row.kind === 'main') { this.backToMain(); return }
     if (row.kind === 'idle') { this.showIdle = true; this.terminal.requestRender(true); return }
     if (row.kind === 'more') { this.panelIndex = Math.min(this.rows().length - 1, this.panelIndex + 1); this.terminal.requestRender(true); return }
+    this.find = null
     this.side.clear()
     if (row.kind === 'agent') {
       this.view = { kind: 'agent', id: row.agent.id, label: row.agent.label, mode: row.agent.mode }
@@ -1779,15 +1790,31 @@ export class App {
       const lineIndex = pane.top + r
       let x = 0
       for (const span of line.spans) x = screen.put(x, y, span.text, span.style, cols, span.link)
-      if (findNeedle !== '') {
+      if (findNeedle !== '' && y >= 0 && y < screen.rows) {
         const plain = line.spans.map((sp) => sp.text).join('')
-        const lower = plain.toLowerCase()
+        // Map each code unit of the case-folded string back to its source grapheme's [col, col + w) range,
+        // so characters whose lowercase changes UTF-16 length (e.g. 'İ') or surrogate pairs never misalign columns.
+        let folded = ''
+        const startCols: number[] = []
+        const endCols: number[] = []
+        let curCol = 0
+        for (const g of graphemes(plain)) {
+          const w = graphemeWidth(g)
+          const low = g.toLowerCase()
+          for (let k = 0; k < low.length; k++) {
+            startCols.push(curCol)
+            endCols.push(curCol + w)
+          }
+          folded += low
+          curCol += w
+        }
         let from = 0
         let at: number
         const hlStyle = lineIndex === activeFindLine ? s(theme.matchCurrent) : s(theme.match)
-        while ((at = lower.indexOf(findNeedle, from)) !== -1) {
-          const startCol = stringWidth(plain.slice(0, at))
-          const endCol = Math.min(cols, startCol + stringWidth(plain.slice(at, at + findNeedle.length)))
+        while ((at = folded.indexOf(findNeedle, from)) !== -1) {
+          const endIdx = at + findNeedle.length - 1
+          const startCol = startCols[at] ?? 0
+          const endCol = Math.min(cols, endCols[endIdx] ?? startCol)
           for (let c = startCol; c < endCol; c++) {
             if (this.mode === 'none') invertCell(screen, c, y)
             else {
@@ -2198,6 +2225,7 @@ export class App {
 
   private closeAnswer(): void {
     if (this.answer === null) return
+    if (this.answer.text.trim() !== '') this.lastAnswerText = this.answer.text
     this.answer.finish()
     this.answer = null
     this.transcript.touch()

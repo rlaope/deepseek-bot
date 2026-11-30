@@ -4,10 +4,10 @@
  * Kept tiny and atomic so preferences survive across `dsh` sessions without ever blocking startup
  * or crashing on an unreadable file.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
+import { atomicWriteFileSync } from '../core/state.js'
 import { isThemeName, type ThemeName } from './render/style.js'
 
 export interface TuiPrefs {
@@ -37,15 +37,6 @@ export function loadTuiPrefs(file: string, env: Record<string, string | undefine
 
 export function saveTuiPrefs(file: string, prefs: TuiPrefs): void {
   try {
-    const dir = dirname(file)
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
-    const tmp = `${file}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`
-    writeFileSync(tmp, `${JSON.stringify(prefs, null, 2)}\n`, { mode: 0o600 })
-    try {
-      renameSync(tmp, file)
-    } catch (e) {
-      try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
-      throw e
-    }
+    atomicWriteFileSync(file, `${JSON.stringify(prefs, null, 2)}\n`, { mode: 0o600 })
   } catch { /* best effort preference persistence */ }
 }
