@@ -58,7 +58,7 @@ import { createLocalTransport, LOCAL_CHANNEL } from './transports/local.js'
 import { createCompositeTransport } from './transports/composite.js'
 import { safeFileName } from './transports/attachments.js'
 import { deltaLines, quoted } from './transports/history.js'
-import { classifyAnswer, MARKS_MODES, NOT_ADDRESSED, OWN_MARKER, OWN_NOTE, REACTIONS, saysNothing } from './shared/markers.js'
+import { classifyAnswer, humanizeToolName, MARKS_MODES, NOT_ADDRESSED, OWN_MARKER, OWN_NOTE, REACTIONS, saysNothing, stripAnsi } from './shared/markers.js'
 import { atomicWriteFileSync, createStateStore } from './core/state.js'
 import { compactMemory, forgetMemory, inspectMemory, pruneExpiredNotes, rememberMemory, searchNotes } from './core/memory.js'
 import { PAIRING_TTL_MS, pairingFile, rejectPairing, requestPairing } from './core/pairing.js'
@@ -991,7 +991,7 @@ export function apply(ctx, config) {
       // Only the emoji this platform can put, and only where it can put one.
       const reactions = via(origin).reactions
       if (typeof via(origin).react === 'function' && Array.isArray(reactions) && reactions.length > 0) {
-        standing.push(`[reacting] When a reaction says enough, answer with just [react:👍] (or one of ${reactions.join(' ')}) and it goes on the person's message instead of a reply; on a line of its own before your answer, it goes on as well.`)
+        standing.push(`[reacting] When a reaction says enough, answer with just [react:👍] (exact syntax with a single emoji, e.g. ${reactions.join(' ')}) and it goes on the person's message instead of a reply; on a line of its own before your answer, it goes on as well.`)
       }
 
       // The conversation's own link, so a reference to it can be clickable. Slack links its own
@@ -1508,11 +1508,22 @@ export function apply(ctx, config) {
    * so the person who asked it to stop would otherwise get nothing at all. `preparing` says
    * that, and the caller answers for it.
    */
+  function settleApprovalButtons(
+    pending: { messageTs?: string; promptText?: string; target?: Target; withButtons?: boolean },
+    statusLine: string,
+  ): void {
+    if (!pending.withButtons || !pending.messageTs || !pending.target || !pending.promptText) return
+    if (pending.target.channel === LOCAL_CHANNEL) return
+    void transport.post(pending.target, `${pending.promptText}\n\n${statusLine}`, { replace: pending.messageTs, buttons: [] })
+      .catch(() => {})
+  }
+
   function cancelPendingApproval(key: string, owner?: TurnState): void {
     const pending = pendingApprovals.get(key)
     if (pending === undefined) return
     if (owner !== undefined && pending.owner !== owner) return
     pendingApprovals.delete(key)
+    settleApprovalButtons(pending, `⏹ ${say.stopped}`)
     pending.resolve('cancelled')
   }
 
@@ -1554,6 +1565,11 @@ export function apply(ctx, config) {
     nonce: string
     /** Turn that raised this request, so only its own cancellation or exit cleans it up. */
     owner?: TurnState
+    /** Posted approval prompt metadata so buttons are removed in place on resolve/timeout/cancel. */
+    messageTs?: string
+    promptText?: string
+    target?: Target
+    withButtons?: boolean
   }>()
 
   /**
@@ -1586,6 +1602,7 @@ export function apply(ctx, config) {
     pendingApprovals.delete(key)
     const allowed = decision === 'allow'
     log(`approval in ${key} answered by button: ${allowed ? 'allowed-once' : 'rejected'}`)
+    settleApprovalButtons(pending, allowed ? `✅ ${say.approved}` : `❌ ${say.denied}`)
     pending.resolve(allowed ? 'allowed-once' : 'rejected')
     await transport.post(targetFromKey(key), allowed ? say.approved : say.denied)
   }
@@ -1705,13 +1722,17 @@ export function apply(ctx, config) {
           const live = liveOrigins.get(liveSessionId)
           const streams = live !== undefined && streamsTo(live)
           if (streams) via(live).stream(live, toolStep(event.data, liveSessionId))
-          const liveKey = streams ? undefined : Object.keys(state.sessions).find((k) => state.sessions[k] === liveSessionId)
+          // Fall back to `liveKeyOf` so first-turn progress updates run before `state.sessions` is persisted.
+          const liveKey = streams ? undefined : (Object.keys(state.sessions).find((k) => state.sessions[k] === liveSessionId) ?? liveKeyOf(liveSessionId))
           // Nothing is shown for a message that did not mention it: the turn may well say nothing.
           if (liveKey !== undefined && live?.quiet !== true) {
             const startedAt = turnStartedAt.get(liveKey)
             if (startedAt !== undefined && (progress.has(liveKey) || (cfg.progressAfterMs > 0 && Date.now() - startedAt >= cfg.progressAfterMs))) {
-              const name = event.data?.name ?? event.data?.toolName ?? event.data?.call?.name
-              void progress.note(liveKey, targetFromKey(liveKey), typeof name === 'string' ? name : undefined)
+              const rawName = event.data?.name ?? event.data?.toolName ?? event.data?.call?.name
+              let toolArgs = event.data?.arguments ?? event.data?.call?.arguments
+              if (typeof toolArgs === 'string') { try { toolArgs = JSON.parse(toolArgs) } catch { /* keep raw */ } }
+              const label = typeof rawName === 'string' ? humanizeToolName(rawName, toolArgs) : undefined
+              void progress.note(liveKey, targetFromKey(liveKey), label)
                 .catch((e) => log('progress update failed', String((e as Error)?.message ?? e)))
             }
           }
@@ -1766,33 +1787,50 @@ export function apply(ctx, config) {
       }
       // Inert on every platform: what a call carries can be shaped by a message the model read, and Slack reads
       // <!channel> as a ping to everyone and <url|label> as a link under any label, Discord @everyone as a ping.
-      const reason = String(request?.displayReason ?? request?.reason ?? 'a sensitive action')
+      const reason = stripAnsi(withoutHome(String(request?.displayReason ?? request?.reason ?? 'a sensitive action')))
         .replace(/</g, '‹').replace(/>/g, '›').replace(/@(?=[A-Za-z])/g, '@\u200b')
       // A transport that can render buttons gets them: the decision is made in place.
       // One that cannot gets the instruction to answer in the thread, which is the same
       // decision by a slower route.
       const withButtons = via(target).supportsButtons === true
       const nonce = randomUUID().replace(/-/g, '').slice(0, 8)
-      const asked = await transport.post(target, [
+      const promptText = [
         say.approvalNeeded(reason),
         // The terminal: its buttons only. A word typed there waits behind the running turn, since the terminal
         // cannot know an approval is pending.
         target.channel === LOCAL_CHANNEL ? say.approvalHowTerminal : withButtons ? say.approvalHowButtons : say.approvalHowWords,
         say.approvalTimeout(Math.round(cfg.approvalTimeoutMs / 60000)),
-      ].join('\n'), withButtons
+      ].join('\n')
+      const asked = await transport.post(target, promptText, withButtons
         ? { buttons: [
             { id: `approval:allow:${key}#${nonce}`, label: say.allow, style: 'primary' as const },
             { id: `approval:deny:${key}#${nonce}`, label: say.deny, style: 'danger' as const },
           ] }
         : undefined)
       if (asked === null) return 'unavailable'
-      if (stopped || request?.signal?.aborted === true) return 'cancelled'
+      if (stopped || request?.signal?.aborted === true) {
+        settleApprovalButtons({ messageTs: asked.buttonTs ?? asked.ts, promptText, target, withButtons }, `⏹ ${say.stopped}`)
+        return 'cancelled'
+      }
       log(`approval requested in ${key}: ${reason.slice(0, 120)}`)
       return await new Promise<string>((resolve) => {
         let settled = false
         const signal: AbortSignal | undefined = request?.signal
+        const entry = {
+          nonce,
+          askedAt: Date.now(),
+          reason,
+          user: requester,
+          messageTs: asked.buttonTs ?? asked.ts,
+          promptText,
+          target,
+          withButtons,
+          ...(runningTurns.get(key) !== undefined ? { owner: runningTurns.get(key) } : {}),
+          resolve: (outcome: string) => finish(outcome),
+        }
         const onAbort = () => {
           if (pendingApprovals.get(key)?.nonce === nonce) pendingApprovals.delete(key)
+          settleApprovalButtons(entry, `⏹ ${say.stopped}`)
           finish('cancelled')
         }
         const finish = (outcome: string) => {
@@ -1805,18 +1843,11 @@ export function apply(ctx, config) {
         const timer = setTimeout(() => {
           if (pendingApprovals.get(key)?.nonce === nonce) pendingApprovals.delete(key)
           log(`approval in ${key} timed out — cancelling`)
+          settleApprovalButtons(entry, `⏱ ${say.timedOut}`)
           finish('cancelled')
         }, cfg.approvalTimeoutMs)
         signal?.addEventListener?.('abort', onAbort, { once: true })
-        const owner = runningTurns.get(key)
-        pendingApprovals.set(key, {
-          nonce,
-          askedAt: Date.now(),
-          reason,
-          user: requester,
-          ...(owner !== undefined ? { owner } : {}),
-          resolve: finish,
-        })
+        pendingApprovals.set(key, entry)
       })
     } catch (e) {
       log(`approval answerer failed: ${String((e as Error)?.message ?? e)} — failing closed`)
@@ -3277,23 +3308,32 @@ export function apply(ctx, config) {
     if (!isChannelAllowed(channel, message.parent, allChannels, targetChannels)) return
     // Not addressed: in mode 'thread', a message in a thread it takes part in — one with its session, or its first turn
     // still running or waiting — within a day of its last mention or reply there, is a turn it may keep quiet in.
-    // Anything else unaddressed is not for it.
+    // Even outside 'thread' mode (e.g. Discord guild channels), an unmentioned text reply is still inspected if an
+    // approval is currently pending in this conversation so the requester can type `allow` / `deny` without `@bot`.
     const quiet = !message.addressed
+    let approvalOnlyQuiet = false
     if (quiet) {
       const at = `${channel}:${target.threadTs}`
       const takesPart = state.sessions?.[at] !== undefined || runningTurns.has(at) || waiting.has(at)
-      if (!shouldHearQuiet({
+      const heard = shouldHearQuiet({
         replyMode: cfg.replyMode,
         threadTs: target.threadTs,
         takesPart,
         lastTouchedAt: Number(state.touched?.[at] ?? 0),
         now: Date.now(),
         listenMs: THREAD_LISTEN_MS,
-      })) return
+      })
+      if (!heard) {
+        if (!pendingApprovals.has(keyOf(target))) return
+        approvalOnlyQuiet = true
+      }
     }
     // Told to stay out (a quiet word, or the model's "[quiet]"): nothing it would join without being named — a message
-    // without a mention, or one only the mode gives it (replyMode 'all'). Each still reaches the next turn as history.
-    if (isMutedForMessage(quiet, message.byMode, state.muted?.[keyOf(target)])) return
+    // without a mention, or one only the mode gives it (replyMode 'all'). Still inspect for a pending approval reply.
+    if (!approvalOnlyQuiet && isMutedForMessage(quiet, message.byMode, state.muted?.[keyOf(target)])) {
+      if (!pendingApprovals.has(keyOf(target))) return
+      approvalOnlyQuiet = true
+    }
     // Nor for anyone outside allowedUsers — silently ignored unless opt-in DM pairing is enabled.
     if (!mayTalk(message.user, channel)) {
       if (cfg.pairing === true && channel !== LOCAL_CHANNEL && message.isDm === true && message.byMode !== true && message.addressed && message.user.trim() !== '' && message.user !== 'unknown') {
@@ -3378,11 +3418,14 @@ export function apply(ctx, config) {
         const allowed = decision === 'allow'
         pendingApprovals.delete(key)
         log(`approval in ${key} answered: ${allowed ? 'allowed-once' : 'rejected'} after ${Math.round((Date.now() - pending.askedAt) / 1000)}s`)
+        settleApprovalButtons(pending, allowed ? `✅ ${say.approved}` : `❌ ${say.denied}`)
         pending.resolve(allowed ? 'allowed-once' : 'rejected')
         await transport.post({ channel, threadTs }, allowed ? say.approved : say.denied)
         return
       }
     }
+    // Unaddressed chatter that only slipped past the quiet gate to check for a pending approval goes no further.
+    if (approvalOnlyQuiet) return
 
     // Asking what this has cost is not a turn either: it is answered from the durable
     // totals, so it costs nothing and works even while the model is busy.
@@ -3692,6 +3735,7 @@ export function apply(ctx, config) {
           quiet,
           isLocal: channel === LOCAL_CHANNEL,
           reactions: typeof part.react === 'function' && Array.isArray(part.reactions) ? part.reactions : null,
+          anyUnicodeReactions: part.anyUnicodeReactions === true,
           say,
         })
         if ('reactionNote' in plan && plan.reactionNote !== undefined) log(plan.reactionNote)
@@ -3793,7 +3837,7 @@ export function apply(ctx, config) {
         if (!quiet) await progress.settle(key)
         const leftover = quiet ? null : progress.take(key)?.ts ?? null
         if (!quiet) {
-          await replyInPlaceOf(replyTarget, say.runFailed(withoutHome(String(e?.message ?? e)).slice(0, 300)), leftover)
+          await replyInPlaceOf(replyTarget, say.runFailed(stripAnsi(withoutHome(String(e?.message ?? e))).slice(0, 300)), leftover)
             .catch((err) => log(`error notice failed in ${key}: ${String((err as Error)?.message ?? err)}`))
         } else log(`kept quiet channel=${channel} failed`)
       } finally {

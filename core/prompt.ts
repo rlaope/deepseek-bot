@@ -2,6 +2,7 @@
  * Prompt text utilities, marker defusal, persona reading, and conversation-key helpers.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { OWN_MARKER } from '../shared/markers.js'
 
@@ -54,7 +55,7 @@ export function personaName(home: string, personaFile: string, maxPersonaChars: 
 
 /** Redact the operator's home directory before showing an error in a conversation. */
 export function withoutHome(text: string): string {
-  const home = process.env.HOME
+  const home = process.env.HOME || process.env.USERPROFILE || homedir()
   return typeof home === 'string' && home.length > 1 ? text.split(home).join('~') : text
 }
 

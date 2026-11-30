@@ -23,6 +23,7 @@ import { writeAttachments, type AttachmentSource } from './attachments.js'
 import { tablesAsLists } from './tables.js'
 import { numberedParts } from './parts.js'
 import { reactionMarks, REACTIONS, type MarkOutcome } from './marks.js'
+import { stripAnsi } from '../shared/markers.js'
 import { OWN_MARKER, OWN_NOTE, deltaLines, pointerAfter, quoted } from './history.js'
 import type { ActionButton, ActionEvent, AttachmentRef, InboundMessage, PostedMessage, Target, Transport } from '../types/transport.js'
 
@@ -222,7 +223,9 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
       const free = (reactionsFree.get(channel) ?? 0) - Date.now()
       if (free > 2000) return 'failed'
       if (free > 0) await wait(free)
-      const res = await doFetch(`${API_BASE}/channels/${channel}/messages/${ts}/reactions/${encodeURIComponent(name)}/@me`, {
+      // Custom guild emoji (`name:id`) must keep `:` unencoded; Unicode emoji must be percent-encoded.
+      const encodedEmoji = /^[\w-]+:\d+$/.test(name) ? name : encodeURIComponent(name)
+      const res = await doFetch(`${API_BASE}/channels/${channel}/messages/${ts}/reactions/${encodedEmoji}/@me`, {
         method, headers: { Authorization: `Bot ${requireToken()}` },
         signal: reqSignal(20_000),
       })
@@ -268,6 +271,7 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
     mode: cfg.marks,
     // The model's reactions: Discord takes every Unicode emoji as it is.
     reactions: Object.fromEntries(REACTIONS.map((e) => [e, e])),
+    anyUnicode: true,
   })
 
   async function identity() {
@@ -595,6 +599,7 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
     mark,
     react: mark.react,
     reactions: mark.reactions,
+    anyUnicodeReactions: true,
     remove,
     supportsButtons: true,
 
@@ -609,46 +614,97 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
       await connectInternal()
     },
 
-    /** Discord edits are PATCHes against the message; that is how progress is replaced. */
-    async post(target: Target, markdown: string, options?: { replace?: string | null; buttons?: ActionButton[] }): Promise<PostedMessage | null> {
-      // Discord renders Markdown, but no tables.
-      const text = tablesAsLists(markdown)
+    /** Discord edits are PATCHes against the message; that is how progress is replaced and old buttons cleared. */
+    async post(target: Target, markdown: string, options?: { replace?: string | null; buttons?: ActionButton[]; answer?: boolean; replyTo?: string }): Promise<PostedMessage | null> {
+      // Discord renders Markdown (H1-H3 only, no H4-H6 or tables). Strip ANSI and downgrade H4-H6 outside code fences.
+      const downgradeDeepHeadings = (md: string): string => {
+        const lines = md.split('\n')
+        const out: string[] = []
+        let fence: { char: string; len: number } | null = null
+        for (const line of lines) {
+          const fm = /^[ \t]*(`{3,}|~{3,})([^\n]*)$/.exec(line)
+          if (fm !== null) {
+            if (fence === null && (fm[1][0] !== '`' || !fm[2].includes('`'))) { fence = { char: fm[1][0], len: fm[1].length }; out.push(line); continue }
+            if (fence !== null && fm[1][0] === fence.char && fm[1].length >= fence.len && fm[2].trim() === '') { fence = null; out.push(line); continue }
+          }
+          if (fence === null) {
+            const hm = /^#{4,6}\s+(.+?)\s*$/.exec(line)
+            if (hm !== null) {
+              // Preserve inline code spans inside H4-H6 headings while stripping outer/inner bold `**`.
+              const codeSpans: string[] = []
+              const inner = hm[1]
+                .replace(/`[^`\n]+`/g, (c) => `\u0000${codeSpans.push(c) - 1}\u0000`)
+                .replace(/\*\*(.+?)\*\*/g, '$1')
+                .replace(/\u0000(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)])
+              out.push(`**${inner}**`)
+              continue
+            }
+          }
+          out.push(line)
+        }
+        return out.join('\n')
+      }
+      const text = tablesAsLists(downgradeDeepHeadings(stripAnsi(markdown)))
       const chunks = numberedParts(text, MESSAGE_LIMIT)
+      const componentsFor = (buttons: ActionButton[] | undefined, clearWhenEmpty: boolean) => {
+        if (buttons === undefined) return {}
+        if (buttons.length === 0) return clearWhenEmpty ? { components: [] } : {}
+        return {
+          components: [{
+            type: 1,
+            components: buttons.slice(0, 5).map((button) => ({
+              type: 2,
+              style: BUTTON_STYLES[button.style ?? 'secondary'] ?? 2,
+              label: button.label.slice(0, 80),
+              custom_id: button.id.slice(0, 100),
+            })),
+          }],
+        }
+      }
       let first: PostedMessage | null = null
       let replace = options?.replace ?? null
       for (const [i, body] of chunks.entries()) {
         let sent: DiscordMessage | null = null
+        const isLast = i === chunks.length - 1
+        const clearing = replace !== null && Array.isArray(options?.buttons) && options.buttons.length === 0
         if (replace !== null) {
           try {
             sent = await rest<DiscordMessage>(`/channels/${target.channel}/messages/${replace}`, {
-              method: 'PATCH', body: JSON.stringify({ content: body, allowed_mentions: NO_MENTIONS }),
+              method: 'PATCH',
+              body: JSON.stringify({
+                content: body,
+                allowed_mentions: NO_MENTIONS,
+                ...(clearing ? { components: [] } : isLast ? componentsFor(options?.buttons, true) : {}),
+              }),
             })
           } catch (e) {
+            if (clearing) {
+              log(`discord edit failed while clearing buttons: ${String((e as Error)?.message ?? e)}`)
+              return null
+            }
             log(`discord edit failed, sending a new message instead: ${String((e as Error)?.message ?? e)}`)
           }
         }
         if (sent === null) {
-          const buttons = options?.buttons ?? []
+          const replyRef = i === 0 && typeof options?.replyTo === 'string' && options.replyTo !== ''
+            ? { message_reference: { message_id: options.replyTo, fail_if_not_exists: false }, allowed_mentions: { parse: [], replied_user: false } }
+            : { allowed_mentions: NO_MENTIONS }
           sent = await rest<DiscordMessage>(`/channels/${target.channel}/messages`, {
             method: 'POST',
             body: JSON.stringify({
               content: body,
-              allowed_mentions: NO_MENTIONS,
+              ...replyRef,
               // An action row of buttons: the decision is made in place rather than by
               // typing a reply, which is what Discord is good at. On the last part, where the question ends.
-              ...(buttons.length > 0 && i === chunks.length - 1
-                ? { components: [{ type: 1, components: buttons.slice(0, 5).map((button) => ({
-                    type: 2,
-                    style: BUTTON_STYLES[button.style ?? 'secondary'] ?? 2,
-                    label: button.label.slice(0, 80),
-                    custom_id: button.id.slice(0, 100),
-                  })) }] }
-                : {}),
+              ...(isLast ? componentsFor(options?.buttons, false) : {}),
             }),
           })
         }
         replace = null
         if (i === 0) first = { channel: target.channel, ts: sent.id }
+        else if (first !== null && isLast && Array.isArray(options?.buttons) && options.buttons.length > 0) {
+          first.buttonTs = sent.id
+        }
       }
       return first
     },

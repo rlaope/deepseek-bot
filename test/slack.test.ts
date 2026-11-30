@@ -1028,7 +1028,7 @@ function transportFor(api) {
   const rx = scripted(() => ({ ok: true }))
   const trx = markedTransport()
   await trx.authenticate(); await trx.identity()
-  check('react: Slack takes the whole list', JSON.stringify(trx.reactions) === JSON.stringify(['👍', '👎', '✅', '❌', '👀', '🙏', '🔥', '🎉', '😂', '❤️', '🤔', '🫡']), JSON.stringify(trx.reactions))
+  check('react: Slack takes the whole list', JSON.stringify(trx.reactions) === JSON.stringify(['👍', '👎', '✅', '❌', '👀', '🙏', '🔥', '🎉', '😂', '❤️', '🤔', '🫡', '🚀', '✨', '👌', '👏', '🙌', '💡', '😅']), JSON.stringify(trx.reactions))
   trx.mark(at, '8.5', { kind: 'seen' }); await new Promise((r) => setTimeout(r, 15))
   trx.react(at, '8.5', '👍'); await new Promise((r) => setTimeout(r, 15))
   trx.mark(at, '8.5', { kind: 'done' }); await new Promise((r) => setTimeout(r, 30))

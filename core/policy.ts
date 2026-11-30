@@ -281,7 +281,9 @@ export function evaluateAskTool(
     return { kind: 'deny', reason: `${name} needs the person's approval (askTools), and its arguments are too long to show whole` }
   }
   opts.log(`asking for approval: ${name} in ${key}`)
-  return { kind: 'ask', reason: `${name}\n${shown}` }
+  // Wrap arguments in a fenced code block (neutralizing backtick runs) so Markdown never alters what the user approves.
+  const fence = '`'.repeat(Math.max(3, ...[...shown.matchAll(/`+/g)].map((m) => m[0].length + 1)))
+  return { kind: 'ask', reason: `\`${name.replace(/`/g, '')}\`\n${fence}\n${shown}\n${fence}` }
 }
 
 export function evaluateDestructiveCommand(
@@ -302,5 +304,7 @@ export function evaluateDestructiveCommand(
     return null
   }
   opts.log(`asking for approval: "${pattern}" in ${key}`)
-  return { kind: 'ask', reason: `destructive command matching "${pattern}": ${command.slice(0, 160)}` }
+  // Code-wrap command so globs (`*`, `_`, `~`) are never eaten by Slack/Discord Markdown formatting.
+  const preview = command.slice(0, 160).replace(/\r?\n/g, ' ⏎ ').replace(/`/g, '\'')
+  return { kind: 'ask', reason: `destructive command matching "${pattern}": \`${preview}\`` }
 }
