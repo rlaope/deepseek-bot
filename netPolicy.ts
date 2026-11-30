@@ -233,6 +233,7 @@ export async function startPolicyProxy(allowPrivate: boolean, resolve = createRe
       res.writeHead(up.statusCode ?? 502, up.statusMessage, up.rawHeaders)
       up.pipe(res)
     })
+    outbound.setTimeout(idleMs, () => outbound.destroy())
     outbound.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end() })
     // The page gave up on it (an aborted fetch, a closed frame): so does the proxy.
     res.on('close', () => { if (!res.writableFinished) outbound.destroy() })

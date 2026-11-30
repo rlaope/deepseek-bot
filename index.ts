@@ -1019,6 +1019,9 @@ export function apply(ctx, config) {
         }
         return 'done' as const
       })()
+      // Attach a sink so a late rejection (e.g. AbortError from the LLM stream) after Promise.race
+      // settles on `aborted` never becomes an UnhandledPromiseRejection.
+      void work.catch(() => {})
       const outcome = await Promise.race([work, aborted])
       if (outcome === 'none') return null
       if (outcome === 'aborted') {
@@ -1155,6 +1158,8 @@ export function apply(ctx, config) {
     saveStateNow()
   }
   function settleInflight(key: string): void {
+    // During plugin unload/shutdown, preserve inflight records so the next process can report interrupted turns.
+    if (stopped) return
     const record = state.inflight?.[key]
     if (record === undefined) return
     if (waiting.has(key) || runningTurns.has(key)) {
@@ -1195,10 +1200,15 @@ export function apply(ctx, config) {
       }
       // The platform's status may still say "작업 중" from the process that died: raise and lower it.
       try { via(target).startTyping?.(target, () => {})?.() } catch { /* best effort */ }
-      await replyInPlaceOf(target, say.restartLost, record.placeholder ?? null)
-        .catch((e) => log(`inflight ${key}: notice failed: ${String((e as Error)?.message ?? e)}`))
-      log(`inflight ${key}: told the conversation its turn was lost in a restart`)
-      forget(key)
+      const posted = await replyInPlaceOf(target, say.restartLost, record.placeholder ?? null)
+        .catch((e) => { log(`inflight ${key}: notice failed: ${String((e as Error)?.message ?? e)}`); return false })
+      if (posted === true) {
+        log(`inflight ${key}: told the conversation its turn was lost in a restart`)
+        forget(key)
+      } else {
+        reporting.delete(key)
+        log(`inflight ${key}: notice not delivered — keeping record for retry on reconnect`)
+      }
     }
     // Report background jobs that were running when the previous process exited.
     type LostJob = { key: string; target: { channel: string; threadTs: string | null }; labels: string[]; since: number }
@@ -1217,11 +1227,15 @@ export function apply(ctx, config) {
         const labels = Array.isArray(rec.labels) && rec.labels.length > 0
           ? labelsOf(rec.labels.map((label) => ({ label: String(label) })))
           : sid
-        await transport.post(rec.target, say.backgroundRestartLost(labels))
-          .catch((e) => log(`restartLostJobs ${sid}: notice failed: ${String((e as Error)?.message ?? e)}`))
-        log(`restartLostJobs ${sid}: told ${rec.key} its background job was stopped by restart`)
-        delete state.restartLostJobs![sid]
-        saveStateNow()
+        const posted = await transport.post(rec.target, say.backgroundRestartLost(labels))
+          .then((res) => res !== null, (e) => { log(`restartLostJobs ${sid}: notice failed: ${String((e as Error)?.message ?? e)}`); return false })
+        if (posted === true) {
+          log(`restartLostJobs ${sid}: told ${rec.key} its background job was stopped by restart`)
+          delete state.restartLostJobs![sid]
+          saveStateNow()
+        } else {
+          log(`restartLostJobs ${sid}: notice not delivered — keeping record for retry on reconnect`)
+        }
       }
     } finally {
       for (const [sid] of lostJobs) reportingJobs.delete(sid)
@@ -1357,9 +1371,29 @@ export function apply(ctx, config) {
    * so the person who asked it to stop would otherwise get nothing at all. `preparing` says
    * that, and the caller answers for it.
    */
+  function cancelPendingApproval(key: string, owner?: TurnState): void {
+    const pending = pendingApprovals.get(key)
+    if (pending === undefined) return
+    if (owner !== undefined && pending.owner !== owner) return
+    pendingApprovals.delete(key)
+    pending.resolve('cancelled')
+  }
+
+  function detachTurn(key: string): void {
+    const had = runningTurns.delete(key)
+    for (const [sid, origin] of [...liveOrigins.entries()]) {
+      if (keyOf(origin) === key) {
+        liveOrigins.delete(sid)
+        activeTurns.delete(sid)
+      }
+    }
+    if (had) writeHealth()
+  }
+
   function cancelRunning(key: string, reason: string): 'none' | 'preparing' | 'running' {
     const entry = runningTurns.get(key)
     if (entry === undefined) return 'none'
+    cancelPendingApproval(key, entry)
     log(`cancelling the ${entry.prepared ? 'running' : 'starting'} turn in ${key} (${reason})`)
     entry.cause = reason
     entry.cancel(reason)
@@ -1381,6 +1415,8 @@ export function apply(ctx, config) {
     user?: string
     /** Which request this is: its buttons carry it, so an older request's button cannot answer it. */
     nonce: string
+    /** Turn that raised this request, so only its own cancellation or exit cleans it up. */
+    owner?: TurnState
   }>()
 
   /**
@@ -1613,19 +1649,36 @@ export function apply(ctx, config) {
           ] }
         : undefined)
       if (asked === null) return 'unavailable'
+      if (request?.signal?.aborted === true) return 'cancelled'
       log(`approval requested in ${key}: ${reason.slice(0, 120)}`)
       return await new Promise<string>((resolve) => {
+        let settled = false
+        const signal: AbortSignal | undefined = request?.signal
+        const onAbort = () => {
+          pendingApprovals.delete(key)
+          finish('cancelled')
+        }
+        const finish = (outcome: string) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          signal?.removeEventListener?.('abort', onAbort)
+          resolve(outcome)
+        }
         const timer = setTimeout(() => {
           pendingApprovals.delete(key)
           log(`approval in ${key} timed out — cancelling`)
-          resolve('cancelled')
+          finish('cancelled')
         }, cfg.approvalTimeoutMs)
+        signal?.addEventListener?.('abort', onAbort, { once: true })
+        const owner = runningTurns.get(key)
         pendingApprovals.set(key, {
           nonce,
           askedAt: Date.now(),
           reason,
           user: requester,
-          resolve: (outcome) => { clearTimeout(timer); resolve(outcome) },
+          ...(owner !== undefined ? { owner } : {}),
+          resolve: finish,
         })
       })
     } catch (e) {
@@ -1817,6 +1870,7 @@ export function apply(ctx, config) {
       cancel: (reason) => { turnState.cause = reason },   // upgraded once the agent exists
     }
     runningTurns.set(turnKey, turnState)
+    writeHealth()
     try {
       let outcome: TurnOutcome
       try {
@@ -1837,7 +1891,10 @@ export function apply(ctx, config) {
       if (turnState.jobsStopped !== undefined) outcome = { ...outcome, jobsStopped: turnState.jobsStopped }
       return turnState.reported === true ? { ...outcome, reported: true, ...(turnState.silent === true ? { silent: true } : {}) } : outcome
     } finally {
-      if (runningTurns.get(turnKey) === turnState) runningTurns.delete(turnKey)
+      if (runningTurns.get(turnKey) === turnState) {
+        runningTurns.delete(turnKey)
+        writeHealth()
+      }
     }
   }
 
@@ -1952,8 +2009,10 @@ export function apply(ctx, config) {
     const rejoinTurns = () => { activeTurns.add(sessionId); if (origin !== null) liveOrigins.set(sessionId, origin) }
     async function awaitOtherTurn(agent: Agent): Promise<void> {
       let limit: ReturnType<typeof setTimeout> | undefined
+      const idle = agent.whenIdle()
+      void idle.catch(() => {})
       try {
-        await Promise.race([agent.whenIdle(), stopped, new Promise<void>((resolve) => { limit = setTimeout(() => { turnState.cancel('timed out'); resolve() }, Math.max(0, deadline - Date.now())) })])
+        await Promise.race([idle, stopped, new Promise<void>((resolve) => { limit = setTimeout(() => { turnState.cancel('timed out'); resolve() }, Math.max(0, deadline - Date.now())) })])
       } finally { clearTimeout(limit) }
     }
     // The conversation's own agent, kept for a background job it owns (keepForJobs).
@@ -2184,13 +2243,16 @@ export function apply(ctx, config) {
           // Keep the conversation's running total: the projection is cumulative, so the
           // tracker adds only what this turn grew.
           usageTracker.record(sessionKey ?? sessionId ?? 'unknown', sessionId ?? 'unknown', usage)
-          saveState()
+          saveStateNow()
         }
       } catch (e) { log(`token readout failed: ${String(e?.message ?? e)}`) }
       const outcome = summarize(agent.session, firstSeq)
       // Recorded once the turn has answered: one the provider refused ended without throwing, with an error
       // reason, and is not named later as having answered.
-      if (sessionKey !== null && (outcome.reason?.kind === 'completed' || outcome.text !== '')) state.routes = { ...(state.routes ?? {}), [sessionKey]: route }
+      if (sessionKey !== null && (outcome.reason?.kind === 'completed' || outcome.text !== '')) {
+        state.routes = { ...(state.routes ?? {}), [sessionKey]: route }
+        saveStateNow()
+      }
       // The harness records a cancelled turn with no reason of its own, so the
       // adapter — which is the party that asked for the stop — supplies it. Without
       // this a stopped turn reached the user as "the turn did not complete
@@ -2203,6 +2265,7 @@ export function apply(ctx, config) {
       // work nobody asked to stop.
       clearTimeout(turnTimeout)
       if (progressTimer !== null) clearTimeout(progressTimer)
+      if (sessionKey !== null) cancelPendingApproval(sessionKey, turnState)
       if (turnStartedAt.get(turnKey) === startedAt) turnStartedAt.delete(turnKey)
       // The registration itself is released by runTurn, and only if it is still this turn's.
       // Release the agent after every turn. The log is persisted, so the next
@@ -2507,7 +2570,9 @@ export function apply(ctx, config) {
     wokenTurns.add(sessionId)
     writeHealth()
     try {
-      await Promise.race([kept.handle.agent.whenIdle(), new Promise<void>((resolve) => { limit = setTimeout(resolve, cfg.runTimeoutMs) })])
+      const idle = kept.handle.agent.whenIdle()
+      void idle.catch(() => {})
+      await Promise.race([idle, new Promise<void>((resolve) => { limit = setTimeout(resolve, cfg.runTimeoutMs) })])
     } catch { /* released all the same */ } finally {
       clearTimeout(limit)
       wokenTurns.delete(sessionId)
@@ -2854,6 +2919,9 @@ export function apply(ctx, config) {
     // Per-platform health updates roll into both health.platforms[name] and the top-level fields.
     onHealth: (patch: Record<string, unknown>, platformName?: string) => {
       const { ifLastError, ...rest } = patch
+      const wasConnected = platformName !== undefined
+        ? health.platforms[platformName]?.connected === true
+        : health.connected === true
       if (platformName !== undefined) {
         const slot = health.platforms[platformName] ??= { connected: false, connectedAt: null, disconnectedAt: null, lastError: null }
         const pRest = { ...rest }
@@ -2872,6 +2940,15 @@ export function apply(ctx, config) {
         if (activeErr !== null || 'lastError' in rest) health.lastError = activeErr
       }
       writeHealth()
+      const nowConnected = platformName !== undefined
+        ? health.platforms[platformName]?.connected === true
+        : health.connected === true
+      const hasPendingLost = Object.keys(state.restartLost ?? {}).length > 0 || Object.keys(state.restartLostJobs ?? {}).length > 0
+      if (!wasConnected && nowConnected && hasPendingLost && !stopped) {
+        queueMicrotask(() => {
+          if (!stopped) void recoverInflight().catch((e) => log(`inflight recovery on reconnect failed: ${String((e as Error)?.message ?? e)}`))
+        })
+      }
     },
   }
   const hostFor = (platform: string) => ({
@@ -3421,16 +3498,6 @@ export function apply(ctx, config) {
             return historyText
           }
           r = await withTimeout(runTurn(prompt, existing, { channel, threadTs, user: message.user, ...(quiet ? { quiet: true } : {}) }, historyText, attachmentText, key, attachmentImages, onGone), backstopMs)
-          // Advance the thread pointer only after the turn succeeded, so a failed
-          // turn does not swallow messages it never delivered.
-          if (historyLastTs !== null && r.reason?.kind === 'completed') {
-            state.history = { ...(state.history ?? {}), [key]: historyLastTs }
-            saveState()
-          }
-          if (latestWatchAlertTs !== null && r.reason?.kind === 'completed') {
-            state.watchAlertSeen = { ...(state.watchAlertSeen ?? {}), [key]: latestWatchAlertTs }
-            saveState()
-          }
         } finally {
           // The turn owns its own timers; a timeout or a stop cancels it. Typing ends here, before the
           // reply is posted: a tick landing after the reply would show "typing…" under the answer.
@@ -3438,7 +3505,21 @@ export function apply(ctx, config) {
           ticking.stop()
           ran = ticking.ran()
         }
-        if (r.sessionId && r.sessionId !== state.sessions[key]) { state.sessions[key] = r.sessionId; saveState() }
+        if (r.sessionId && r.sessionId !== state.sessions[key]) { state.sessions[key] = r.sessionId; saveStateNow() }
+        // Advance the thread & watch-alert pointers only after the turn succeeds AND its answer is delivered
+        // (or intentionally silent/quiet/reacted), so a failed delivery does not swallow unread context.
+        const advancePointers = () => {
+          let changed = false
+          if (historyLastTs !== null && r.reason?.kind === 'completed') {
+            state.history = { ...(state.history ?? {}), [key]: historyLastTs }
+            changed = true
+          }
+          if (latestWatchAlertTs !== null && r.reason?.kind === 'completed') {
+            state.watchAlertSeen = { ...(state.watchAlertSeen ?? {}), [key]: latestWatchAlertTs }
+            changed = true
+          }
+          if (changed) saveStateNow()
+        }
         // What the answer is, planned once before anything is said with it (classifyAnswer + sessionLost prefix + branch).
         const part = via(replyTarget)
         const plan = planTurnDelivery({
@@ -3467,6 +3548,7 @@ export function apply(ctx, config) {
         // message that asked gets the salute — a message that did not mention it too, as its only mark.
         if (plan.kind === 'quiet') {
           state.muted = { ...(state.muted ?? {}), [key]: Date.now() }
+          advancePointers()
           saveStateNow()
           log(`quiet: the model asked to stay out of ${key} — muted${r.sessionLost === true ? '; its session was lost, not said' : ''}`)
           // What was streamed of it comes down; so does a working message.
@@ -3478,7 +3560,8 @@ export function apply(ctx, config) {
           // down. A turn that did not mention it may answer so too, as a person would to a message they saw.
           await withdrawAnswer()
           via(replyTarget).react(replyTarget, ts, plan.reaction)
-          if (quiet) { state.touched[key] = Date.now(); saveState() }
+          if (quiet) { state.touched[key] = Date.now(); saveStateNow() }
+          advancePointers()
           health.answered++
           writeHealth()
           log(`answered channel=${channel} with the reaction ${plan.reaction} ${Date.now() - started}ms`)
@@ -3490,17 +3573,19 @@ export function apply(ctx, config) {
         } else if (plan.kind === 'silent') {
           // A message that did not mention it gets an answer or nothing: not "[no reply]", and not a failure, a timeout
           // or an empty answer, in a thread where nobody asked it. A stop said to it with a mention is reported.
+          advancePointers()
           log(`kept quiet channel=${channel} ${plan.reasonLabel} ${Date.now() - started}ms`)
           if (placeholderTs !== null) await takeDown(replyTarget, placeholderTs)
         } else if (plan.kind === 'text') {
           // A reply of its own keeps it listening in the thread.
-          if (quiet) { state.touched[key] = Date.now(); saveState() }
+          if (quiet) { state.touched[key] = Date.now(); saveStateNow() }
           health.answered++
           writeHealth()
           log(`answered channel=${channel} len=${plan.text.length} ${Date.now() - started}ms`)
           // The check once the answer is out: a refused post is a cross. Only an answer that went out is a typical
           // turn, timed without the waits for an approval.
           const out = await replyInPlaceOf(replyTarget, plan.text, placeholderTs, true, ts)
+          if (out) advancePointers()
           // Only with an answer that went out: a refused one ends with a cross, and a 👍 beside it would say otherwise.
           if (out && plan.reaction !== null) via(replyTarget).react(replyTarget, ts, plan.reaction)
           if (out && !quiet) typical.record(ran)
@@ -3534,18 +3619,19 @@ export function apply(ctx, config) {
         }
       } catch (e) {
         log('turn failed', String(e?.stack ?? e))
-        // The backstop gave up on a turn that is still running: stop it, or a stop request would find
-        // it registered, stay silent, and wait for a report nobody will make. One turn per conversation
-        // at a time, so what is registered under this key now is this job's turn; if runTurn threw
-        // instead, it has already let go and this finds nothing.
+        // The backstop gave up on a turn that is still running: stop it and detach its registration,
+        // or a later stop request would hit a zombie entry and health.activeTurns would stay stuck at 1.
         cancelRunning(key, 'timed out')
+        detachTurn(key)
         stopWorking()
         ended('failed')
         leaveWaiting(key, ticket)   // a ticket left behind would be "withdrawn" by a later stop
         if (!quiet) await progress.settle(key)
         const leftover = quiet ? null : progress.take(key)?.ts ?? null
-        if (!quiet) await replyInPlaceOf(replyTarget, say.runFailed(withoutHome(String(e?.message ?? e)).slice(0, 300)), leftover)
-        else log(`kept quiet channel=${channel} failed`)
+        if (!quiet) {
+          await replyInPlaceOf(replyTarget, say.runFailed(withoutHome(String(e?.message ?? e)).slice(0, 300)), leftover)
+            .catch((err) => log(`error notice failed in ${key}: ${String((err as Error)?.message ?? err)}`))
+        } else log(`kept quiet channel=${channel} failed`)
       } finally {
         restoreRequester?.()
         settleInflight(key)
@@ -4045,30 +4131,33 @@ export function apply(ctx, config) {
       return
     }
 
-    checkHarnessContract(ctx, log)
     const me = await transport.identity()
 
-    const cwd = await sessionCwd()
-    if (Number(cfg.memoryRetentionDays) > 0) {
-      const pruned = pruneExpiredNotes(cwd, Number(cfg.memoryRetentionDays), { userFile: cfg.userFile, factsFile: cfg.factsFile })
-      if (pruned.linesRemoved > 0) log(`memory retention: pruned ${pruned.linesRemoved} expired line(s) from ${pruned.filesTouched.join(', ')}`)
-    }
-    workingName = personaName(cwd) ?? me.name ?? ''
-    log(`starting — bot=@${me.name} team=${me.team ?? '-'} channels=${targetChannels.join(',')} mode=${cfg.replyMode}`)
-    log(`session cwd=${cwd}  state=${stateDir}  mapped sessions=${Object.keys(state.sessions).length}`)
-    if (cfg.injectInstructions) {
-      const probe = await contextPreamble()
-      resolvedCwd.value = cwd
-      const roots = await readRoots()
-      log(`read scope: ${cfg.readScope === true ? `enforcing under ${roots.join(', ')}` : 'disabled'} (tools: ${(cfg.readScopeTools ?? []).join(', ')})`)
-      log(`memory: auto-index=${cfg.autoIndex} indexer=${recallScriptPath()}`)
-      log(`session composition: preset=${cfg.agentPreset} permission=${cfg.permissionPreset} workspace=${cfg.attachWorkspace ? 'attach' : 'none'}`)
-        const present = [cfg.personaFile, 'AGENTS.md', cfg.userFile, cfg.factsFile]
-          .filter((f) => existsSync(join(cwd, f)))
-        log(`context injection: standing block ${probe.instructions} chars; instruction files present: ${present.join(', ') || 'NONE'}`)
-        if (present.length === 0) log('context injection: WARNING — no persona or instruction files in the agent home')
-    } else {
-      log('context injection: disabled')
+    if (!bootInitialized) {
+      bootInitialized = true
+      checkHarnessContract(ctx, log)
+      const cwd = await sessionCwd()
+      if (Number(cfg.memoryRetentionDays) > 0) {
+        const pruned = pruneExpiredNotes(cwd, Number(cfg.memoryRetentionDays), { userFile: cfg.userFile, factsFile: cfg.factsFile })
+        if (pruned.linesRemoved > 0) log(`memory retention: pruned ${pruned.linesRemoved} expired line(s) from ${pruned.filesTouched.join(', ')}`)
+      }
+      workingName = personaName(cwd) ?? me.name ?? ''
+      log(`starting — bot=@${me.name} team=${me.team ?? '-'} channels=${targetChannels.join(',')} mode=${cfg.replyMode}`)
+      log(`session cwd=${cwd}  state=${stateDir}  mapped sessions=${Object.keys(state.sessions).length}`)
+      if (cfg.injectInstructions) {
+        const probe = await contextPreamble()
+        resolvedCwd.value = cwd
+        const roots = await readRoots()
+        log(`read scope: ${cfg.readScope === true ? `enforcing under ${roots.join(', ')}` : 'disabled'} (tools: ${(cfg.readScopeTools ?? []).join(', ')})`)
+        log(`memory: auto-index=${cfg.autoIndex} indexer=${recallScriptPath()}`)
+        log(`session composition: preset=${cfg.agentPreset} permission=${cfg.permissionPreset} workspace=${cfg.attachWorkspace ? 'attach' : 'none'}`)
+          const present = [cfg.personaFile, 'AGENTS.md', cfg.userFile, cfg.factsFile]
+            .filter((f) => existsSync(join(cwd, f)))
+          log(`context injection: standing block ${probe.instructions} chars; instruction files present: ${present.join(', ') || 'NONE'}`)
+          if (present.length === 0) log('context injection: WARNING — no persona or instruction files in the agent home')
+      } else {
+        log('context injection: disabled')
+      }
     }
 
     const recover = () => recoverInflight().catch((e) => log(`inflight recovery failed: ${String((e as Error)?.message ?? e)}`))
@@ -4109,8 +4198,10 @@ export function apply(ctx, config) {
    */
   /** Set on unload, so in-flight retries stop instead of resurrecting the plugin. */
   let stopped = false
+  let bootInitialized = false
   let startFailures = 0
   let startBackoff = 1000
+  let startRetryTimer: ReturnType<typeof setTimeout> | null = null
   /** What the last failed start wrote to the health file, so a start that works can clear that and nothing else. */
   let startupError: string | null = null
 
@@ -4124,10 +4215,12 @@ export function apply(ctx, config) {
       // in the log, and `dsh gateway setup` read the other's "connected" as success.
       startupError = health.lastError = String(e?.message ?? e)
       writeHealth()
-      setTimeout(() => {
+      startRetryTimer = setTimeout(() => {
+        startRetryTimer = null
         startBackoff = Math.min(startBackoff * 2, 60000)
         if (!stopped) startWithRetry()
       }, startBackoff)
+      startRetryTimer.unref?.()
     }
   }
 
@@ -4149,14 +4242,21 @@ export function apply(ctx, config) {
     if (healthTimer === null) healthTimer = setInterval(writeHealth, cfg.heartbeatMs)
     return () => {
       stopped = true
-      // Registered on the root scope, so it does not go with this plugin by itself.
+      if (startRetryTimer !== null) { clearTimeout(startRetryTimer); startRetryTimer = null }
+      // Registered on the root scope, so they do not go with this plugin by themselves.
       if (typeof questionListener === 'function') { questionListener(); questionListener = null }
+      if (typeof approvalListener === 'function') { approvalListener(); approvalListener = null }
+      // Resolve pending approvals (clearing their timers) and cancel active turns; `stopped === true`
+      // ensures `settleInflight` preserves `state.inflight` so the next process notifies users.
+      for (const key of [...pendingApprovals.keys()]) cancelPendingApproval(key)
+      for (const key of [...runningTurns.keys()]) cancelRunning(key, 'shutdown')
+      for (const set of waiting.values()) for (const t of set) t.stopWorking()
       saveStateNow()                     // a debounced write must not be lost on unload
       stopCommandNetwork()
       // Its jobs go with it.
       if (jobsUnsubscribe !== null) { try { jobsUnsubscribe() } catch { /* already gone */ } jobsUnsubscribe = null }
       for (const sessionId of [...keptAgents.keys()]) void releaseKept(sessionId, true)
-      if (healthTimer !== null) clearInterval(healthTimer)
+      if (healthTimer !== null) { clearInterval(healthTimer); healthTimer = null }
       health.connected = false
       writeHealth()
       // The transport owns the socket and its timers now. Read whether one is open

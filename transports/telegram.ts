@@ -127,10 +127,36 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
   let botUsername: string | null = null
   let stopped = false
   let polling = false
+  let disconnected = false
+  const shutdownAbort = new AbortController()
+  const activeTypingStops = new Set<() => void>()
+  let backoffTimer: ReturnType<typeof setTimeout> | null = null
+  let backoffResolve: (() => void) | null = null
   /** The first update not yet taken. What getUpdates is sent stops before an album still being gathered. */
   let next = 0
   let onMessage: ((message: InboundMessage) => void) | null = null
   let onAction: ((action: ActionEvent) => void) | null = null
+
+  function reqSignal(timeoutMs: number): AbortSignal {
+    return AbortSignal.any([AbortSignal.timeout(timeoutMs), shutdownAbort.signal])
+  }
+
+  function sleepCancelable(ms: number): Promise<void> {
+    if (stopped) return Promise.resolve()
+    return new Promise((resolve) => {
+      backoffResolve = () => {
+        backoffTimer = null
+        backoffResolve = null
+        resolve()
+      }
+      backoffTimer = setTimeout(() => {
+        backoffTimer = null
+        backoffResolve = null
+        resolve()
+      }, ms)
+      backoffTimer.unref?.()
+    })
+  }
 
   /** Per-conversation ring of what we have seen, since the API offers no history. */
   const seenMessages = new Map<string, Array<{ ts: string; who: string; text: string }>>()
@@ -141,11 +167,12 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
     return token
   }
 
-  async function call<T = any>(method: string, body: Record<string, unknown> = {}): Promise<T> {
+  async function call<T = any>(method: string, body: Record<string, unknown> = {}, timeoutMs = 20_000): Promise<T> {
     const res = await doFetch(`${API_BASE}/bot${requireToken()}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal: reqSignal(timeoutMs),
     })
     const payload = await res.json() as { ok: boolean; result?: T; description?: string; error_code?: number }
     if (!payload.ok) throw new Error(`telegram ${method} failed: ${payload.description ?? res.status}`)
@@ -179,7 +206,7 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
   // `undefined !== null` true, so the transport reported itself ready and would have sent
   // the literal string "undefined" as a token. Found by the failure-injection sweep.
   function ready(): boolean { return typeof token === 'string' && token !== '' }
-  function hasSocket(): boolean { return polling }
+  function hasSocket(): boolean { return polling && !disconnected }
 
   /**
    * Telegram's "typing…" is a chat action that lasts five seconds or until the bot sends, so it is
@@ -189,17 +216,21 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
     const intervalMs = Number(cfg.typingIntervalMs) > 0 ? Number(cfg.typingIntervalMs) : 4000
     let timer: ReturnType<typeof setInterval> | null = null
     let failed = false
-    const stop = () => { if (timer !== null) { clearInterval(timer); timer = null } }
+    const stop = () => {
+      activeTypingStops.delete(stop)
+      if (timer !== null) { clearInterval(timer); timer = null }
+    }
     const send = () => {
-      if (failed) return
+      if (failed || stopped) return
       call('sendChatAction', { chat_id: target.channel, ...inTopic(target), action: 'typing' }).catch((e) => {
-        if (failed) return
+        if (failed || stopped) return
         failed = true
         stop()
         log(`telegram typing failed: ${String((e as Error)?.message ?? e)}`)
         onUnavailable?.()
       })
     }
+    activeTypingStops.add(stop)
     send()
     timer = setInterval(send, intervalMs)
     return stop
@@ -218,7 +249,9 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
       if (target.threadTs !== null) form.append('message_thread_id', target.threadTs)
       if (title) form.append('caption', title.slice(0, 1024))
       form.append('document', new Blob([data]), name)
-      const res = await doFetch(`${API_BASE}/bot${requireToken()}/sendDocument`, { method: 'POST', body: form })
+      const res = await doFetch(`${API_BASE}/bot${requireToken()}/sendDocument`, {
+        method: 'POST', body: form, signal: reqSignal(60_000),
+      })
       const payload = await res.json() as { ok: boolean; description?: string }
       if (payload.ok !== true) { log(`telegram upload failed: ${payload.description ?? res.status}`); return false }
       log(`uploaded ${name} (${data.length} bytes) to ${target.channel}`)
@@ -409,9 +442,11 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
       offset: Math.min(next, ...gathering),
       timeout: gathering.length > 0 ? 0 : 30,
       allowed_updates: ['message', 'callback_query'],
-    })
+    }, 45_000)
+    if (stopped) return 0
     let taken = 0
     for (const update of updates) {
+      if (stopped) break
       if (update.update_id < next) continue
       next = update.update_id + 1
       taken++
@@ -429,25 +464,51 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
       take(update.update_id, update.message)
     }
     // Only what was sent again: a pause, so the album's wait is not a loop of requests.
-    if (gathering.length > 0 && taken === 0) await new Promise((resolve) => setTimeout(resolve, 250))
+    if (!stopped && gathering.length > 0 && taken === 0) await sleepCancelable(250)
     return updates.length
   }
 
   async function pollLoop(): Promise<void> {
     let reported: string | null = null
+    let consecutiveFailures = 0
     while (!stopped) {
+      const startedAt = Date.now()
       try {
-        await pollOnce()
+        const count = await pollOnce()
+        if (stopped) return
         backoff = 2000
         // The error it reported is over: left in the health file, it read as a platform still failing. Only
         // that error — the platforms share the field, and another's may have been written since.
-        if (reported !== null) { onHealth({ lastError: null, ifLastError: reported }); reported = null }
+        if (disconnected || reported !== null) {
+          const prevErr = reported
+          disconnected = false
+          consecutiveFailures = 0
+          reported = null
+          onHealth({
+            connected: true,
+            connectedAt: Date.now(),
+            disconnectedAt: null,
+            consecutiveFailures: 0,
+            lastError: null,
+            ...(prevErr !== null ? { ifLastError: prevErr } : {}),
+          })
+        }
+        // Guard against an immediate empty response (broken proxy/mock) spinning in a tight microtask loop.
+        if (count === 0 && Date.now() - startedAt < 50) await sleepCancelable(50)
       } catch (e) {
         if (stopped) return
+        consecutiveFailures++
         reported = String((e as Error)?.message ?? e)
-        onHealth({ lastError: reported })
-        log(`telegram poll failed: ${String((e as Error)?.message ?? e)} — retrying in ${backoff}ms`)
-        await new Promise((resolve) => setTimeout(resolve, backoff))
+        const wasDisconnected = disconnected
+        disconnected = true
+        onHealth({
+          connected: false,
+          consecutiveFailures,
+          lastError: reported,
+          ...(wasDisconnected ? {} : { disconnectedAt: Date.now() }),
+        })
+        log(`telegram poll failed: ${reported} — retrying in ${backoff}ms`)
+        await sleepCancelable(backoff)
         backoff = Math.min(backoff * 2, 60000)
       }
     }
@@ -472,7 +533,7 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
   async function downloadFile(fileId: string): Promise<Buffer> {
     const file = await call<{ file_path?: string }>('getFile', { file_id: fileId })
     if (!file.file_path) throw new Error('getFile returned no path')
-    const res = await doFetch(`${API_BASE}/file/bot${requireToken()}/${file.file_path}`)
+    const res = await doFetch(`${API_BASE}/file/bot${requireToken()}/${file.file_path}`, { signal: reqSignal(60_000) })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     return Buffer.from(await res.arrayBuffer())
   }
@@ -583,6 +644,12 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
       const was = polling
       stopped = true
       polling = false
+      disconnected = false
+      shutdownAbort.abort()
+      if (backoffTimer !== null) { clearTimeout(backoffTimer); backoffTimer = null }
+      backoffResolve?.()
+      for (const stop of [...activeTypingStops]) stop()
+      activeTypingStops.clear()
       // An album still being gathered, and what waits behind it, are left unconfirmed, for the next process to take.
       for (const entry of [...waiting.values()].flat()) if (entry.timer !== null) clearTimeout(entry.timer)
       waiting.clear()

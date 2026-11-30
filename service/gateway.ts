@@ -244,9 +244,14 @@ async function reportConnection(io: GatewayIO, p: Paths, since: number, messenge
 
 async function restartGateway(io: GatewayIO, p: Paths, messengers: number, drainSeconds = 0): Promise<number> {
   if (drainSeconds > 0) {
+    const ctl = serviceController(io)
     const drainDeadline = io.now() + drainSeconds * 1000
     let current = readHealth(p)
-    const active = () => Number(current?.activeTurns ?? 0)
+    const alive = () => {
+      const st = ctl.inspect('gateway')
+      return st.pid !== null && (current?.pid === undefined || current.pid === st.pid)
+    }
+    const active = () => (alive() ? Number(current?.activeTurns ?? 0) : 0)
     if (active() > 0) {
       io.out(`draining ${active()} active turn(s) before restart (up to ${drainSeconds}s)…`)
       while (active() > 0 && io.now() < drainDeadline) {
@@ -254,7 +259,8 @@ async function restartGateway(io: GatewayIO, p: Paths, messengers: number, drain
         current = readHealth(p)
       }
       if (active() > 0) io.out(`drain window elapsed with ${active()} turn(s) still running — restarting now`)
-      else io.out('all active turns finished — restarting now')
+      else if (alive()) io.out('all active turns finished — restarting now')
+      else io.out('gateway process already exited — restarting now')
     }
   }
   io.out('restarting the gateway (a turn running now is cut off, and its conversation is told so)')
