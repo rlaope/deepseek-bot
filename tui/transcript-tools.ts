@@ -42,10 +42,11 @@ export function loadLocalImageAttachment(rawPath: string, baseDir: string): { ok
   }
 }
 
-export function extractLastCodeBlock(markdown: string): { lang: string; code: string } | null {
+/** Extract all non-empty fenced code blocks (` ``` ` or `~~~`, including an unclosed trailing fence). */
+export function extractCodeBlocks(markdown: string): Array<{ lang: string; code: string }> {
   const lines = markdown.replace(/\r\n?/g, '\n').split('\n')
   let openFence: { ch: '`' | '~'; len: number; lang: string; body: string[] } | null = null
-  let last: { lang: string; code: string } | null = null
+  const blocks: Array<{ lang: string; code: string }> = []
   for (const line of lines) {
     if (openFence === null) {
       const m = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line)
@@ -61,7 +62,7 @@ export function extractLastCodeBlock(markdown: string): { lang: string; code: st
     const close = new RegExp(`^ {0,3}${openFence.ch}{${openFence.len},}[ \\t]*$`).test(line)
     if (close) {
       const code = openFence.body.join('\n')
-      if (code.trim() !== '') last = { lang: openFence.lang, code }
+      if (code.trim() !== '') blocks.push({ lang: openFence.lang, code })
       openFence = null
     } else {
       openFence.body.push(line)
@@ -70,9 +71,43 @@ export function extractLastCodeBlock(markdown: string): { lang: string; code: st
   // Support an unclosed trailing fence (e.g. truncated or mid-stream answer).
   if (openFence !== null) {
     const code = openFence.body.join('\n')
-    if (code.trim() !== '') last = { lang: openFence.lang, code }
+    if (code.trim() !== '') blocks.push({ lang: openFence.lang, code })
   }
-  return last
+  return blocks
+}
+
+export function extractLastCodeBlock(markdown: string): { lang: string; code: string } | null {
+  const blocks = extractCodeBlocks(markdown)
+  return blocks.length > 0 ? blocks[blocks.length - 1] : null
+}
+
+/**
+ * Split a `$VISUAL` / `$EDITOR` command string into executable + arguments while preserving
+ * single- and double-quoted segments (e.g. `"'/Applications/Visual Studio Code.app/.../code' --wait"`).
+ */
+export function parseEditorCommand(raw: string): string[] {
+  const out: string[] = []
+  let cur = ''
+  let quote: "'" | '"' | null = null
+  let inToken = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (quote !== null) {
+      if (ch === quote) quote = null
+      else if (quote === '"' && ch === '\\' && i + 1 < raw.length && (raw[i + 1] === '"' || raw[i + 1] === '\\')) cur += raw[++i]
+      else cur += ch
+      continue
+    }
+    if (ch === "'" || ch === '"') { quote = ch; inToken = true; continue }
+    if (/\s/.test(ch)) {
+      if (inToken) { out.push(cur); cur = ''; inToken = false }
+      continue
+    }
+    cur += ch
+    inToken = true
+  }
+  if (inToken) out.push(cur)
+  return out
 }
 
 export function exportTranscriptMarkdown(text: string, workspace: string, conversation: string, targetArg: string): { ok: true; path: string; lines: number } | { ok: false; error: string } {

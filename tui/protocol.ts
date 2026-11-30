@@ -38,6 +38,7 @@ export type ClientFrame =
   | { type: 'withdraw'; ids: string[] }
   | { type: 'usage' }
   | { type: 'sessions' }
+  | { type: 'rename'; title: string }
   | { type: 'history' }
   | { type: 'memory'; action?: 'compact' }
   | { type: 'remember'; fact: string }

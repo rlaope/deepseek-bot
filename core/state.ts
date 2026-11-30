@@ -58,6 +58,8 @@ export interface AdapterState {
   platformOf?: Record<string, string>
   /** Timestamp of the newest watch alert folded into each conversation's history delta. */
   watchAlertSeen?: Record<string, number>
+  /** User-assigned conversation titles (`/rename`), keyed by conversation key. */
+  titles?: Record<string, string>
   usage: ReturnType<typeof emptyUsageStore>
   inflight?: Record<string, any>
   restartLost?: Record<string, any>
@@ -80,6 +82,7 @@ export function emptyState(): AdapterState {
     muted: {},
     platformOf: {},
     watchAlertSeen: {},
+    titles: {},
     usage: emptyUsageStore(),
   }
 }
@@ -101,6 +104,7 @@ export function loadStateFile(statePath: string, log?: (...parts: unknown[]) => 
       muted: raw.muted ?? {},
       platformOf: raw.platformOf ?? {},
       watchAlertSeen: raw.watchAlertSeen ?? {},
+      titles: raw.titles ?? {},
       usage: raw.usage ?? emptyUsageStore(),
       inflight: {},
       restartLost: { ...(raw.restartLost ?? {}), ...(raw.inflight ?? {}) },
@@ -127,7 +131,7 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
   const conversations = (state.usage?.conversations ?? {}) as Record<string, { lastAt?: number; lastSessionId?: string }>
   let dropped = 0
   const droppedChannels = new Set<string>()
-  for (const key of new Set([...Object.keys(state.sessions), ...Object.keys(state.touched ?? {}), ...Object.keys(state.muted ?? {})])) {
+  for (const key of new Set([...Object.keys(state.sessions), ...Object.keys(state.touched ?? {}), ...Object.keys(state.muted ?? {}), ...Object.keys(state.titles ?? {})])) {
     const touchedAt = Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? state.muted?.[key] ?? NaN)
     if (!Number.isFinite(touchedAt) || touchedAt >= retentionCutoff) continue
     delete state.sessions[key]
@@ -140,6 +144,7 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
     if (state.muted) delete state.muted[key]
     if (state.touched) delete state.touched[key]
     if (state.watchAlertSeen) delete state.watchAlertSeen[key]
+    if (state.titles) delete state.titles[key]
     delete conversations[key]
     droppedChannels.add(key.split(':')[0])
     dropped++

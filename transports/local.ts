@@ -84,6 +84,8 @@ interface LocalHost {
   validTenant?: (name: string) => boolean
   /** A conversation's last messages, for a terminal that resumes it. */
   conversationHistory?: (channel: string, conversation: string) => Promise<Array<{ role: 'user' | 'assistant'; text: string }>>
+  /** TUI `/rename <title>`: assign a human-readable title to a conversation. */
+  renameConversation?: (key: string, title: string) => string | Promise<string>
   /** TUI `/memory`: formatted summary of persona & memory file budgets. */
   inspectMemory?: (key: string, action?: 'compact') => Promise<string>
   /** TUI `/remember <fact>`: pin a dated fact line into `MEMORY.md`. */
@@ -459,6 +461,18 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
       case 'sessions': {
         const items = await (host.listConversations?.(LOCAL_CHANNEL) ?? Promise.resolve([])).catch(() => [])
         send(client, { type: 'sessions', items })
+        return
+      }
+      case 'rename': {
+        if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
+        if (typeof frame.title !== 'string' || frame.title.trim() === '') return refuse(client, 'bad-frame', 'rename needs a non-empty title')
+        const key = `${LOCAL_CHANNEL}:${client.conversation}`
+        let failed = false
+        const body = await Promise.resolve(host.renameConversation?.(key, frame.title.trim()) ?? 'could not rename: rename unavailable').catch((e) => {
+          failed = true
+          return `could not rename: ${String((e as Error)?.message ?? e)}`
+        })
+        send(client, { type: 'info', title: 'rename', body, kind: failed || body.startsWith('could not rename:') ? 'error' : 'ok' })
         return
       }
       case 'history': {

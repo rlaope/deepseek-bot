@@ -26,8 +26,8 @@ const en = {
   usage: `dsh — talk to deepseek-bot in the terminal
 
   dsh [--name <gateway>] [--socket <path>] [--tenant <name>] [--resume <conversation>]
-  dsh gateway <command>  connect a messenger, run the service: setup, remove, start, stop, restart,
-                         status, manifest (dsh gateway setup --help)
+  dsh gateway <command>  connect a messenger, run/diagnose the service: setup, remove, start, stop,
+                         restart, status, doctor, logs, manifest (dsh gateway setup --help)
   dsh update             update this install: the latest of its branch, built, the bot restarted
   dsh <anything else>   handed to the DeepSeek Harness CLI (DSH_BIN, by default the dsh in the app)
 
@@ -42,8 +42,10 @@ const en = {
     new: { hint: 'a new conversation (same workspace)' },
     sessions: { hint: 'the terminal conversations, with their tenant' },
     resume: { usage: '<n|id>', hint: 'continue a conversation from the list' },
+    rename: { usage: '<title>', hint: 'give this conversation a memorable title' },
     tenant: { usage: '[name]', hint: "a new conversation in that tenant's workspace (no name: the configured default, else home)" },
     interview: { usage: '<topic>', hint: 'deep interview: one question at a time until it is clear, then a spec' },
+    prompts: { hint: 'pick or list custom workspace prompts (prompts/*.md, run as /p:<name>)' },
     memory: { usage: '[compact]', hint: 'inspect memory budgets, hygiene, and recall stats (or /memory compact)' },
     remember: { usage: '<fact>', hint: 'pin a dated fact directly into MEMORY.md' },
     recall: { usage: '<query>', hint: 'search both notes and past sessions in this workspace' },
@@ -52,9 +54,11 @@ const en = {
     status: { hint: 'show gateway health, connected platforms, and active turns' },
     export: { usage: '[file]', hint: 'export the current transcript to a Markdown file' },
     attach: { usage: '<image> [msg]', hint: 'send a local image (png/jpg/webp/gif) with an optional message' },
+    edit: { hint: 'compose or edit the current prompt in $EDITOR (ctrl+g)' },
     theme: { usage: '[name]', hint: 'switch color theme (deepseek, midnight, emerald, amber, light)' },
     compact: { hint: 'toggle compact density layout (hides welcome banner and extra spacers)' },
-    copy: { usage: '[code]', hint: 'copy the last assistant answer (or /copy code for last code block)' },
+    bell: { usage: '[on|off]', hint: 'toggle terminal bell on long turn completion or approval prompt' },
+    copy: { usage: '[code [n]]', hint: 'copy the last answer, or /copy code [n] for a fenced code block' },
     usage: { hint: 'tokens used so far' },
     clear: { hint: 'clear the screen (the conversation stays)' },
     help: { hint: 'this help' },
@@ -101,7 +105,19 @@ const en = {
   nothingToCopy: 'no assistant answer in this conversation yet',
   copiedAnswer: (n: number, osc52: boolean) => `copied last answer · ${n} chars${osc52 ? ' (OSC 52)' : ''}`,
   noCodeToCopy: 'no fenced code block in the last assistant answer',
+  copyCodeUsage: '/copy code [n] — n must be a positive block number (e.g. /copy code 1)',
+  codeBlockNotFound: (n: number, total: number) => `code block #${n} not found (last answer has ${total})`,
   copiedCode: (lang: string, lines: number, osc52: boolean) => `copied ${lines} line${lines === 1 ? '' : 's'}${lang !== '' ? ` (${lang})` : ''}${osc52 ? ' (OSC 52)' : ''}`,
+  bellToggled: (on: boolean) => `terminal bell ${on ? 'on' : 'off'}`,
+  bellUsage: '/bell [on|off] — toggle or explicitly enable/disable terminal bell alerts',
+  noExternalEditor: 'external editor unavailable in this environment',
+  editorFailed: (reason: string) => `external editor failed: ${reason}`,
+  renameUsage: '/rename <title> — give this conversation a title (1–80 chars)',
+  pickPrompt: 'custom prompts · type to filter, ↵ run or prefill',
+  noCustomPrompts: 'no custom prompts found — add Markdown templates in prompts/*.md or .dsh/prompts/*.md and run them as /p:<name>',
+  unknownCustomPrompt: (name: string) => `unknown custom prompt /p:${name} — run /prompts to list available templates`,
+  attachedGitDiff: (staged: boolean, lines: number, truncated: boolean) => `attached ${staged ? 'staged ' : ''}git diff (${lines} lines${truncated ? ', truncated' : ''})`,
+  noGitDiff: (staged: boolean) => `no ${staged ? 'staged ' : ''}git diff found in workspace`,
   undone: 'undone',
   redone: 'redone',
   turnJump: (index: number, total: number) => `turn ${index}/${total}`,

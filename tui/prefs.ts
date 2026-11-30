@@ -13,6 +13,7 @@ import { isThemeName, type ThemeName } from './render/style.js'
 export interface TuiPrefs {
   theme?: ThemeName
   compact?: boolean
+  bell?: boolean
 }
 
 export function prefsFile(env: Record<string, string | undefined> = process.env): string {
@@ -28,6 +29,7 @@ export function loadTuiPrefs(file: string, env: Record<string, string | undefine
       const raw = JSON.parse(readFileSync(file, 'utf8'))
       if (typeof raw?.theme === 'string' && isThemeName(raw.theme)) out.theme = raw.theme
       if (typeof raw?.compact === 'boolean') out.compact = raw.compact
+      if (typeof raw?.bell === 'boolean') out.bell = raw.bell
     } catch { /* unreadable prefs file starts from defaults */ }
   }
   const envTheme = (env.DEEPBOT_TUI_THEME ?? '').trim().toLowerCase()
