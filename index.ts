@@ -69,7 +69,10 @@ import { createFallbackTracker, isFallbackableFailure, parseFallbackModels, rout
 import { PAIRING_TTL_MS, pairingFile, rejectPairing, requestPairing } from './core/pairing.js'
 import { createInboundDebouncer } from './core/debounce.js'
 import { formatChatHelp, isValidThinkLevel, parseChatCommand } from './core/commands.js'
-import { buildSkillPrompt, createSkillScaffold, discoverSkills, findSkill, formatSkillsList } from './core/skills.js'
+import {
+  buildSkillPrompt, buildSuggestedSkillBlock, createSkillScaffold, discoverSkills,
+  filterSkills, findSkill, formatSkillsList, matchSkillForMessage, skillActionButtons, skillsIndex,
+} from './core/skills.js'
 import { buildHeartbeatPrompt, isWithinActiveHours, parseActiveHours, readHeartbeatChecklist } from './core/heartbeat.js'
 import { startWebhookServer, type WebhookServerHandle } from './core/webhook.js'
 import {
@@ -218,6 +221,8 @@ const DEFAULTS = {
   dailyNotes: true,
   /** Character cap for recent daily notes injected into the dynamic prompt. */
   maxDailyNoteChars: 2500,
+  /** Automatically match natural-language requests against installed skill triggers and inject soft guidance. */
+  autoSkills: true,
   /** Automatically reset a conversation's session after this many idle hours (0 = disabled). */
   sessionIdleResetHours: 0,
   /** Automatically reset a conversation's session after crossing this local hour 0..23 (-1 = disabled). */
@@ -518,6 +523,9 @@ export function apply(ctx, config) {
   }
   if (typeof cfg.dailyNotes !== 'boolean') {
     problems.push(`dailyNotes: must be true or false (got: ${String(cfg.dailyNotes)})`)
+  }
+  if (typeof cfg.autoSkills !== 'boolean') {
+    problems.push(`autoSkills: must be true or false (got: ${String(cfg.autoSkills)})`)
   }
   if (!Number.isInteger(cfg.maxDailyNoteChars) || cfg.maxDailyNoteChars < 0 || cfg.maxDailyNoteChars > 50_000) {
     problems.push(`maxDailyNoteChars: must be a whole number from 0 to 50000 (got: ${String(cfg.maxDailyNoteChars)})`)
@@ -1184,6 +1192,9 @@ export function apply(ctx, config) {
     ].join('\n'))
     const notes = memoryIndex(home)
     if (notes !== '') standing.push(defuse(notes))
+    const includeGlobalSkills = sessionKey === null ? cfg.tenantIsolation !== true : tenantOf(sessionKey) === null
+    const skillsIdx = skillsIndex(home, { includeGlobal: false })
+    if (skillsIdx !== '') standing.push(defuse(skillsIdx))
     // Note hygiene. The advice is stable until the file changes and the standing block is
     // digest-gated, so a request to tidy up is sent once and then cached.
     // Reuse the standing read of MEMORY.md when it was not absent or truncated, avoiding a duplicate disk read.
@@ -1227,6 +1238,33 @@ export function apply(ctx, config) {
           log(`injection-like content in recent daily notes: ${guardedDaily.findings.map((f) => f.kind).join(', ')}`)
         }
         parts.push(defuse(guardedDaily.text))
+      }
+    }
+    // Dynamic natural-language skill matching (never standing, so prompt cache is preserved):
+    // lets users ask naturally ("오늘 브리핑 해줘", "회의록 정리해줘") without memorizing `/s:<name>`.
+    // Never fires on heartbeats, external webhooks, quiet turns, or wordless file-only prompts.
+    const isSyntheticSystemTurn = typeof sessionKey === 'string' && (sessionKey.startsWith('__heartbeat__:') || sessionKey.startsWith('__webhook__:'))
+    if (
+      cfg.autoSkills === true
+      && !isSyntheticSystemTurn
+      && typeof prompt === 'string'
+      && prompt !== ''
+      && !prompt.startsWith('[active skill:')
+      && !prompt.startsWith('(sent ')
+      && origin?.quiet !== true
+    ) {
+      const availSkills = discoverSkills(home, { includeGlobal: includeGlobalSkills })
+      const matchedSkill = matchSkillForMessage(prompt, availSkills)
+      if (matchedSkill !== null) {
+        const suggested = buildSuggestedSkillBlock(matchedSkill, 3500)
+        if (suggested !== null) {
+          const guardedSkill = guardFetchedText(suggested, `suggested skill ${matchedSkill.slug}`)
+          if (guardedSkill.findings.length > 0) {
+            log(`injection-like content in suggested skill ${matchedSkill.slug}: ${guardedSkill.findings.map((f) => f.kind).join(', ')}`)
+          }
+          parts.push(defuse(guardedSkill.text))
+          log(`skill auto-matched: ${matchedSkill.slug} (${matchedSkill.source})`)
+        }
       }
     }
     // Dynamic, never standing: the standing block is digest-gated for prompt-cache safety, so
@@ -1591,7 +1629,7 @@ export function apply(ctx, config) {
   }
   /** A message's mark has ended: a restart has nothing more to end on it. */
   function unmarkInflight(key: string, ts: string): void {
-    if (stopped) return
+    if (stopped || ts === '') return
     const held = state.inflight?.[key]
     if (held?.marked === undefined) return
     held.marked = held.marked.filter((m: string) => m !== ts)
@@ -1744,7 +1782,7 @@ export function apply(ctx, config) {
     const part = via(target)
     // `answer` marks the turn's own reply, so a platform that streamed it can put this in its place; `replyTo` is the
     // message it answers, for a platform that attaches the reply to it.
-    const marked = answer ? { answer: true, ...(replyTo !== undefined ? { replyTo } : {}) } : {}
+    const marked = answer ? { answer: true, ...(replyTo !== undefined && replyTo !== '' ? { replyTo } : {}) } : {}
     if (placeholderTs === null || typeof part.remove !== 'function') {
       return (await transport.post(target, text, { replace: placeholderTs, ...marked })) !== null
     }
@@ -1912,8 +1950,79 @@ export function apply(ctx, config) {
     return true
   }
 
+  const recentSkillClicks = new Map<string, number>()
+  const skillButtonKeys = new Set<string>()
+  const SKILL_CLICK_DEBOUNCE_MS = 1500
+  const MAX_SKILL_CLICK_ENTRIES = 200
+
+  function recordSkillButtonKey(key: string): void {
+    if (skillButtonKeys.has(key)) return
+    if (skillButtonKeys.size >= MAX_SKILL_CLICK_ENTRIES) {
+      const oldest = skillButtonKeys.values().next().value
+      if (oldest !== undefined) skillButtonKeys.delete(oldest)
+    }
+    skillButtonKeys.add(key)
+  }
+
   async function handleAction(action: { id: string; target: { channel: string; threadTs: string | null }; user: string }) {
     if (!mayTalk(action.user, action.target.channel)) { log(`button ignored: ${action.user} is not in allowedUsers`); return }
+    // One-click skill launcher button (`skill:<slug>`) posted alongside `/skills`.
+    const skillMatch = /^skill:([a-z0-9][a-z0-9_-]{0,47})$/.exec(action.id)
+    if (skillMatch !== null) {
+      if (action.target.channel === LOCAL_CHANNEL) { log(`skill button ignored on local channel`); return }
+      const slug = skillMatch[1]
+      const key = action.target.threadTs === null ? action.target.channel : `${action.target.channel}:${action.target.threadTs}`
+      const parent = state.parentOf?.[key]
+      const knownConv = state.sessions[key] !== undefined || runningTurns.has(key) || parent !== undefined || skillButtonKeys.has(key)
+      if (!knownConv && !isChannelAllowed(action.target.channel, parent, allChannels, targetChannels)) {
+        log(`skill button ignored: channel ${action.target.channel} is not in targetChannels`)
+        return
+      }
+      // Under tenantIsolation, fail closed when a button comes from an unmapped/unvisited channel
+      // (e.g. a Discord thread with unknown parent under targetChannels: ['*']) so it never binds to host home.
+      const tenantMap = cfg.tenantChannels ?? {}
+      const mappedTenantChannel = typeof tenantMap[action.target.channel] === 'string'
+        || (parent !== undefined && typeof tenantMap[parent] === 'string')
+      if (cfg.tenantIsolation === true && !knownConv && state.tenantOf?.[key] === undefined && !mappedTenantChannel && (allChannels || !targetChannels.includes(action.target.channel))) {
+        log(`skill button ignored: tenant workspace for ${action.target.channel} is unknown`)
+        return
+      }
+      const clickKey = `${key}\0${slug}`
+      const now = Date.now()
+      const lastClick = recentSkillClicks.get(clickKey) ?? 0
+      if (now - lastClick < SKILL_CLICK_DEBOUNCE_MS) {
+        log(`skill button debounced: ${slug} in ${key}`)
+        return
+      }
+      if (recentSkillClicks.size >= MAX_SKILL_CLICK_ENTRIES) {
+        const oldest = recentSkillClicks.keys().next().value
+        if (oldest !== undefined) recentSkillClicks.delete(oldest)
+      }
+      recentSkillClicks.set(clickKey, now)
+      // For input-taking skills (e.g. meeting-notes, deep-research), prompt with usage rather than burning
+      // an empty LLM turn with no notes and no thread history.
+      bindTenant(key)
+      const home = await cwdFor(key)
+      const targetSkill = findSkill(home, slug, { includeGlobal: tenantOf(key) === null })
+      if (targetSkill !== null && targetSkill.inputHint !== undefined) {
+        log(`skill button input hint: /s:${slug} in ${key}`)
+        await transport.post(action.target, `To run \`/s:${targetSkill.slug}\`, send \`/s:${targetSkill.slug} <${targetSkill.inputHint}>\` (or attach a file/voice note).`)
+        return
+      }
+      log(`skill button pressed: /s:${slug} in ${key} by ${action.user}`)
+      await handleEvent({
+        eventId: `btn-skill-${randomUUID()}`,
+        target: action.target,
+        ts: '',
+        user: action.user,
+        text: `/s:${slug}`,
+        files: [],
+        addressed: true,
+        ...(parent !== undefined ? { parent } : {}),
+        raw: action,
+      })
+      return
+    }
     const match = /^approval:(allow|deny):([^#]+)(?:#([0-9a-f]{8}))?$/.exec(action.id)
     if (match === null) { log(`unhandled action id: ${action.id}`); return }
     const decision = match[1]
@@ -3803,6 +3912,7 @@ export function apply(ctx, config) {
   const typical = typicalTurns()
   /** Progress on the person's message, where the platform has reactions. Never a reason for a turn to fail. */
   function markOf(target: Target, ts: string, state: ProgressMark): void {
+    if (ts === '') return
     try { via(target).mark?.(target, ts, state) } catch (e) { log(`progress mark failed: ${String((e as Error)?.message ?? e)}`) }
   }
   /**
@@ -3813,7 +3923,7 @@ export function apply(ctx, config) {
     let last = Date.now()
     let ran = 0
     const count = () => { const now = Date.now(); if (!pendingApprovals.has(key)) ran += now - last; last = now; return ran }
-    if (typeof via(target).mark !== 'function') return { stop: () => {}, ran: count }
+    if (ts === '' || typeof via(target).mark !== 'function') return { stop: () => {}, ran: count }
     let shown = 0
     const timer = setInterval(() => {
       const tenths = tenthsOf(count(), typical.ms())
@@ -3851,6 +3961,7 @@ export function apply(ctx, config) {
 
   /** Advance a conversation's history pointer past `ts`, safely handling 64-bit numeric Discord snowflakes. */
   function advanceHistoryPast(key: string, ts: string): void {
+    if (ts === '') return
     const orderTs = (v: string): number | bigint => (/^\d+$/.test(v) ? BigInt(v) : Number(v))
     const nextPtr = pointerAfter(ts, state.history?.[key] ?? null, orderTs)
     if (nextPtr !== null) state.history = { ...(state.history ?? {}), [key]: nextPtr }
@@ -3940,8 +4051,12 @@ export function apply(ctx, config) {
     // With tenant isolation a thread is its channel's tenant (configuredTenant). Its parent is recorded, as only its
     // messages carry it (not for an empty message, whose entry nothing would prune); one the platform could not tell,
     // none recorded and the map not naming the thread, is not served: its turn would run in the default workspace.
+    // Record a thread's parent channel whenever provided (used by both tenant isolation and thread button actions).
+    if (message.parent !== undefined && state.parentOf?.[key] !== message.parent) {
+      state.parentOf = { ...(state.parentOf ?? {}), [key]: message.parent }
+      saveState()
+    }
     if (cfg.tenantIsolation === true) {
-      if (message.parent !== undefined && state.parentOf?.[key] !== message.parent) { state.parentOf = { ...(state.parentOf ?? {}), [key]: message.parent }; saveState() }
       if (message.parentUnknown === true && state.parentOf?.[key] === undefined && typeof (cfg.tenantChannels ?? {})[channel] !== 'string') {
         log(`ignored: channel ${channel} — its parent could not be told, so with tenant isolation neither could its workspace`)
         return
@@ -4018,7 +4133,13 @@ export function apply(ctx, config) {
             return
           }
           const skills = discoverSkills(home, { includeGlobal, fresh: true })
-          await transport.post({ channel, threadTs }, formatSkillsList(skills, { markdown: true, query: cmd.query }))
+          const matchedList = filterSkills(skills, cmd.query ?? '')
+          const listTarget = { channel, threadTs }
+          const buttons = via(listTarget).supportsButtons === true && matchedList.length > 0
+            ? skillActionButtons(matchedList, 5)
+            : undefined
+          if (buttons !== undefined) recordSkillButtonKey(key)
+          await transport.post(listTarget, formatSkillsList(skills, { markdown: true, query: cmd.query }), buttons !== undefined ? { buttons } : undefined)
           return
         }
         if (cmd.kind === 'skill') {
@@ -4388,7 +4509,7 @@ export function apply(ctx, config) {
     // so `pruneStateData` preserves pre-seeded per-conversation overrides (e.g. `state.models[key]`),
     // while leaving existing timestamps untouched until the turn actually runs (preserving idle reset).
     if (!quiet && state.touched[key] === undefined) state.touched[key] = Date.now()
-    recordInflight(key, { channel, threadTs }, quiet, ts)
+    recordInflight(key, { channel, threadTs }, quiet, ts === '' ? undefined : ts)
     // Taken: the person's message says so (none for one that did not mention it: nothing shows it was heard).
     if (!quiet) markOf({ channel, threadTs }, ts, { kind: 'seen' })
     // Before the queue, so a message waiting behind other turns also shows it was taken. Not one that did not mention
@@ -4397,7 +4518,7 @@ export function apply(ctx, config) {
     // by the answer of a turn ahead, by the time this one starts.
     let indicatorRefused = false
     const stopWorking = quiet ? () => {} : startWorking(key, { channel, threadTs }, () => { indicatorRefused = true })
-    const ticket: Ticket = { withdrawn: false, stopWorking, ts, enqueuedAt: Date.now(), ...(message.clientId !== undefined ? { clientId: message.clientId } : {}), ...(quiet ? { quiet: true } : {}) }
+    const ticket: Ticket = { withdrawn: false, stopWorking, ...(ts !== '' ? { ts } : {}), enqueuedAt: Date.now(), ...(message.clientId !== undefined ? { clientId: message.clientId } : {}), ...(quiet ? { quiet: true } : {}) }
     if (!waiting.has(key)) waiting.set(key, new Set())
     waiting.get(key)?.add(ticket)
 
@@ -4410,7 +4531,7 @@ export function apply(ctx, config) {
       let ran = 0
       // How it ended, on the person's message: none for one that did not mention it.
       const ended = (kind: 'done' | 'failed' | 'stopped') => {
-        if (quiet) return
+        if (quiet || ts === '') return
         markOf(replyTarget, ts, { kind })
         unmarkInflight(key, ts)
       }
@@ -4486,15 +4607,17 @@ export function apply(ctx, config) {
         let historyText = ''
         let historyLastTs: string | null = null
         try {
-          const seenUpTo = state.history?.[key] ?? null
-          const hist = await transport.fetchHistory({ channel, threadTs }, {
-            currentTs: ts,
-            sinceTs: seenUpTo ?? null,
-            limit: cfg.historyLimit,
-            maxChars: cfg.historyMaxChars,
-          })
-          historyText = hist.text
-          historyLastTs = hist.lastTs
+          if (ts !== '') {
+            const seenUpTo = state.history?.[key] ?? null
+            const hist = await transport.fetchHistory({ channel, threadTs }, {
+              currentTs: ts,
+              sinceTs: seenUpTo ?? null,
+              limit: cfg.historyLimit,
+              maxChars: cfg.historyMaxChars,
+            })
+            historyText = hist.text
+            historyLastTs = hist.lastTs
+          }
         } catch (e) { log(`history fetch threw: ${String(e?.message ?? e)}`) }
         // Fold watch alerts posted to this channel since the conversation last saw them,
         // so the model knows about alerts sent outside its session turns.
@@ -4567,9 +4690,11 @@ export function apply(ctx, config) {
             delete state.history[key]
             saveStateNow()
             try {
-              const hist = await transport.fetchHistory({ channel, threadTs }, { currentTs: ts, sinceTs: null, limit: cfg.historyLimit, maxChars: cfg.historyMaxChars })
-              historyText = hist.text
-              historyLastTs = hist.lastTs
+              if (ts !== '') {
+                const hist = await transport.fetchHistory({ channel, threadTs }, { currentTs: ts, sinceTs: null, limit: cfg.historyLimit, maxChars: cfg.historyMaxChars })
+                historyText = hist.text
+                historyLastTs = hist.lastTs
+              }
             } catch (e) { log(`history fetch threw: ${String(e?.message ?? e)}`) }
             if (historyText === '' && fallbackRows.length > 0) {
               const entries = fallbackRows.map((row) => ({
@@ -4617,7 +4742,7 @@ export function apply(ctx, config) {
           sessionLost: r.sessionLost === true,
           quiet,
           isLocal: channel === LOCAL_CHANNEL,
-          reactions: typeof part.react === 'function' && Array.isArray(part.reactions) ? part.reactions : null,
+          reactions: ts !== '' && typeof part.react === 'function' && Array.isArray(part.reactions) ? part.reactions : null,
           anyUnicodeReactions: part.anyUnicodeReactions === true,
           say,
         })
@@ -4650,7 +4775,7 @@ export function apply(ctx, config) {
           // A reaction alone is the answer: nothing is posted, and what was streamed of it and a working message come
           // down. A turn that did not mention it may answer so too, as a person would to a message they saw.
           await withdrawAnswer()
-          via(replyTarget).react(replyTarget, ts, plan.reaction)
+          if (ts !== '') via(replyTarget).react(replyTarget, ts, plan.reaction)
           if (quiet) { state.touched[key] = Date.now(); saveStateNow() }
           advancePointers()
           health.answered++
@@ -4678,7 +4803,7 @@ export function apply(ctx, config) {
           const out = await replyInPlaceOf(replyTarget, plan.text, placeholderTs, true, ts)
           if (out) advancePointers()
           // Only with an answer that went out: a refused one ends with a cross, and a 👍 beside it would say otherwise.
-          if (out && plan.reaction !== null) via(replyTarget).react(replyTarget, ts, plan.reaction)
+          if (out && plan.reaction !== null && ts !== '') via(replyTarget).react(replyTarget, ts, plan.reaction)
           if (out && !quiet) typical.record(ran)
           ended(out ? 'done' : 'failed')
           // After the answer, which may have promised to tell them when the job finishes.

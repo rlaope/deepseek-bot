@@ -467,11 +467,14 @@ Every option below lives under the `deepbot` row in `cordis.patch.yml` and is sa
   `/new`, `/model [provider/model|default]`, `/think [off|minimal|low|medium|high|xhigh|default]`,
   `/status`, `/memory [log]`, `/recall <query>`, `/skills [new <name> [desc]]`, `/s:<name> [request]`,
   `/compact`, `/dream`, `/watches`, `/help`.
-- **First-class Skills (`.dsh/skills/`, `.agents/skills/`, `$DSH_HOME/skills/`)**:
+- **First-class Skills (`.dsh/skills/`, `.agents/skills/`, `$DSH_HOME/skills/`, `autoSkills: true`)**:
   `init.sh` scaffolds 4 personal-agent starter skills (`daily-brief`, `meeting-notes`, `weekly-review`, `deep-research`)
-  into `<home>/.dsh/skills/` without overwriting edits. List or create skills with `/skills` / `/skills new <name> [desc]`,
-  and invoke any skill directly via `/s:<name> [request]` (or `/skill <name> [request]`, including with attached files
-  or voice notes in chat, and via fuzzy picker, `/` tab-completion, or `Ctrl+P` Command Palette in `dsh`). Isolated
+  into `<home>/.dsh/skills/` without overwriting edits. Users do not need to memorize commands: workspace skills are
+  indexed in the standing prompt (`[available skills]`), and natural-language requests matching a skill's `triggers:`
+  (e.g. `"오늘 브리핑 해줘"`, `"회의록 정리해줘"`, `"weekly review"`, `"deep research"`) automatically inject soft
+  workflow guidance (`autoSkills: true`, opt-out). For one-click execution, `/skills` attaches clickable buttons on
+  Slack/Discord/Telegram, and `dsh` offers `Alt+S` (Enter runs zero-arg skills immediately and prefills `/s:<name> `
+  for input-taking skills), `/` tab-completion, `Ctrl+P` Command Palette, and `/skills new <name> [desc]`. Isolated
   tenants only see skills inside their own workspace, never host global roots.
 - **Model fallback chain (`fallbackModels`, `fallbackCooldownMs`, default `[]` / `60000`)**:
   an ordered list of `{ provider, model, effort? }` routes tried automatically when the primary route fails with a

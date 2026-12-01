@@ -638,6 +638,13 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
       // at 64 bytes by Telegram; an id longer than that goes without a button and is answered by typing.
       const keyboard = (options?.buttons ?? []).filter((button) => Buffer.byteLength(button.id) <= 64)
         .slice(0, 5).map((button) => ({ text: button.label.slice(0, 64), callback_data: button.id }))
+      // Render 2 buttons per row when > 2 buttons are attached so mobile keyboards stay readable.
+      const keyboardRows: Array<typeof keyboard> = []
+      if (keyboard.length <= 2) {
+        if (keyboard.length > 0) keyboardRows.push(keyboard)
+      } else {
+        for (let idx = 0; idx < keyboard.length; idx += 2) keyboardRows.push(keyboard.slice(idx, idx + 2))
+      }
       const chunks = numberedParts(text, MESSAGE_LIMIT)
       let first: PostedMessage | null = null
       let replace = options?.replace ?? null
@@ -654,9 +661,9 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
           sent = await rendered<TelegramMessage>('sendMessage', {
             chat_id: target.channel,
             ...inTopic(target),
-            ...(i === 0 && options?.answer === true && options.replyTo !== undefined && Number(target.channel) < 0
+            ...(i === 0 && options?.answer === true && options.replyTo !== undefined && options.replyTo !== '' && Number(target.channel) < 0
               ? { reply_to_message_id: Number(options.replyTo), allow_sending_without_reply: true } : {}),
-            ...(keyboard.length > 0 && i === chunks.length - 1 ? { reply_markup: { inline_keyboard: [keyboard] } } : {}),
+            ...(keyboardRows.length > 0 && i === chunks.length - 1 ? { reply_markup: { inline_keyboard: keyboardRows } } : {}),
           }, body)
         }
         replace = null
