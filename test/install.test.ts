@@ -144,6 +144,8 @@ const build = script.indexOf('build_checkout "$DEEPBOT_DIR"')
   const copy = join(dir, 'init-copy')
   mkdirSync(join(copy, 'repo'), { recursive: true })
   copyFileSync(join(dirname(INSTALL), 'init.sh'), join(copy, 'repo', 'init.sh'))
+  mkdirSync(join(copy, 'repo', 'agent'), { recursive: true })
+  copyFileSync(join(dirname(INSTALL), 'agent', 'HEARTBEAT.md'), join(copy, 'repo', 'agent', 'HEARTBEAT.md'))
   const dry = (installer: boolean, built: boolean) => {
     rmSync(join(copy, 'repo', 'dist'), { recursive: true, force: true })
     if (built) { mkdirSync(join(copy, 'repo', 'dist'), { recursive: true }); writeFileSync(join(copy, 'repo', 'dist', 'index.js'), '') }
@@ -152,7 +154,9 @@ const build = script.indexOf('build_checkout "$DEEPBOT_DIR"')
         { encoding: 'utf8', env: { ...process.env, HOME: join(copy, 'home'), DSH_HOME: join(copy, 'home', '.dsh'), ...(installer ? { DEEPBOT_INSTALLER: '1' } : {}) }, stdio: 'pipe' })
     } catch (e) { return String(e.stdout ?? '') }
   }
-  check('init.sh: called by the installer after its build, it does not build again', dry(true, true).includes('built   dist/ (by the installer)'))
+  const dryInstalled = dry(true, true)
+  check('init.sh: called by the installer after its build, it does not build again', dryInstalled.includes('built   dist/ (by the installer)'))
+  check('init.sh: scaffolds HEARTBEAT.md from agent/HEARTBEAT.md', dryInstalled.includes('create  HEARTBEAT.md'))
   // It reached its build step and took the build branch (a crash would print neither line).
   const builds = (out: string) => !out.includes('(by the installer)') && /install dev dependencies|would run/.test(out)
   check('init.sh: with no build yet, or run on its own, it builds', builds(dry(true, false)) && builds(dry(false, true)))

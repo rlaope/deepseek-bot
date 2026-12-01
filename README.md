@@ -42,14 +42,17 @@ dsh
   `dsh` is a fullscreen terminal: answers stream in, tool calls show with their diffs.<br>
   It writes docx, xlsx and pptx, reads links with a headless browser, looks at images, and uses MCP tools.
 
-- **Memory that survives.**<br>
-  Every conversation is a durable session that survives restarts.<br>
-  A persona, what it records about you and the work (`USER.md`, `MEMORY.md`, `memory/`), and a recall index<br>
-  over past conversations come into each turn. Recall stays inside its own channel; not found is an answer.
+- **Memory that survives and evolves.**<br>
+  Every conversation is a durable session that survives restarts, with optional idle/daily auto-resets and pre-reset memory flushes.<br>
+  Persona (`SOUL.md`), semantic facts (`USER.md`, `MEMORY.md` with non-destructive supersession), daily episodic notes (`memory/YYYY-MM-DD.md`),<br>
+  sleep-time `/dream` consolidation (spilling over-budget topic clusters into `memory/topic-*.md`), and an incremental entity-boosted recall index<br>
+  come into each turn. Recall stays inside its own channel; not found is an answer.
 
 - **Where people already talk.**<br>
   Slack, Discord and Telegram: mention it and it answers in the thread, 👀 then progress then the end mark.<br>
-  `stop` ends a turn, `usage` shows tokens, `be quiet` mutes it with a 🫡 until it is named again.
+  Direct slash commands (`/new`, `/model`, `/think`, `/status`, `/memory`, `/compact`, `/dream`, `/watches`, `/help`) run without spending a model turn;<br>
+  `stop` ends a turn, `usage` shows tokens, `be quiet` mutes it with a 🫡 until it is named again.<br>
+  Opt-in inbound debouncing, proactive `HEARTBEAT.md` checks, authenticated loopback webhooks (`POST /hooks/<id>`), and voice-note transcription.
 
 - **Approvals in the conversation.**<br>
   A command that deletes or overwrites waits for the person who asked: Allow or Deny, in place.

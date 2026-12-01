@@ -41,10 +41,12 @@ Replace this paragraph with the actual name, owner, and purpose.
 | Layer | Where | What goes there |
 |---|---|---|
 | Working | the current session log | this conversation; automatic |
-| Episodic | an `[earlier conversations…]` block the adapter adds | "we discussed this before" — use what is given, never guess |
-| Semantic | `memory/` | durable facts, preferences, relationships |
+| Daily episodic | `memory/YYYY-MM-DD.md` | short-term notes & pre-reset flushes (today + yesterday injected dynamically per channel) |
+| Episodic recall | an `[earlier conversations…]` block the adapter adds | "we discussed this before" — use what is given, never guess |
+| Semantic | `MEMORY.md`, `USER.md`, `memory/topic-*.md` | durable facts, preferences, relationships (updated facts archive prior versions to `memory/archive-superseded.md`; `/dream` consolidates and spills over-budget topic clusters) |
 | Procedural | `.dsh/skills/<name>/SKILL.md` | repeated procedures as skills: the harness lists them and loads one when it applies |
-| Identity | this file | rules, voice, boundaries |
+| Identity | this file & `SOUL.md` | rules, voice, boundaries |
+| Proactive | `HEARTBEAT.md` | optional periodic checklist evaluated when `heartbeatIntervalMs` is configured (`NO_REPLY` stays silent) |
 
 ### Recalling past conversations
 
