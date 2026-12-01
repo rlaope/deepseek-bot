@@ -7,6 +7,18 @@ the caveat about version numbers is at the bottom.
 
 ### Added
 
+- **First-class Skills UX & streamlined ergonomics (v0.17)**:
+  - Added `core/skills.ts` for skill discovery, safe invocation, and scaffolding matching DeepSeek Harness's native
+    `skill-filesystem` roots (workspace `.dsh/skills` & `.agents/skills`, plus host global `$DSH_HOME/skills` &
+    `~/.agents/skills`, disabled for isolated tenants), with symlink containment, 64 KB size bounds, and `defuse`
+    marker protection.
+  - Bundled 4 personal-agent starter skills (`agent/skills/{daily-brief,meeting-notes,weekly-review,deep-research}/SKILL.md`)
+    idempotently scaffolded into `<home>/.dsh/skills/` by `init.sh`.
+  - Added `/skills [query | new <name> [description]]`, `/s:<name> [request]`, and `/skill <name> [request]` across
+    both TUI (`dsh` fuzzy picker, `/` tab-completion, `Ctrl+P` Command Palette) and chat transports (Slack, Discord,
+    Telegram — including `/s:<name>` alongside attached files or voice notes).
+  - Streamlined `/help` in both TUI (`tui/cli.ts`) and chat (`core/commands.ts`) into 4 clear functional groups,
+    hiding duplicate `/exit` from the TUI help grid while keeping `/exit` supported.
 - **Model fallback chain, 1-hop memory graph, chat `/recall` & `/memory log`, and doctor diagnostics (v0.16)**:
   - Added opt-in model fallback chain with per-route cooldown tracking (`core/fallback.ts`, `fallbackModels`,
     `fallbackCooldownMs`): transparently retries transient 429/quota/5xx/network failures on the next configured route

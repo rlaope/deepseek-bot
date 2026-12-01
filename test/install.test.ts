@@ -144,8 +144,9 @@ const build = script.indexOf('build_checkout "$DEEPBOT_DIR"')
   const copy = join(dir, 'init-copy')
   mkdirSync(join(copy, 'repo'), { recursive: true })
   copyFileSync(join(dirname(INSTALL), 'init.sh'), join(copy, 'repo', 'init.sh'))
-  mkdirSync(join(copy, 'repo', 'agent'), { recursive: true })
+  mkdirSync(join(copy, 'repo', 'agent', 'skills', 'daily-brief'), { recursive: true })
   copyFileSync(join(dirname(INSTALL), 'agent', 'HEARTBEAT.md'), join(copy, 'repo', 'agent', 'HEARTBEAT.md'))
+  copyFileSync(join(dirname(INSTALL), 'agent', 'skills', 'daily-brief', 'SKILL.md'), join(copy, 'repo', 'agent', 'skills', 'daily-brief', 'SKILL.md'))
   const dry = (installer: boolean, built: boolean) => {
     rmSync(join(copy, 'repo', 'dist'), { recursive: true, force: true })
     if (built) { mkdirSync(join(copy, 'repo', 'dist'), { recursive: true }); writeFileSync(join(copy, 'repo', 'dist', 'index.js'), '') }
@@ -157,6 +158,17 @@ const build = script.indexOf('build_checkout "$DEEPBOT_DIR"')
   const dryInstalled = dry(true, true)
   check('init.sh: called by the installer after its build, it does not build again', dryInstalled.includes('built   dist/ (by the installer)'))
   check('init.sh: scaffolds HEARTBEAT.md from agent/HEARTBEAT.md', dryInstalled.includes('create  HEARTBEAT.md'))
+  check('init.sh: scaffolds starter skills into .dsh/skills/', dryInstalled.includes('create  .dsh/skills/daily-brief/SKILL.md'))
+  // Symlink safety & idempotency for starter skills: dangling symlink or existing flat skill must not be overwritten.
+  {
+    const symHome = join(copy, 'home-sym', 'agent')
+    mkdirSync(join(symHome, '.dsh', 'skills', 'daily-brief'), { recursive: true })
+    execFileSync('/bin/ln', ['-s', join(copy, 'does-not-exist-outside'), join(symHome, '.dsh', 'skills', 'daily-brief', 'SKILL.md')])
+    const symOut = execFileSync('/bin/bash', [join(copy, 'repo', 'init.sh'), '--skip-profile', '--home', symHome],
+      { encoding: 'utf8', env: { ...process.env, HOME: join(copy, 'home-sym'), DSH_HOME: join(copy, 'home-sym', '.dsh'), DEEPBOT_INSTALLER: '1' }, stdio: 'pipe' })
+    check('init.sh: refuses dangling symlink at .dsh/skills/<name>/SKILL.md without writing outside home',
+      symOut.includes('refusing to write through symlink') && !existsSync(join(copy, 'does-not-exist-outside')), symOut)
+  }
   // It reached its build step and took the build branch (a crash would print neither line).
   const builds = (out: string) => !out.includes('(by the installer)') && /install dev dependencies|would run/.test(out)
   check('init.sh: with no build yet, or run on its own, it builds', builds(dry(true, false)) && builds(dry(false, true)))

@@ -50,7 +50,7 @@ dsh
 
 - **Where people already talk.**<br>
   Slack, Discord and Telegram: mention it and it answers in the thread, 👀 then progress then the end mark.<br>
-  Direct slash commands (`/new`, `/model`, `/think`, `/status`, `/memory`, `/compact`, `/dream`, `/watches`, `/help`) run without spending a model turn;<br>
+  Direct slash commands (`/new`, `/model`, `/think`, `/status`, `/memory`, `/recall`, `/skills`, `/s:<name>`, `/compact`, `/dream`, `/watches`, `/help`) work across chat and `dsh` (with bundled starter skills in `.dsh/skills/`);<br>
   `stop` ends a turn, `usage` shows tokens, `be quiet` mutes it with a 🫡 until it is named again.<br>
   Opt-in inbound debouncing, proactive `HEARTBEAT.md` checks, authenticated loopback webhooks (`POST /hooks/<id>`), and voice-note transcription.
 

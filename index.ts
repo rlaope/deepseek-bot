@@ -69,6 +69,7 @@ import { createFallbackTracker, isFallbackableFailure, parseFallbackModels, rout
 import { PAIRING_TTL_MS, pairingFile, rejectPairing, requestPairing } from './core/pairing.js'
 import { createInboundDebouncer } from './core/debounce.js'
 import { formatChatHelp, isValidThinkLevel, parseChatCommand } from './core/commands.js'
+import { buildSkillPrompt, createSkillScaffold, discoverSkills, findSkill, formatSkillsList } from './core/skills.js'
 import { buildHeartbeatPrompt, isWithinActiveHours, parseActiveHours, readHeartbeatChecklist } from './core/heartbeat.js'
 import { startWebhookServer, type WebhookServerHandle } from './core/webhook.js'
 import {
@@ -3947,7 +3948,7 @@ export function apply(ctx, config) {
       }
     }
     const howMany = message.files.length === 1 ? 'a file' : `${message.files.length} files`
-    const prompt = wordless
+    let prompt = wordless
       ? `(sent ${howMany} without text: ${message.files.map((file) => safeFileName(file.name)).join(', ')})`
       : message.text.slice(0, cfg.maxPromptChars)
     bindTenant(key)
@@ -3988,15 +3989,62 @@ export function apply(ctx, config) {
     // Unaddressed chatter that only slipped past the quiet gate to check for a pending approval goes no further.
     if (approvalOnlyQuiet) return
 
-    // Messenger slash commands (`/new`, `/model`, `/think`, `/status`, `/memory`, `/watches`, `/compact`, `/help`)
-    // give Slack, Discord, and Telegram users direct control without spending a model turn.
-    if (!quiet && channel !== LOCAL_CHANNEL && message.files.length === 0) {
+    // Messenger slash commands (`/new`, `/model`, `/think`, `/status`, `/memory`, `/recall`, `/skills`,
+    // `/s:<name>`, `/watches`, `/compact`, `/dream`, `/help`) give Slack, Discord, and Telegram users
+    // direct control. `/s:<name>` and `/skill <name>` also work with attached files (e.g. voice notes or transcripts).
+    let skillExpanded = false
+    if (!quiet && channel !== LOCAL_CHANNEL) {
       const cmd = parseChatCommand(prompt, knownBotName)
-      if (cmd !== null) {
+      if (cmd !== null && (cmd.kind === 'skill' || message.files.length === 0)) {
         log(`chat command /${cmd.kind} in ${key}`)
         if (cmd.kind === 'help') {
           await transport.post({ channel, threadTs }, formatChatHelp())
           return
+        }
+        if (cmd.kind === 'skills') {
+          const home = await cwdFor(key)
+          const includeGlobal = tenantOf(key) === null
+          if (cmd.action === 'new') {
+            if (!cmd.name) {
+              await transport.post({ channel, threadTs }, 'Usage: `/skills new <name> [description]` (lowercase letters, digits, `-` or `_`)')
+              return
+            }
+            const created = createSkillScaffold(home, cmd.name, cmd.desc ?? '')
+            if ('error' in created) {
+              await transport.post({ channel, threadTs }, say.runFailed(withoutHome(created.error).slice(0, 200)))
+            } else {
+              await transport.post({ channel, threadTs }, `Created skill \`/s:${created.slug}\` at \`${created.relPath}\`. Run it with \`/s:${created.slug} [request]\`.`)
+            }
+            return
+          }
+          const skills = discoverSkills(home, { includeGlobal, fresh: true })
+          await transport.post({ channel, threadTs }, formatSkillsList(skills, { markdown: true, query: cmd.query }))
+          return
+        }
+        if (cmd.kind === 'skill') {
+          if (cmd.name === '') {
+            await transport.post({ channel, threadTs }, 'Usage: `/s:<name> [request]` or `/skill <name> [request]` — run `/skills` to list installed skills.')
+            return
+          }
+          const home = await cwdFor(key)
+          const includeGlobal = tenantOf(key) === null
+          const skill = findSkill(home, cmd.name, { includeGlobal })
+          if (skill === null) {
+            const safeSlug = cmd.name.replace(/`/g, '').slice(0, 48)
+            await transport.post({ channel, threadTs }, `Unknown skill \`${safeSlug}\`. Run \`/skills\` to list installed skills.`)
+            return
+          }
+          const argBudget = Math.max(0, Math.floor(cfg.maxPromptChars * 0.6))
+          const boundedArg = cmd.arg.slice(0, argBudget)
+          const maxBody = Math.min(8000, Math.max(128, cfg.maxPromptChars - boundedArg.length - 160))
+          const built = buildSkillPrompt(skill, boundedArg, maxBody)
+          if ('error' in built) {
+            await transport.post({ channel, threadTs }, say.runFailed(withoutHome(built.error).slice(0, 200)))
+            return
+          }
+          log(`invoking skill ${skill.slug} (${skill.source}) in ${key}`)
+          prompt = built.prompt.slice(0, cfg.maxPromptChars)
+          skillExpanded = true
         }
         if (cmd.kind === 'new') {
           const withdrawn = withdrawWaiting(key, { channel, threadTs })
@@ -4210,7 +4258,7 @@ export function apply(ctx, config) {
 
     // Asking what this has cost is not a turn either: it is answered from the durable
     // totals, so it costs nothing and works even while the model is busy.
-    if (!quiet && wordIn(prompt, cfg.usageWords)) {
+    if (!quiet && !skillExpanded && wordIn(prompt, cfg.usageWords)) {
       log(`usage requested in ${key}`)
       await transport.post({ channel, threadTs }, usageTracker.summary(key, say))
       return
@@ -4218,7 +4266,7 @@ export function apply(ctx, config) {
 
     // Remember command (explicit colon syntax only so ordinary messages are never hijacked):
     // pins a dated fact directly into MEMORY.md without spending a model turn.
-    if (!quiet) {
+    if (!quiet && !skillExpanded) {
       const rem = matchRememberCommand(prompt)
       if (rem.matched) {
         if (rem.fact.length < 2) {
@@ -4241,7 +4289,7 @@ export function apply(ctx, config) {
     // Explicit colon syntax (`forget: ...`, `잊어줘: ...`, `忘记：...`) always matches; bare-space syntax
     // only matches short single-line commands without sentence punctuation or conversational continuations,
     // so ordinary messages ("Forget what I said earlier, deploy v2", "잊어 버렸는데 ...") are not hijacked.
-    if (!quiet && Array.isArray(cfg.forgetWords) && cfg.forgetWords.length > 0) {
+    if (!quiet && !skillExpanded && Array.isArray(cfg.forgetWords) && cfg.forgetWords.length > 0) {
       const fg = matchForgetCommand(prompt, cfg.forgetWords as string[])
       if (fg.matched) {
         if (fg.query.length < 2) {
@@ -4259,7 +4307,7 @@ export function apply(ctx, config) {
     // A stop request is not a turn. Answer it directly, and only if something is
     // actually running — otherwise the honest reply is that there is nothing to
     // stop, which is better than starting a turn to say so.
-    if (!quiet && isCancelRequest(prompt)) {
+    if (!quiet && !skillExpanded && isCancelRequest(prompt)) {
       // What is waiting goes too: a stop that left it queued would start on it right after.
       const withdrawn = withdrawWaiting(key, { channel, threadTs })
       const stopped = cancelRunning(key, 'user')
@@ -4295,7 +4343,7 @@ export function apply(ctx, config) {
     // A quiet word stops what runs and withdraws what waits, as a stop does, and then keeps it out of the conversation
     // until it is named again. Its answer is a salute on the message, and nothing else: no report of the stop, and a
     // working message left up comes down. Not in the terminal, which is always talking to it and has nothing to salute.
-    if (!quiet && channel !== LOCAL_CHANNEL && wordIn(prompt, QUIET_WORDS)) {
+    if (!quiet && !skillExpanded && channel !== LOCAL_CHANNEL && wordIn(prompt, QUIET_WORDS)) {
       const withdrawn = withdrawWaiting(key, { channel, threadTs })
       const turn = runningTurns.get(key)
       if (turn !== undefined) { turn.reported = true; turn.silent = true }

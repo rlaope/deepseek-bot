@@ -82,7 +82,7 @@ function main(): void {
     initialBell: initialPrefs.bell,
     onPrefsChange: (next) => saveTuiPrefs(prefsPath, next),
     intercept: (text) => commands?.intercept(text) ?? false,
-    commands: () => commandInfo(app.status.workspace),
+    commands: () => commandInfo(app.status.workspace, { includeGlobal: connection?.tenant === undefined }),
     files: (query) => findFiles(app.status.workspace, query),
     remember: (text) => appendHistory(history, text),
     loadDraft: (session) => loadDraft(drafts, session),
