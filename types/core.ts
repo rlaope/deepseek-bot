@@ -28,6 +28,8 @@ export interface TurnOutcome extends TurnSummary {
   reported?: boolean
   /** The stop came from a quiet word: nothing is said of it, not even in the working message's place. */
   silent?: boolean
+  /** The conversation was explicitly reset via `/new` while this turn ran; do not re-map its session. */
+  resetSession?: boolean
   /** The conversation's session log was gone, and the turn ran in a new session. */
   sessionLost?: boolean
   /** The turn's agent owned a background job and could not be kept (maxKeptAgents, or past backgroundKeepMs): released,

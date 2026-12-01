@@ -7,6 +7,22 @@ the caveat about version numbers is at the bottom.
 
 ### Added
 
+- **OpenClaw-inspired messenger gateway UX (v0.14)**:
+  - Added opt-in inbound message debouncing & coalescing (`core/debounce.ts`, `inboundDebounceMs`) to batch rapid
+    consecutive text messages from the same sender into a single agent turn while flushing commands, approvals,
+    attachments, and sender changes immediately.
+  - Added direct chat slash commands (`core/commands.ts`) for Slack, Discord, and Telegram: `/new`, `/model`,
+    `/think`, `/status`, `/memory`, `/compact`, `/watches`, and `/help`.
+  - Added proactive agent heartbeat (`core/heartbeat.ts`, `agent/HEARTBEAT.md`, `heartbeatIntervalMs`,
+    `heartbeatActiveHours`, `homeChannel`) that skips empty/comment-only checklists, honors local active-hours windows,
+    stays silent on `NO_REPLY`, and posts actionable reports to `homeChannel`.
+  - Added opt-in loopback-only authenticated webhook ingress (`core/webhook.ts`, `webhookPort`, `webhookSecretRef`,
+    `webhookChannels`) supporting `POST /hooks/<id>` with timing-safe Bearer or `X-Hub-Signature-256` HMAC auth,
+    per-hook rate limiting, and `guardFetchedText` injection annotation.
+  - Added opt-in voice-note transcription (`transports/voice.ts`, `transcribeCommand` / `transcribeUrl`) wired into
+    `writeAttachments` across Slack, Discord, and Telegram to inline `[voice transcript]` for audio attachments.
+  - Advanced the thread history pointer past quiet words (`"조용히 해"` / `"quiet"`) on mute so a later `@mention`
+    does not replay the mute word and accidentally re-mute.
 - **Message gate stability, security, 429 retry & load performance (v0.13)**:
   - Confined delegated subagents under `tenantIsolation` by deriving tenant scope from `session.header.cwd` (and
     blocking unmapped shared sessions from reading inside `tenantRoot`), failed closed when `resolvedCwd` is pending or

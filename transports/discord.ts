@@ -20,6 +20,7 @@
 import { readFileSync } from 'node:fs'
 import { basename } from 'node:path'
 import { readBoundedBytes, writeAttachments, type AttachmentSource } from './attachments.js'
+import { createAttachmentTranscriber } from './voice.js'
 import { tablesAsLists } from './tables.js'
 import { numberedParts } from './parts.js'
 import { reactionMarks, REACTIONS, type MarkOutcome } from './marks.js'
@@ -859,6 +860,7 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
         maxBytes: cfg.maxAttachmentBytes,
         inlineChars: cfg.attachmentTextChars,
         maxImageBytes: cfg.maxImageBytes,
+        transcribe: createAttachmentTranscriber({ cfg, credential, fetchImpl: doFetch, log }),
       })
     },
 
