@@ -693,7 +693,7 @@ export class App {
   }
 
   /** Open a core memory file (`MEMORY.md`, `SOUL.md`, `USER.md`, `AGENTS.md`) inside `$EDITOR` safely. */
-  openWorkspaceFile(relName: string, defaultHeader: string): boolean {
+  openWorkspaceFile(relName: string, defaultHeader: string, createIfMissing = true): boolean {
     if (this.status.workspace === '') {
       this.notice(t().notConnected, 'error')
       return false
@@ -723,6 +723,9 @@ export class App {
         this.notice(t().editorFailed(`${relName} resolves outside workspace`), 'error')
         return false
       }
+    } else if (!createIfMissing) {
+      this.notice(t().editorFailed(`${relName} not found`), 'error')
+      return false
     } else {
       try { writeInside(this.status.workspace, full, `${defaultHeader}\n`) } catch (e: any) {
         this.notice(t().editorFailed(String(e?.message ?? e)), 'error')

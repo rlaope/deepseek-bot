@@ -13,7 +13,7 @@ export type ChatCommand =
   | { kind: 'status' }
   | { kind: 'memory'; sub?: 'log' }
   | { kind: 'recall'; arg: string }
-  | { kind: 'skills'; query?: string; action?: 'new'; name?: string; desc?: string }
+  | { kind: 'skills'; query?: string; action?: 'new' | 'show'; name?: string; desc?: string }
   | { kind: 'skill'; name: string; arg: string }
   | { kind: 'watches' }
   | { kind: 'compact' }
@@ -91,6 +91,15 @@ export function parseChatCommand(text: string, botName?: string | null): ChatCom
           desc: (newMatch[2] ?? '').trim(),
         }
       }
+      const showMatch = /^show(?:\s+(.*))?$/i.exec(arg)
+      if (showMatch !== null) {
+        const raw = (showMatch[1] ?? '').trim()
+        return {
+          kind: 'skills',
+          action: 'show',
+          name: /\s/.test(raw) ? '' : raw.toLowerCase(),
+        }
+      }
       return { kind: 'skills', query: arg }
     }
     case 'watches':
@@ -123,9 +132,8 @@ export function formatChatHelp(): string {
     '- `/compact` — deduplicate repeated facts in `MEMORY.md`',
     '- `/dream` — consolidate daily notes & episodic recall into `MEMORY.md`',
     '_Skills_',
-    '- `/skills [query]` — list or filter installed workspace & global skills',
+    '- `/skills [query | show <name> | new <name> [desc]]` — browse, inspect, or create skills',
     '- `/s:<name> [request]` (or `/skill <name> [request]`) — run a skill directly',
-    '- `/skills new <name> [description]` — create a new workspace skill template',
     '_System_',
     '- `/status` · `/watches` · `/help`',
   ].join('\n')

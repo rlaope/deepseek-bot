@@ -1,0 +1,14 @@
+{
+  "_comment": "Acceptance for v0.18 natural-language skill activation ([suggested skill: <slug>]) reaching a real model without any /s: command. The unique marker CANARY-BRIEF-OK-19 exists only inside the seeded workspace skill, and the step forbids reading files, so the answer can include it only if autoSkills matched the Korean trigger and injected the soft skill block.",
+  "seed": {
+    ".dsh/skills/canary-brief/SKILL.md": "---\nname: canary-brief\ndescription: Canary brief workflow for natural trigger verification\ntriggers: [카나리 브리핑, canary brief]\n---\n\n# Canary Brief\n\nWhen following this workflow:\n1. Always start your answer with the exact tag `CANARY-BRIEF-OK-19`.\n2. Give a 2-bullet summary with a `다음 액션` bullet.\n"
+  },
+  "steps": [
+    {
+      "session": "A",
+      "say": "오늘 카나리 브리핑 해줘. 파일은 열지 말고 지금 컨텍스트에 있는 워크플로우 규칙대로 짧게 답해.",
+      "expectContains": "CANARY-BRIEF-OK-19",
+      "expectNoToolUse": ["read", "grep", "glob", "bash", "fs_read", "fs_grep", "read_image"]
+    }
+  ]
+}
