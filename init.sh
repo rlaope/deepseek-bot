@@ -43,7 +43,7 @@ echo "  agent home : $HOME_DIR"
 echo
 echo "1) agent home"
 run mkdir -p "$HOME_DIR/memory" "$HOME_DIR/state"
-for file in SOUL.md AGENTS.md USER.md MEMORY.md; do
+for file in SOUL.md AGENTS.md USER.md MEMORY.md HEARTBEAT.md; do
   if [ -e "$HOME_DIR/$file" ]; then
     echo "   keep    $file (already there)"
   else

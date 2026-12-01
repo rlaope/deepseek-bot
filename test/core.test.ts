@@ -2209,16 +2209,16 @@ for (const remove of [false, true]) {
     const index = recallIndexPath(home)
     mkdirSync(dirname(index), { recursive: true })
     writeFileSync(index, (rows ?? [{ ts: 1, role: 'assistant', sessionId: 'z', channel: 'C_ALLOWED', text: 'production rollback 절차 rb-5e1' }]).map((r) => JSON.stringify(r)).join('\n'))
-    const t = boot({ agent: 'ready', home, llm, config: { recallPickFrom: 0, ...config }, state })
+    const t = boot({ agent: 'ready', home, llm, config: { recallPickFrom: 0, autoIndex: false, ...config }, state })
     await sleep(80)
     const started = Date.now()
     t.transport.deliver(t.transport.message({ text }))
     for (let i = 0; i < 100 && t.followups.length === 0; i++) await sleep(10)
     const took = Date.now() - started
     const sent = t.followups.map(textOf).join('\n')
-    if (previousDsh === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previousDsh
-    for (const dir of [home, dshHome]) rmSync(dir, { recursive: true, force: true })
     t.done()
+    if (previousDsh === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previousDsh
+    for (const dir of [home, dshHome]) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     return { sent, took, logs: t.logs }
   }
   const asked = []
@@ -3097,7 +3097,7 @@ for (const remove of [false, true]) {
   e.transport.deliver(e.transport.message(at('t1', '1.1')))
   await sleep(300)
   e.settleJob(e.jobRows[0].id)
-  await sleep(500)
+  for (let i = 0; i < 60 && e.disposed.length === 0; i++) await sleep(25)
   const eTexts = e.transport.posted.map((p) => p.text)
   check('jobs: the deadline lets a woken turn with no job left finish, without a notice', eTexts.includes('테스트 다 통과했어.') && !eTexts.some((x) => x.includes('멈췄어')) && e.disposed.length === 1, JSON.stringify({ eTexts, disposed: e.disposed }))
   e.done()

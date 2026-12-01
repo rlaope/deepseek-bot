@@ -210,6 +210,10 @@
 #   turn before it is stopped, and how many agents are kept for one at once.
 #   marks (not set here: progress): the reactions on the person's message while a turn runs. simple shows only
 #   taken and how it ended, off none; a quiet word's salute and the model's own reaction show under each.
+#   Gateway UX & agentic memory options (all opt-in / safe defaults; see docs/setup.md):
+#   inboundDebounceMs, homeChannel, heartbeatIntervalMs, heartbeatActiveHours, webhookPort, webhookChannels,
+#   transcribeCommand / transcribeUrl, dailyNotes, sessionIdleResetHours, sessionDailyResetHour,
+#   preResetMemoryFlush, dreamIntervalHours.
 - id: deepbot
   config:
     platform: slack

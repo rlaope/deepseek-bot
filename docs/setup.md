@@ -459,6 +459,50 @@ stays beside the end mark; Telegram shows one reaction of the bot's per message,
 reaction instead of an answer. A reaction needs what the marks need (`reactions:write`, *Add Reactions*); refused,
 it is logged and nothing is posted in its place.
 
+## Gateway UX (slash commands, debouncing, heartbeats, webhooks & voice)
+
+Every option below lives under the `deepbot` row in `cordis.patch.yml` and is safe-by-default (opt-in for active loops/ports).
+
+- **Chat slash commands** (always enabled on Slack, Discord, and Telegram; no model turn spent):
+  `/new`, `/model [provider/model|default]`, `/think [off|minimal|low|medium|high|xhigh|default]`,
+  `/status`, `/memory`, `/compact`, `/dream`, `/watches`, `/help`.
+- **Inbound debouncing (`inboundDebounceMs`, default `0`)**: coalesce rapid consecutive text messages from the same
+  sender into one turn (e.g. `1500` ms). Commands, approvals, attachments, and sender changes flush immediately.
+- **Proactive heartbeat (`heartbeatIntervalMs`, `heartbeatActiveHours`, `heartbeatFile`, `homeChannel`)**:
+  periodically reads `HEARTBEAT.md` inside the agent home (skipping empty or comment-only checklists and hours outside
+  `heartbeatActiveHours`, e.g. `"09:00-22:00"`), stays silent on `NO_REPLY`, and posts actionable reports to `homeChannel`.
+  Refuses isolated-tenant `homeChannel` targets.
+- **Loopback webhook ingress (`webhookPort`, `webhookSecretRef`, `webhookChannels`)**:
+  binds `127.0.0.1:<webhookPort>` for `POST /hooks/<id>` with timing-safe `Authorization: Bearer <secret>` or
+  `X-Hub-Signature-256` HMAC verification (secret from `DEEPBOT_WEBHOOK_SECRET`), per-hook and global rate limiting,
+  and `guardFetchedText` injection annotation. Each `hookId` routes via `webhookChannels.<id>` or falls back to `homeChannel`.
+- **Voice-note transcription (`transcribeCommand`, `transcribeUrl`, `transcribeTokenRef`, `transcribeModel`)**:
+  audio attachments are transcribed via a local CLI template (`{file}` placeholder, executed without a shell) or an
+  OpenAI-compatible `/audio/transcriptions` endpoint (SSRF-checked, no redirects) and inlined as `[voice transcript]`.
+
+## Agentic memory (daily notes, supersession, /dream & session resets)
+
+- **Daily episodic notes (`dailyNotes: true`, `maxDailyNoteChars: 2500`)**:
+  channel-scoped short-term notes live in `memory/YYYY-MM-DD.md`. Today's and yesterday's entries for the active channel
+  are injected dynamically (guarded by `guardFetchedText` + `defuse`) without invalidating the standing prompt-cache digest.
+- **Non-destructive fact supersession & provenance**:
+  `remember:` / `/remember` pins dated facts with channel provenance `(ch:<id>)`. Updating a fact with the same `<topic>:`
+  and overlapping body (or high Jaccard overlap) replaces the line in place in `MEMORY.md` and archives the previous version
+  to `memory/archive-superseded.md` after the update succeeds, preserving topic-index pointers.
+- **Sleep-time consolidation (`/dream`, TUI `/memory dream`, opt-in `dreamIntervalHours: 0`)**:
+  harvests old daily notes (never today/yesterday) and channel-scoped recall rows (respecting tombstones and filtering
+  injection patterns), promotes and supersedes into `MEMORY.md`, compacts duplicates, spills over-budget `<topic>:` clusters
+  into `memory/topic-<slug>.md` with YAML frontmatter `tags:`, and merges archived daily notes into `memory/archive/`.
+  Shared-workspace DM/TUI and scheduled runs never leak private channel/DM content into shared `MEMORY.md`.
+- **Session auto-reset & pre-reset flush (`sessionIdleResetHours: 0`, `sessionDailyResetHour: -1`, `preResetMemoryFlush: true`)**:
+  before resetting a session on `/new`, idle timeout, or crossing a local daily reset hour (`0..23`), durable facts are
+  silently extracted into today's `memory/YYYY-MM-DD.md` (skipped for DMs/local TUI in shared workspaces). Slash commands
+  such as `/status` do not reset the idle timer.
+- **Entity/tag recall boosting & incremental indexing**:
+  lexical recall boosts exact entities (`#123`, `PR-42`, `@handle`, backticked symbols, `snake_case`, technical `kebab-case`)
+  and YAML frontmatter `tags:`. `node dist/recall/deepbot-recall.js index` reuses `$DSH_HOME/recall/parse-cache.v1.json` for
+  unchanged session logs; pass `--full` to force a complete re-parse.
+
 ## Installing without a terminal
 
 The install line in the README asks its questions at the terminal, reading `/dev/tty`. Run by an agent
