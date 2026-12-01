@@ -13,6 +13,8 @@ export type ChatCommand =
   | { kind: 'status' }
   | { kind: 'memory'; sub?: 'log' }
   | { kind: 'recall'; arg: string }
+  | { kind: 'skills'; query?: string; action?: 'new'; name?: string; desc?: string }
+  | { kind: 'skill'; name: string; arg: string }
   | { kind: 'watches' }
   | { kind: 'compact' }
   | { kind: 'dream' }
@@ -27,7 +29,29 @@ const THINK_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh'
  */
 export function parseChatCommand(text: string, botName?: string | null): ChatCommand | null {
   const trimmed = text.trim()
-  if (!trimmed.startsWith('/') || trimmed.includes('\n')) return null
+  if (!trimmed.startsWith('/')) return null
+  // Direct skill invocation allows multiline request text (e.g. `/s:meeting-notes\n<raw transcript>`).
+  const shortSkill = /^\/s:([a-z0-9][a-z0-9_-]{0,47})(?:@([a-z0-9_]+))?(?:[ \t]+([\s\S]*)|\r?\n([\s\S]*))?$/i.exec(trimmed)
+  if (shortSkill !== null) {
+    const shortBot = shortSkill[2]
+    if (shortBot !== undefined && typeof botName === 'string' && botName !== '' && shortBot.toLowerCase() !== botName.toLowerCase()) {
+      return null
+    }
+    return { kind: 'skill', name: shortSkill[1].toLowerCase(), arg: (shortSkill[3] ?? shortSkill[4] ?? '').trim() }
+  }
+  const longSkill = /^\/skill(?:@([a-z0-9_]+))?(?:[ \t]+(\S+)(?:[ \t]+([\s\S]*)|\r?\n([\s\S]*))?)?$/i.exec(trimmed)
+  if (longSkill !== null) {
+    const longBot = longSkill[1]
+    if (longBot !== undefined && typeof botName === 'string' && botName !== '' && longBot.toLowerCase() !== botName.toLowerCase()) {
+      return null
+    }
+    return {
+      kind: 'skill',
+      name: (longSkill[2] ?? '').toLowerCase(),
+      arg: (longSkill[3] ?? longSkill[4] ?? '').trim(),
+    }
+  }
+  if (trimmed.includes('\n')) return null
   // Handle optional Telegram `@botname` suffix (e.g. `/status@mybot`), ignoring commands for other bots.
   const match = /^\/([a-z]+)(?:@([a-z0-9_]+))?(?:\s+(.*))?$/i.exec(trimmed)
   if (match === null) return null
@@ -56,6 +80,19 @@ export function parseChatCommand(text: string, botName?: string | null): ChatCom
     }
     case 'recall':
       return { kind: 'recall', arg }
+    case 'skills': {
+      if (arg === '') return { kind: 'skills' }
+      const newMatch = /^new(?:\s+(\S+)(?:\s+(.*))?)?$/i.exec(arg)
+      if (newMatch !== null) {
+        return {
+          kind: 'skills',
+          action: 'new',
+          name: (newMatch[1] ?? '').trim().toLowerCase(),
+          desc: (newMatch[2] ?? '').trim(),
+        }
+      }
+      return { kind: 'skills', query: arg }
+    }
     case 'watches':
       return arg === '' ? { kind: 'watches' } : null
     case 'compact':
@@ -76,15 +113,20 @@ export function isValidThinkLevel(level: string): boolean {
 export function formatChatHelp(): string {
   return [
     '**Available commands**',
-    '- `/new` — start a fresh session for this conversation',
-    '- `/model [provider/model | default]` — inspect or switch the model for this conversation',
+    '_Session & model_',
+    '- `/new` — start a fresh session (flushes durable facts to today\'s log)',
+    '- `/model [provider/model | default]` — inspect or switch the model',
     '- `/think [off | minimal | low | medium | high | xhigh | default]` — set reasoning effort',
-    '- `/status` — show gateway health, active turns, and current route',
-    '- `/memory [log]` — inspect memory budgets/stats, or view recent daily notes & superseded facts',
-    '- `/recall <query>` — search pinned notes, linked topic files, and this channel\'s past sessions',
+    '_Memory_',
+    '- `/memory [log]` — inspect memory budgets/stats, or audit recent daily & superseded notes',
+    '- `/recall <query>` — search notes, linked topic files, and this channel\'s past sessions',
     '- `/compact` — deduplicate repeated facts in `MEMORY.md`',
     '- `/dream` — consolidate daily notes & episodic recall into `MEMORY.md`',
-    '- `/watches` — list active watches and alert counts',
-    '- `/help` — show this list',
+    '_Skills_',
+    '- `/skills [query]` — list or filter installed workspace & global skills',
+    '- `/s:<name> [request]` (or `/skill <name> [request]`) — run a skill directly',
+    '- `/skills new <name> [description]` — create a new workspace skill template',
+    '_System_',
+    '- `/status` · `/watches` · `/help`',
   ].join('\n')
 }

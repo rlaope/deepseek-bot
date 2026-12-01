@@ -463,9 +463,16 @@ it is logged and nothing is posted in its place.
 
 Every option below lives under the `deepbot` row in `cordis.patch.yml` and is safe-by-default (opt-in for active loops/ports).
 
-- **Chat slash commands** (always enabled on Slack, Discord, and Telegram; no model turn spent):
+- **Chat slash commands** (always enabled on Slack, Discord, and Telegram; no model turn spent except `/s:<name>`):
   `/new`, `/model [provider/model|default]`, `/think [off|minimal|low|medium|high|xhigh|default]`,
-  `/status`, `/memory [log]`, `/recall <query>`, `/compact`, `/dream`, `/watches`, `/help`.
+  `/status`, `/memory [log]`, `/recall <query>`, `/skills [new <name> [desc]]`, `/s:<name> [request]`,
+  `/compact`, `/dream`, `/watches`, `/help`.
+- **First-class Skills (`.dsh/skills/`, `.agents/skills/`, `$DSH_HOME/skills/`)**:
+  `init.sh` scaffolds 4 personal-agent starter skills (`daily-brief`, `meeting-notes`, `weekly-review`, `deep-research`)
+  into `<home>/.dsh/skills/` without overwriting edits. List or create skills with `/skills` / `/skills new <name> [desc]`,
+  and invoke any skill directly via `/s:<name> [request]` (or `/skill <name> [request]`, including with attached files
+  or voice notes in chat, and via fuzzy picker, `/` tab-completion, or `Ctrl+P` Command Palette in `dsh`). Isolated
+  tenants only see skills inside their own workspace, never host global roots.
 - **Model fallback chain (`fallbackModels`, `fallbackCooldownMs`, default `[]` / `60000`)**:
   an ordered list of `{ provider, model, effort? }` routes tried automatically when the primary route fails with a
   transient 429/quota/5xx/network error before any partial output is delivered. Failed routes cool down for

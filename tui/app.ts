@@ -1437,7 +1437,7 @@ export class App {
     if (this.dismissed !== null && this.dismissed !== this.editor.text) this.dismissed = null
     // Not for an earlier entry being walked through: its list would take the arrows that walk on.
     const usable = this.view.kind === 'main' && this.question === null && this.picker === null && this.search === null && this.dismissed === null && !this.editor.browsingHistory
-    const cmds = usable && this.editor.text.startsWith('/') ? (typeof this.o.commands === 'function' ? this.o.commands() : this.o.commands ?? []) : []
+    const cmds = usable && /^\/[a-z0-9:_-]*$/i.test(this.editor.text) ? (typeof this.o.commands === 'function' ? this.o.commands() : this.o.commands ?? []) : []
     const found = usable ? complete(this.editor.text, this.editor.cursor, cmds, this.o.files) : null
     if (found === null) { this.completion = null; return }
     const same = this.completion !== null && this.completion.items.map((i) => i.label).join('\n') === found.items.map((i) => i.label).join('\n')

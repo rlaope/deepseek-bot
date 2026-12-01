@@ -53,6 +53,26 @@ for file in SOUL.md AGENTS.md USER.md MEMORY.md HEARTBEAT.md; do
     fi
   fi
 done
+if [ -d "$REPO_DIR/agent/skills" ]; then
+  if [ -L "$HOME_DIR/.dsh" ] || [ -L "$HOME_DIR/.dsh/skills" ]; then
+    echo "   skip    .dsh/skills (refusing to write through symlink)"
+  else
+    for skill_dir in "$REPO_DIR/agent/skills"/*; do
+      [ -d "$skill_dir" ] || continue
+      [ -f "$skill_dir/SKILL.md" ] || continue
+      skill_name="$(basename "$skill_dir")"
+      if [ -L "$HOME_DIR/.dsh/skills/$skill_name" ] || [ -L "$HOME_DIR/.dsh/skills/$skill_name/SKILL.md" ]; then
+        echo "   skip    .dsh/skills/$skill_name/SKILL.md (refusing to write through symlink)"
+      elif [ -e "$HOME_DIR/.dsh/skills/$skill_name/SKILL.md" ] || [ -e "$HOME_DIR/.dsh/skills/$skill_name.md" ]; then
+        echo "   keep    .dsh/skills/$skill_name/SKILL.md (already there)"
+      else
+        run mkdir -p "$HOME_DIR/.dsh/skills/$skill_name"
+        run cp "$skill_dir/SKILL.md" "$HOME_DIR/.dsh/skills/$skill_name/SKILL.md"
+        echo "   create  .dsh/skills/$skill_name/SKILL.md (starter skill)"
+      fi
+    done
+  fi
+fi
 
 if [ "$SKIP_PROFILE" -eq 0 ]; then
   echo

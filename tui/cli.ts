@@ -8,6 +8,7 @@ import type { App } from './app.js'
 import { expandDshHome, NAME, type ClientFrame, type ConversationItem, type InlineAttachment, type ModelChoice, type ModelItem, type ServerFrame } from './protocol.js'
 import { interviewPrompt } from './interview.js'
 import { expandPromptTemplate, loadCustomPrompts } from './prompts.js'
+import { buildSkillPrompt, createSkillScaffold, discoverSkills, findSkill, isValidSkillSlug } from '../core/skills.js'
 import { exportTranscriptHtml, exportTranscriptMarkdown, loadLocalImageAttachment } from './transcript-tools.js'
 import type { CommandInfo } from './complete.js'
 import type { PickerSpec } from './picker.js'
@@ -177,7 +178,7 @@ export function bind(app: App, frame: ServerFrame, commands?: Commands): void {
 }
 
 /** The /commands the terminal handles itself. Anything else — "/Users/me/x" included — is sent as text. */
-export const COMMANDS = ['new', 'sessions', 'resume', 'rename', 'pin', 'tenant', 'interview', 'prompts', 'memory', 'remember', 'recall', 'forget', 'watches', 'status', 'stats', 'export', 'attach', 'edit', 'theme', 'compact', 'bell', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
+export const COMMANDS = ['new', 'sessions', 'resume', 'rename', 'pin', 'tenant', 'interview', 'prompts', 'skills', 'memory', 'remember', 'recall', 'forget', 'watches', 'status', 'stats', 'export', 'attach', 'edit', 'theme', 'compact', 'bell', 'copy', 'usage', 'clear', 'help', 'quit', 'exit', 'model'] as const
 export type CommandName = (typeof COMMANDS)[number]
 
 const NO_ARG_COMMANDS = new Set<CommandName>(['new', 'prompts', 'watches', 'status', 'stats', 'edit', 'compact', 'usage', 'clear', 'help', 'quit', 'exit'])
@@ -195,22 +196,30 @@ export function parseCommand(text: string): { name: CommandName; args: string } 
   return { name: name as CommandName, args }
 }
 
-/** Which commands need an argument. /tenant, /model and /theme take one they can do without: chosen from the list, they run. */
+/** Which commands need an argument. /tenant, /model, /skills and /theme take one they can do without: chosen from the list, they run. */
 const TAKES_ARGS: Record<CommandName, boolean> = {
-  new: false, sessions: false, resume: true, rename: true, pin: false, tenant: false, interview: true, prompts: false,
+  new: false, sessions: false, resume: true, rename: true, pin: false, tenant: false, interview: true, prompts: false, skills: false,
   memory: false, remember: true, recall: true, forget: true, watches: false, status: false, stats: false, export: false, attach: true, edit: false,
   theme: false, compact: false, bell: false, copy: false,
   usage: false, clear: false, help: false, quit: false, exit: false, model: false,
 }
 
 /** What each command takes and does: the source of /help, `/` completion, and `Ctrl+P` Command Palette. */
-export function commandInfo(workspace?: string): CommandInfo[] {
+export function commandInfo(workspace?: string, opts: { includeGlobal?: boolean } = {}): CommandInfo[] {
   const words = t().commands
   const base: CommandInfo[] = COMMANDS.map((name) => {
     const w: { usage?: string; hint: string } = words[name]
     return { name, ...(w.usage !== undefined ? { usage: w.usage } : {}), hint: w.hint, args: TAKES_ARGS[name] }
   })
   if (workspace) {
+    for (const s of discoverSkills(workspace, { includeGlobal: opts.includeGlobal ?? true })) {
+      base.push({
+        name: `s:${s.slug}`,
+        usage: '[request]',
+        hint: `[skill] ${s.description}`,
+        args: false,
+      })
+    }
     for (const p of loadCustomPrompts(workspace)) {
       base.push({
         name: `p:${p.name}`,
@@ -225,38 +234,52 @@ export function commandInfo(workspace?: string): CommandInfo[] {
 
 const column = (text: string, width: number) => text + ' '.repeat(Math.max(1, width - stringWidth(text)))
 
-/** /help: width-aware command grid (2 columns when room >= 70, single column on narrow screens), then keys. */
+const HELP_GROUPS: ReadonlyArray<{ title: string; names: readonly CommandName[] }> = [
+  { title: 'Chat & sessions', names: ['new', 'sessions', 'resume', 'rename', 'pin', 'model', 'tenant', 'interview'] },
+  { title: 'Memory & skills', names: ['skills', 'prompts', 'memory', 'remember', 'recall', 'forget'] },
+  { title: 'Tools & files', names: ['attach', 'edit', 'copy', 'export', 'watches'] },
+  { title: 'Display & system', names: ['status', 'stats', 'usage', 'theme', 'compact', 'bell', 'clear', 'help', 'quit'] },
+]
+
+/** /help: grouped width-aware command grid (2 columns when room >= 70, single column on narrow screens), then keys. */
 export function help(room = 84): string {
-  const entries = commandInfo().map((c) => ({
-    label: `/${c.name}${c.usage ? ` ${c.usage}` : ''}`,
-    hint: c.hint,
-  }))
+  const byName = new Map(commandInfo().map((c) => [c.name, c]))
   const rows: string[] = []
-  if (room >= 70) {
-    const colW = Math.floor((room - 1) / 2)
-    const maxLabel = Math.min(19, Math.max(14, Math.floor(colW * 0.52)))
-    const wide = entries.filter((e) => stringWidth(e.label) > maxLabel)
-    const normal = entries.filter((e) => stringWidth(e.label) <= maxLabel)
-    const cell = (e: { label: string; hint: string }) => {
-      const head = column(e.label, Math.min(maxLabel + 1, Math.max(15, stringWidth(e.label) + 1)))
-      const hintRoom = Math.max(6, colW - stringWidth(head))
-      return `${head}${fit(e.hint, hintRoom)}`
+  const formatGroup = (entries: Array<{ label: string; hint: string }>) => {
+    if (room >= 70) {
+      const colW = Math.floor((room - 1) / 2)
+      const maxLabel = Math.min(19, Math.max(14, Math.floor(colW * 0.52)))
+      const wide = entries.filter((e) => stringWidth(e.label) > maxLabel)
+      const normal = entries.filter((e) => stringWidth(e.label) <= maxLabel)
+      const cell = (e: { label: string; hint: string }) => {
+        const head = column(e.label, Math.min(maxLabel + 1, Math.max(15, stringWidth(e.label) + 1)))
+        const hintRoom = Math.max(6, colW - stringWidth(head))
+        return `${head}${fit(e.hint, hintRoom)}`
+      }
+      const half = Math.ceil(normal.length / 2)
+      for (let i = 0; i < half; i++) {
+        const left = cell(normal[i])
+        const right = normal[i + half] !== undefined ? cell(normal[i + half]) : ''
+        rows.push(right !== '' ? `${left}${' '.repeat(Math.max(0, colW - stringWidth(left)))} ${right}` : left)
+      }
+      for (const e of wide) {
+        const hintRoom = Math.max(8, room - stringWidth(e.label) - 2)
+        rows.push(fit(`${e.label}  ${fit(e.hint, hintRoom)}`, room))
+      }
+    } else {
+      for (const e of entries) {
+        const hintRoom = Math.max(8, room - stringWidth(e.label) - 2)
+        rows.push(fit(`${e.label}  ${fit(e.hint, hintRoom)}`, room))
+      }
     }
-    const half = Math.ceil(normal.length / 2)
-    for (let i = 0; i < half; i++) {
-      const left = cell(normal[i])
-      const right = normal[i + half] !== undefined ? cell(normal[i + half]) : ''
-      rows.push(right !== '' ? `${column(left, colW)} ${right}` : left)
-    }
-    for (const e of wide) {
-      const hintRoom = Math.max(8, room - stringWidth(e.label) - 2)
-      rows.push(`${e.label}  ${fit(e.hint, hintRoom)}`)
-    }
-  } else {
-    for (const e of entries) {
-      const hintRoom = Math.max(8, room - stringWidth(e.label) - 2)
-      rows.push(`${e.label}  ${fit(e.hint, hintRoom)}`)
-    }
+  }
+  for (const group of HELP_GROUPS) {
+    rows.push(fit(`[${group.title}]`, room))
+    const entries = group.names
+      .map((n) => byName.get(n))
+      .filter((c): c is CommandInfo => c !== undefined)
+      .map((c) => ({ label: `/${c.name}${c.usage ? ` ${c.usage}` : ''}`, hint: c.hint }))
+    formatGroup(entries)
   }
   return [...rows, '', ...t().helpKeys].join('\n')
 }
@@ -322,6 +345,49 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
 
   return {
     intercept(text) {
+      // Direct skill invocation: `/s:<slug> [request]` or `/skill <slug> [request]` (multiline requests allowed).
+      const trimmedInput = text.trim()
+      const shortSkill = /^\/s:(\S*)(?:[ \t]+([\s\S]*)|\r?\n([\s\S]*))?$/i.exec(trimmedInput)
+      const longSkill = shortSkill === null
+        ? /^\/skill(?:(?:[ \t]+(\S+)(?:[ \t]+([\s\S]*)|\r?\n([\s\S]*))?)|\r?\n[\s\S]*)?$/i.exec(trimmedInput)
+        : null
+      if (shortSkill !== null || longSkill !== null) {
+        const rawSlug = ((shortSkill !== null ? shortSkill[1] : longSkill![1]) ?? '').trim().toLowerCase()
+        const rawArgs = (shortSkill !== null ? (shortSkill[2] ?? shortSkill[3] ?? '') : (longSkill![2] ?? longSkill![3] ?? '')).trim()
+        if (rawSlug === '') {
+          app.notice(t().skillUsage, 'error')
+          return true
+        }
+        if (!isValidSkillSlug(rawSlug)) {
+          app.notice(t().unknownSkill(rawSlug.slice(0, 48)), 'error')
+          return true
+        }
+        if (app.status.workspace === '') {
+          app.notice(t().notConnected, 'error')
+          app.editor.set(text)
+          app.terminal.requestRender(true)
+          return true
+        }
+        const skill = findSkill(app.status.workspace, rawSlug, { includeGlobal: link.tenant === undefined })
+        if (skill === null) {
+          app.notice(t().unknownSkill(rawSlug), 'error')
+          return true
+        }
+        const built = buildSkillPrompt(skill, rawArgs)
+        if ('error' in built) {
+          app.notice(built.error, 'error')
+          return true
+        }
+        const firstLineArg = rawArgs.split(/\r?\n/, 1)[0].trim()
+        const display = firstLineArg !== ''
+          ? `/s:${skill.slug} ${firstLineArg}${rawArgs.includes('\n') ? ' …' : ''}`
+          : `/s:${skill.slug}`
+        if (!app.sendAs(display, built.prompt)) {
+          app.editor.set(text)
+          app.terminal.requestRender(true)
+        }
+        return true
+      }
       // Custom workspace slash prompts: `/p:<slug> [args]`
       const customMatch = /^\/p:([a-z0-9][a-z0-9_-]{0,47})(?:\s+(.*))?$/is.exec(text.trim())
       if (customMatch !== null) {
@@ -450,6 +516,41 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
                 app.terminal.requestRender(true)
               } else {
                 app.sendAs(`/p:${p.name}`, p.body)
+              }
+            },
+          })
+          break
+        }
+        case 'skills': {
+          if (app.status.workspace === '') { app.notice(t().notConnected, 'error'); break }
+          const newMatch = /^new(?:\s+(\S+)(?:\s+([\s\S]*))?)?$/i.exec(args)
+          if (newMatch !== null) {
+            const slug = (newMatch[1] ?? '').trim()
+            if (slug === '') { app.notice(t().skillNewUsage, 'error'); break }
+            const created = createSkillScaffold(app.status.workspace, slug, (newMatch[2] ?? '').trim())
+            if ('error' in created) app.notice(created.error, 'error')
+            else app.notice(t().skillCreated(created.slug, created.relPath), 'ok')
+            break
+          }
+          const items = discoverSkills(app.status.workspace, { includeGlobal: link.tenant === undefined, fresh: true })
+          if (items.length === 0) { app.notice(t().noSkills, 'info'); break }
+          app.openPicker({
+            title: t().pickSkill,
+            modal: true,
+            ...(args !== '' ? { initialQuery: args } : {}),
+            rows: items.map((s) => ({
+              label: `/s:${s.slug}`,
+              detail: `${s.source === 'global' ? '[global] ' : ''}${s.description}`,
+            })),
+            onPick: (i) => {
+              const s = items[i]
+              if (s === undefined) return
+              const built = buildSkillPrompt(s, '')
+              if ('error' in built) {
+                app.notice(built.error, 'error')
+              } else if (!app.sendAs(`/s:${s.slug}`, built.prompt)) {
+                app.editor.set(`/s:${s.slug}`)
+                app.terminal.requestRender(true)
               }
             },
           })
