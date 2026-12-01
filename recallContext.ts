@@ -31,8 +31,23 @@ interface PreparedRow {
   lower: string
   flatText: string
   tokens: Set<string>
+  entities: Set<string>
   charLen: number
   tsMs: number
+}
+
+/**
+ * Extract high-signal technical/project entities (`#123`, `PR-42`, `snake_case`, `kebab-case`,
+ * `@handle`, backticked symbols) so lexical recall gets exact entity boosts without a vector DB.
+ */
+export function extractEntities(text: string): string[] {
+  const out = new Set<string>()
+  const re = /(?<![A-Za-z0-9_.-])(?:#\d{1,7}\b|@[a-zA-Z0-9_-]{2,32}\b)|\b[A-Z]{2,10}-\d{1,6}\b|`([^`\n]{2,48})`|\b[a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+\b|\b[a-zA-Z][a-zA-Z0-9]*(?:-[a-zA-Z0-9]+){2,}\b|\b(?=[a-zA-Z0-9-]*\d)[a-zA-Z][a-zA-Z0-9]*-[a-zA-Z0-9]+\b/g
+  for (const m of text.matchAll(re)) {
+    const raw = (m[1] ?? m[0]).trim().toLowerCase()
+    if (raw.length >= 2 && raw.length <= 48 && !/^\d{4}-\d{2}-\d{2}$/.test(raw)) out.add(raw)
+  }
+  return [...out]
 }
 const rowCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; ino: number; rows: PreparedRow[] }>()
 const tombstoneCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; ino: number; items: Tombstone[] }>()
@@ -72,6 +87,7 @@ function loadRowsCached(indexPath: string): PreparedRow[] {
           lower,
           flatText: flat(row.text),
           tokens: new Set(words(row.text)),
+          entities: new Set(extractEntities(row.text)),
           charLen: row.text.length,
           tsMs: normalizeTsMs(row.ts),
         })
@@ -297,7 +313,8 @@ export function createRecallContext(options: RecallOptions) {
     search(query: string, limit = 8): Array<{ ts: string; role: string; text: string; score: number }> {
       try {
         const terms = [...new Set(words(query).map(stem))]
-        if (terms.length === 0) return []
+        const queryEntities = extractEntities(query)
+        if (terms.length === 0 && queryEntities.length === 0) return []
         const rows = candidates()
         if (rows.length === 0) return []
         const avgLen = rows.reduce((sum, r) => sum + r.charLen, 0) / rows.length
@@ -310,8 +327,9 @@ export function createRecallContext(options: RecallOptions) {
         const ranked = rows
           .map((entry) => {
             const matched = terms.filter((w) => entry.lower.includes(w))
-            if (matched.length === 0) return { entry, score: 0 }
-            let base = matched.reduce((n, w) => n + idf(w), 0)
+            const entityHits = queryEntities.filter((e) => entry.entities.has(e)).length
+            if (matched.length === 0 && entityHits === 0) return { entry, score: 0 }
+            let base = matched.reduce((n, w) => n + idf(w), 0) + entityHits * 1.2
             if (flatPhrase !== '' && (entry.flatText.includes(flatPhrase) || (stemmedPhrase !== '' && entry.flatText.includes(stemmedPhrase)))) {
               base += 1.5
             }
@@ -352,6 +370,7 @@ export function createRecallContext(options: RecallOptions) {
     block(prompt: string, related: readonly string[] = [], chosen: readonly RecallRow[] = []): string {
       try {
         const query = [...new Set(words(prompt).map(stem))]
+        const queryEntities = extractEntities(prompt)
         // The model's related words: each line matched whole (a phrase split into its words brought in "the" and
         // "back"), a single word by its stem; never a number, one character (it is inside every word that has it), a
         // Latin word of two letters, or a line of more than three words, which is a sentence, not a term.
@@ -359,7 +378,7 @@ export function createRecallContext(options: RecallOptions) {
           const ws = words(line)
           return ws.length === 1 ? stem(ws[0]) : flat(line)
         }))].filter((w) => w.length >= 2 && !query.includes(w) && !/^\d+$/.test(w) && !/^[0-9a-z]{1,2}$/.test(w))
-        if (query.length === 0 && extra.length === 0 && chosen.length === 0) return ''
+        if (query.length === 0 && extra.length === 0 && queryEntities.length === 0 && chosen.length === 0) return ''
         const runs = hanRuns(prompt)
         const rows = candidates()
         if (rows.length === 0) return ''
@@ -367,6 +386,7 @@ export function createRecallContext(options: RecallOptions) {
         const nowMs = (options.now ?? Date.now)()
         // Inverse document frequency: a word in every passage says nothing about which one is meant.
         const df = new Map(query.map((w) => [w, rows.reduce((n, r) => n + (r.lower.includes(w) ? 1 : 0), 0)]))
+        const entityDf = new Map(queryEntities.map((e) => [e, rows.reduce((n, r) => n + (r.entities.has(e) ? 1 : 0), 0)]))
         for (const w of extra) df.set(w, rows.reduce((n, r) => n + (r.flatText.includes(w) ? 1 : 0), 0))
         const idf = (w: string) => Math.log(1 + rows.length / Math.max(1, df.get(w) ?? 0))
         // A word few passages share; two of them in one passage is very likely the same subject.
@@ -395,16 +415,19 @@ export function createRecallContext(options: RecallOptions) {
               for (const pair of run) { if (here.has(pair)) span.push(pair); else close() }
               close()
             }
-            const others = matched.filter((w) => !isHanPair(w) && isRare(w)).length
+            const matchedRare = new Set(matched.filter((w) => !isHanPair(w) && isRare(w)))
+            const others = matchedRare.size
+            const matchedEntities = queryEntities.filter((e) => entry.entities.has(e))
+            const extraEntityDistinctive = matchedEntities.filter((e) => (entityDf.get(e) ?? 0) <= rare && !words(e).map(stem).some((w) => matchedRare.has(w))).length
             // Only the best related word counts, and for half: three of them must not outweigh one of the person's own.
             const widened = widening.filter((w) => entry.flatText.includes(w)).reduce((best, w) => Math.max(best, idf(w) / 2), 0)
-            const rawScore = matched.reduce((n, w) => n + idf(w), 0) + widened
+            const rawScore = matched.reduce((n, w) => n + idf(w), 0) + widened + matchedEntities.length * 1.2
             return {
               row: entry.row,
               tokens: entry.tokens,
               flatText: entry.flatText,
               score: rawScore > 0 ? rawScore * weightOf(entry, avgLen, nowMs) : 0,
-              distinctive: others + spans,
+              distinctive: others + spans + extraEntityDistinctive,
               widened: widened > 0,
               tsMs: entry.tsMs,
             }

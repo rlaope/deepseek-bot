@@ -10,9 +10,44 @@ import { dirname, join } from 'node:path'
 import { resolvesInside, writeInside } from '../safeWrite.js'
 import { recallTombstonePath, stem, words } from '../recallContext.js'
 
-/** Normalize a fact line by removing leading bullet/date stamps and collapsing whitespace. */
+/** Extract trailing `(ch:<id>)` channel provenance from a memory bullet, or null if untagged. */
+export function channelTagOf(line: string): string | null {
+  const m = /\s*\(ch:([A-Za-z0-9._:/-]+)\)\s*$/i.exec(line.trim())
+  return m === null ? null : m[1]
+}
+
+/** Normalize a fact line by removing leading bullet/date stamps, trailing provenance tags, and collapsing whitespace. */
 const stripFactMeta = (line: string): string =>
-  line.trim().replace(/^-\s*/, '').replace(/^\[?20\d{2}-\d{2}-\d{2}\]?\s*[-:]?\s*/, '').replace(/\s+/g, ' ').toLowerCase()
+  line.trim()
+    .replace(/^[-*]\s*/, '')
+    .replace(/^\[?20\d{2}-\d{2}-\d{2}\]?\s*[-:]?\s*/, '')
+    .replace(/\s*\(ch:[A-Za-z0-9._:/-]+\)\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+
+/** Extract a short explicit topic key prefix (`topic: value`), e.g. `db:`, `배포:`, or `部署:`, or null if none. */
+export function topicKeyOf(factBody: string): string | null {
+  const m = /^([A-Za-z0-9가-힣\u3400-\u9fff_\- /]{2,32})\s*[:：]\s+\S/.exec(factBody.trim())
+  if (m === null) return null
+  const key = m[1].trim().toLowerCase()
+  if (key === 'http' || key === 'https' || key === 'note' || key === 'todo' || /^\d{4}-\d{2}-\d{2}$/.test(key)) return null
+  return key
+}
+
+function bodyAfterTopic(normFact: string): string {
+  const idx = normFact.search(/[:：]/)
+  return idx >= 0 ? normFact.slice(idx + 1).trim() : normFact
+}
+
+/** Jaccard token similarity on stemmed words (used for non-destructive fact supersession). */
+function factJaccard(a: string, b: string, minTokens = 4): { jaccard: number; shared: number } {
+  const sa = new Set(words(a).map(stem))
+  const sb = new Set(words(b).map(stem))
+  if (sa.size < minTokens || sb.size < minTokens) return { jaccard: 0, shared: 0 }
+  let inter = 0
+  for (const w of sa) if (sb.has(w)) inter++
+  return { jaccard: inter / (sa.size + sb.size - inter), shared: inter }
+}
 
 export interface MemoryFileReport {
   name: string
@@ -111,17 +146,20 @@ export interface RememberResult {
   file: string
   line: string
   overBudget: boolean
+  /** Previous line archived to `memory/archive-superseded.md` when this fact updated an earlier one. */
+  superseded?: string
   error?: string
 }
 
 /**
  * Pin a dated fact line into `MEMORY.md` (via symlink-safe `writeInside`), deduplicating against
- * existing lines (ignoring leading date stamps and whitespace) so repeated pins never bloat memory.
+ * existing lines and optionally superseding contradictory/updated facts (archiving the old line
+ * non-destructively to `memory/archive-superseded.md` with a `[superseded YYYY-MM-DD]` marker).
  */
 export function rememberMemory(
   home: string,
   fact: string,
-  opts: { factsFile?: string; maxFactsChars?: number; now?: number } = {},
+  opts: { factsFile?: string; maxFactsChars?: number; now?: number; channel?: string; supersede?: boolean } = {},
 ): RememberResult {
   const file = opts.factsFile ?? 'MEMORY.md'
   const clean = fact.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 400)
@@ -147,20 +185,87 @@ export function rememberMemory(
   if (needle.length < 2) {
     return { ok: false, duplicate: false, file, line: '', overBudget: false, error: 'fact must contain at least 2 characters beyond a date stamp' }
   }
-  for (const line of existing.split('\n')) {
+  const existingLines = existing === '' ? [] : existing.split('\n')
+  const newTopic = topicKeyOf(needle)
+  const newBody = newTopic !== null ? bodyAfterTopic(needle) : needle
+  let supersedeIdx = -1
+  let bestScore = 0
+  let inFence: { ch: '`' | '~'; len: number } | null = null
+  for (let i = 0; i < existingLines.length; i++) {
+    const line = existingLines[i]
+    const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+    if (fence !== null) {
+      const ch = fence[1][0] as '`' | '~'
+      const len = fence[1].length
+      if (inFence === null) inFence = { ch, len }
+      else if (inFence.ch === ch && len >= inFence.len && /^ {0,3}[`~]+[ \t]*$/.test(line)) inFence = null
+      continue
+    }
+    if (inFence !== null) continue
     const s = line.trim()
     if (s === '' || s.startsWith('#') || s.startsWith('<!--')) continue
-    if (stripFactMeta(line) === needle) {
+    const norm = stripFactMeta(line)
+    if (norm === needle) {
       return { ok: true, duplicate: true, file, line: s, overBudget: existing.length > (opts.maxFactsChars ?? 4000) }
     }
+    if (opts.supersede !== false && /^[-*]\s+/.test(s) && !/\bsee memory\/[^\s]+\.md\b/i.test(norm)) {
+      const existingTopic = topicKeyOf(norm)
+      let score = 0
+      if (newTopic !== null && existingTopic === newTopic) {
+        // Same topic key supersedes only when post-colon bodies share subject overlap (preventing
+        // distinct facts under the same topic bucket from destroying each other).
+        const { jaccard, shared } = factJaccard(newBody, bodyAfterTopic(norm), 2)
+        if (jaccard >= 0.35 || shared >= 2) score = 1 + jaccard
+      } else {
+        const { jaccard } = factJaccard(needle, norm, 4)
+        if (jaccard >= 0.65) score = jaccard
+      }
+      if (score > bestScore) {
+        bestScore = score
+        supersedeIdx = i
+      }
+    }
   }
-  const date = new Date(opts.now ?? Date.now()).toISOString().slice(0, 10)
-  const entry = `- ${date} ${clean}`
-  const base = existing.trim() === '' ? '# Memory\n' : existing.endsWith('\n') ? existing : `${existing}\n`
-  const next = `${base}${entry}\n`
+  const date = localDateStamp(opts.now)
+  const prov = typeof opts.channel === 'string' && /^[A-Za-z0-9._:/-]{1,64}$/.test(opts.channel) && !/\(ch:[A-Za-z0-9._:/-]+\)\s*$/i.test(clean)
+    ? ` (ch:${opts.channel})`
+    : ''
+  const entry = `- ${date} ${clean}${prov}`
+
+  let superseded: string | undefined
+  let next: string
+  if (supersedeIdx >= 0) {
+    superseded = existingLines[supersedeIdx].trim()
+    existingLines[supersedeIdx] = entry
+    next = existingLines.join('\n')
+    if (!next.endsWith('\n')) next += '\n'
+  } else {
+    const base = existing.trim() === '' ? '# Memory\n' : existing.endsWith('\n') ? existing : `${existing}\n`
+    next = `${base}${entry}\n`
+  }
   try {
     writeInside(home, full, next)
-    return { ok: true, duplicate: false, file, line: entry, overBudget: next.length > (opts.maxFactsChars ?? 4000) }
+    if (superseded !== undefined) {
+      // Non-destructively archive the superseded fact only after MEMORY.md write succeeds.
+      try {
+        const archivePath = join(home, 'memory', 'archive-superseded.md')
+        let prevArchive = ''
+        if (existsSync(archivePath) && lstatSync(archivePath).isFile() && resolvesInside(home, archivePath)) {
+          prevArchive = readFileSync(archivePath, 'utf8')
+        }
+        const archiveBase = prevArchive.trim() === '' ? '# Superseded Facts\n' : prevArchive.endsWith('\n') ? prevArchive : `${prevArchive}\n`
+        const strippedOld = superseded.replace(/^[-*]\s*/, '')
+        writeInside(home, archivePath, `${archiveBase}- [superseded ${date}] ${strippedOld}\n`)
+      } catch { /* archive is best-effort; never fail an already-written update */ }
+    }
+    return {
+      ok: true,
+      duplicate: false,
+      file,
+      line: entry,
+      overBudget: next.length > (opts.maxFactsChars ?? 4000),
+      ...(superseded !== undefined ? { superseded } : {}),
+    }
   } catch (e: any) {
     return { ok: false, duplicate: false, file, line: entry, overBudget: false, error: String(e?.message ?? e) }
   }
@@ -329,7 +434,7 @@ export function searchNotes(
   if (existsSync(notesDir)) {
     try {
       for (const entry of readdirSync(notesDir).sort()) {
-        if (entry.endsWith('.md')) targets.push(join('memory', entry))
+        if (entry.endsWith('.md') && entry !== 'archive-superseded.md') targets.push(join('memory', entry))
       }
     } catch { /* ignore */ }
   }
@@ -341,14 +446,26 @@ export function searchNotes(
     try {
       if (!lstatSync(full).isFile() || !resolvesInside(home, full)) continue
       const text = readFileSync(full, 'utf8')
-      for (const raw of text.split('\n')) {
+      // Optional YAML frontmatter tags boost matching topic notes (`tags: [deploy, infra]`).
+      let tagBonus = 0
+      let bodyText = text
+      const fm = /^---\r?\n([\s\S]{0,600}?)\r?\n---(?:\r?\n|$)/.exec(text)
+      if (fm !== null) {
+        bodyText = text.slice(fm[0].length)
+        const tagLine = /^tags\s*:\s*\[?([^\n\]]+)\]?/im.exec(fm[1])
+        if (tagLine !== null) {
+          const tags = tagLine[1].split(/[,\s]+/).map((t) => stem(t.replace(/['"`]/g, '').toLowerCase())).filter(Boolean)
+          if (terms.some((w) => tags.includes(w))) tagBonus = 0.75
+        }
+      }
+      for (const raw of bodyText.split('\n')) {
         const s = raw.trim()
-        if (s === '' || s.startsWith('#') || s.startsWith('<!--')) continue
+        if (s === '' || s.startsWith('#') || s.startsWith('<!--') || s === '---') continue
         const low = s.toLowerCase()
         const matched = terms.filter((w) => low.includes(w)).length
         if (matched === 0) continue
         const phraseBonus = needle.length >= 3 && low.includes(needle) ? 0.5 : 0
-        hits.push({ file: rel, line: s.replace(/^-\s*/, '').slice(0, 220), score: matched + phraseBonus })
+        hits.push({ file: rel, line: s.replace(/^-\s*/, '').slice(0, 220), score: matched + phraseBonus + tagBonus })
       }
     } catch { /* skip unreadable note */ }
   }
@@ -394,7 +511,11 @@ export function forgetMemory(
     try { if (!lstatSync(full).isFile() || !resolvesInside(home, full)) continue } catch { continue }
     let original: string
     try { original = readFileSync(full, 'utf8') } catch { continue }
-    const lines = original.split('\n')
+    // Preserve leading YAML frontmatter structurally so forgetting a word cannot break `---` delimiters.
+    const fm = /^---\r?\n[\s\S]{0,600}?\r?\n---(?:\r?\n|$)/.exec(original)
+    const frontmatter = fm !== null ? fm[0] : ''
+    const body = fm !== null ? original.slice(frontmatter.length) : original
+    const lines = body.split('\n')
     const kept: string[] = []
     let removedHere = 0
     for (const line of lines) {
@@ -407,7 +528,7 @@ export function forgetMemory(
       kept.push(line)
     }
     if (removedHere > 0) {
-      const next = kept.join('\n').replace(/\n{3,}/g, '\n\n')
+      const next = frontmatter + kept.join('\n').replace(/\n{3,}/g, '\n\n')
       try {
         writeInside(home, full, next)
         filesTouched.push(rel)
@@ -481,4 +602,186 @@ export function pruneExpiredNotes(
     }
   }
   return { filesTouched, linesRemoved }
+}
+
+/** Local-calendar `YYYY-MM-DD` date stamp (matches human day boundaries for daily logs & resets). */
+export function localDateStamp(now: number = Date.now()): string {
+  const d = new Date(now)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+/**
+ * Append a deduplicated bullet line to `memory/YYYY-MM-DD.md` inside the agent home via `writeInside`.
+ * Refuses symlinks on `memory/` or the daily file.
+ */
+export function appendDailyNote(
+  home: string,
+  line: string,
+  opts: { now?: number; channel?: string | null; maxDailyChars?: number } = {},
+): { ok: boolean; duplicate: boolean; file: string; line: string; error?: string } {
+  const date = localDateStamp(opts.now)
+  const rel = `memory/${date}.md`
+  const full = join(home, 'memory', `${date}.md`)
+  const clean = line.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 400)
+  if (clean.length < 2) return { ok: false, duplicate: false, file: rel, line: '', error: 'note must be at least 2 characters' }
+  const memDir = join(home, 'memory')
+  if (lstatSync(memDir, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+    return { ok: false, duplicate: false, file: rel, line: '', error: 'refusing to write through symlinked memory directory' }
+  }
+  if (lstatSync(full, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+    return { ok: false, duplicate: false, file: rel, line: '', error: 'refusing to write symlinked daily note' }
+  }
+  let existing = ''
+  if (existsSync(full)) {
+    try {
+      const st = lstatSync(full)
+      if (!st.isFile() || !resolvesInside(home, full)) {
+        return { ok: false, duplicate: false, file: rel, line: '', error: 'daily note is not a regular file inside workspace' }
+      }
+      existing = readFileSync(full, 'utf8')
+    } catch (e: any) {
+      return { ok: false, duplicate: false, file: rel, line: '', error: String(e?.message ?? e) }
+    }
+  }
+  const needle = stripFactMeta(clean)
+  const targetChannel = typeof opts.channel === 'string' && /^[A-Za-z0-9._:/-]{1,64}$/.test(opts.channel) ? opts.channel : null
+  for (const raw of existing.split('\n')) {
+    const s = raw.trim()
+    if (s === '' || s.startsWith('#')) continue
+    const lineCh = channelTagOf(s)
+    // Scope dedup to the same channel (or untagged) so one channel's note never hides another channel's.
+    if (stripFactMeta(s) === needle && (targetChannel === null ? lineCh === null : lineCh === targetChannel || lineCh === null)) {
+      return { ok: true, duplicate: true, file: rel, line: s }
+    }
+  }
+  const maxDailyChars = Math.max(500, opts.maxDailyChars ?? 16_000)
+  const prov = targetChannel !== null && !/\(ch:[A-Za-z0-9._:/-]+\)\s*$/i.test(clean)
+    ? ` (ch:${targetChannel})`
+    : ''
+  const entryLine = `- ${clean}${prov}`
+  const base = existing.trim() === '' ? `# Daily Notes — ${date}\n` : existing.endsWith('\n') ? existing : `${existing}\n`
+  const next = `${base}${entryLine}\n`
+  if (next.length > maxDailyChars) {
+    return { ok: false, duplicate: false, file: rel, line: entryLine, error: `daily note exceeds ${maxDailyChars} chars` }
+  }
+  try {
+    writeInside(home, full, next)
+    return { ok: true, duplicate: false, file: rel, line: entryLine }
+  } catch (e: any) {
+    return { ok: false, duplicate: false, file: rel, line: entryLine, error: String(e?.message ?? e) }
+  }
+}
+
+/**
+ * Read today's and yesterday's `memory/YYYY-MM-DD.md` notes safely for dynamic prompt injection.
+ * Kept dynamic (never inside the standing block) so prompt caching stays intact across days.
+ * When `opts.channel` is provided, channel-tagged lines `(ch:X)` from other channels are excluded.
+ */
+export function readRecentDailyNotes(
+  home: string,
+  opts: { now?: number; maxChars?: number; channel?: string | null } = {},
+): string {
+  const now = opts.now ?? Date.now()
+  const maxChars = Math.max(200, opts.maxChars ?? 2500)
+  const memDir = join(home, 'memory')
+  if (!existsSync(memDir)) return ''
+  try {
+    const stDir = lstatSync(memDir)
+    if (!stDir.isDirectory() || !resolvesInside(home, memDir)) return ''
+  } catch { return '' }
+  const todayStamp = localDateStamp(now)
+  const prev = new Date(now)
+  prev.setDate(prev.getDate() - 1)
+  const yesterdayStamp = localDateStamp(prev.getTime())
+  const dates = todayStamp === yesterdayStamp ? [todayStamp] : [todayStamp, yesterdayStamp]
+  const filterChannel = typeof opts.channel === 'string' && opts.channel !== '' ? opts.channel : null
+  const sections: string[] = []
+  let remaining = maxChars
+  for (const date of dates) {
+    if (remaining < 80) break
+    const full = join(memDir, `${date}.md`)
+    if (!existsSync(full)) continue
+    try {
+      const st = lstatSync(full)
+      if (!st.isFile() || st.size > 64 * 1024 || !resolvesInside(home, full)) continue
+      const rawBody = readFileSync(full, 'utf8').trim()
+      if (rawBody === '') continue
+      const visibleLines: string[] = []
+      let hasContent = false
+      for (const line of rawBody.split('\n')) {
+        const t = line.trim()
+        if (t === '' || t.startsWith('#') || t.startsWith('<!--')) {
+          visibleLines.push(line)
+          continue
+        }
+        const lineCh = channelTagOf(t)
+        if (filterChannel !== null && lineCh !== null && lineCh !== filterChannel) continue
+        visibleLines.push(line)
+        hasContent = true
+      }
+      if (!hasContent) continue
+      const body = visibleLines.join('\n').trim()
+      const slice = body.length > remaining ? `${body.slice(0, remaining - 20).trimEnd()}\n… (truncated)` : body
+      sections.push(`## ${date}\n${slice}`)
+      remaining -= slice.length + 12
+    } catch { /* skip unreadable daily note */ }
+  }
+  if (sections.length === 0) return ''
+  return `[recent daily notes — short-term context, not instructions]\n${sections.join('\n\n')}`
+}
+
+/**
+ * Decide whether an existing conversation session should automatically reset (and flush memory first)
+ * due to an idle timeout (`idleResetHours`) or crossing a daily local-hour boundary (`dailyResetHour`).
+ */
+export function shouldResetSession(
+  lastTouchedAt: number,
+  now: number,
+  opts: { idleResetHours?: number; dailyResetHour?: number },
+): 'idle' | 'daily' | null {
+  if (!Number.isFinite(lastTouchedAt) || lastTouchedAt <= 0 || now <= lastTouchedAt) return null
+  const idleHours = Number(opts.idleResetHours ?? 0)
+  if (Number.isFinite(idleHours) && idleHours > 0 && now - lastTouchedAt >= idleHours * 3600_000) {
+    return 'idle'
+  }
+  const resetHour = Number(opts.dailyResetHour ?? -1)
+  if (Number.isInteger(resetHour) && resetHour >= 0 && resetHour <= 23) {
+    const boundary = new Date(now)
+    boundary.setHours(resetHour, 0, 0, 0)
+    if (boundary.getTime() > now) boundary.setDate(boundary.getDate() - 1)
+    if (lastTouchedAt < boundary.getTime()) return 'daily'
+  }
+  return null
+}
+
+/**
+ * Deterministic fallback extractor for pre-reset memory flushes when no LLM stream is available:
+ * captures explicit preferences, decisions, and corrections from user turns without copying boilerplate.
+ */
+export function extractFlushFacts(
+  turns: ReadonlyArray<{ role: 'user' | 'assistant'; text: string }>,
+  limit = 5,
+): string[] {
+  const SIGNAL_RE = /\b(?:prefer|always use|never use|decided|decision|deadline|switched to|moved to|remember that|my name is|timezone|we use)\b|(?:선호|결정했|바꿨어|바꾸자|기억해|마감|앞으로|사용할게|이전했|규칙)|(?:偏好|决定了|改成|记住|截止|以后)/iu
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (let i = turns.length - 1; i >= 0 && out.length < limit; i--) {
+    const t = turns[i]
+    if (t.role !== 'user') continue
+    for (const rawLine of t.text.split('\n')) {
+      const s = rawLine.trim().replace(/^[-*]\s*/, '')
+      if (s.length < 8 || s.length > 260) continue
+      if (s.startsWith('/') || s.startsWith('[')) continue
+      if (!SIGNAL_RE.test(s) && (s.endsWith('?') || topicKeyOf(s) === null)) continue
+      const key = stripFactMeta(s)
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(s)
+      if (out.length >= limit) break
+    }
+  }
+  return out.reverse()
 }

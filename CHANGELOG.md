@@ -7,6 +7,24 @@ the caveat about version numbers is at the bottom.
 
 ### Added
 
+- **Next-generation agentic memory architecture (v0.15)**:
+  - Added daily episodic notes (`memory/YYYY-MM-DD.md` via `appendDailyNote` / `readRecentDailyNotes` in `core/memory.ts`)
+    with dynamic today + yesterday prompt injection (`dailyNotes`, `maxDailyNoteChars`) that never invalidates the
+    standing prompt-cache digest.
+  - Added non-destructive fact supersession & channel provenance (`rememberMemory` in `core/memory.ts`): matching
+    `<topic>:` keys or high-Jaccard overlaps replace stale entries in place in `MEMORY.md` and archive superseded
+    versions into `memory/archive-superseded.md`.
+  - Added sleep-time memory consolidation ("Dreaming", `core/dream.ts`, chat `/dream`, TUI `/memory dream`, and
+    opt-in `dreamIntervalHours`) that harvests old daily notes and channel-scoped episodic recall (respecting
+    tombstones), promotes & supersedes into `MEMORY.md`, spills over-budget topic clusters into `memory/topic-<slug>.md`
+    with YAML frontmatter `tags:`, and archives old daily notes into `memory/archive/`.
+  - Added automatic session idle/daily reset (`sessionIdleResetHours`, `sessionDailyResetHour`) and silent pre-reset
+    memory flush (`preResetMemoryFlush`) on `/new` and automatic resets to preserve durable facts into today's daily log
+    before resetting the session.
+  - Added entity & frontmatter-tag recall boosting (`extractEntities` in `recallContext.ts` for `#123`, `PR-42`,
+    `@handle`, backticked symbols, `snake_case`, `kebab-case`, plus YAML `tags:` boosting in `searchNotes`).
+  - Added host-side incremental session-log parse caching (`$DSH_HOME/recall/parse-cache.v1.json` + `--full` flag in
+    `recall/deepbot-recall.ts`) so unchanged zstd session logs skip redundant decompression on scheduled refreshes.
 - **OpenClaw-inspired messenger gateway UX (v0.14)**:
   - Added opt-in inbound message debouncing & coalescing (`core/debounce.ts`, `inboundDebounceMs`) to batch rapid
     consecutive text messages from the same sender into a single agent turn while flushing commands, approvals,

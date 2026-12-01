@@ -62,6 +62,7 @@ jobs:
       - run: node test/v12-messaging-ux.test.ts
       - run: node test/v13-gate-perf.test.ts
       - run: node test/v14-openclaw-ux.test.ts
+      - run: node test/v15-agentic-memory.test.ts
       - run: node test/secrets.test.ts .
       # The scenario harness (test/run-scenario.ts) boots a real profile and is
       # deliberately NOT run here: it needs a harness installation and a model
@@ -129,4 +130,5 @@ jobs:
       - run: node test/v12-messaging-ux.test.ts
       - run: node test/v13-gate-perf.test.ts
       - run: node test/v14-openclaw-ux.test.ts
+      - run: node test/v15-agentic-memory.test.ts
       - run: node test/secrets.test.ts .

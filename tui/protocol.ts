@@ -50,7 +50,7 @@ export type ClientFrame =
   | { type: 'rename'; title: string }
   | { type: 'pin'; pinned?: boolean }
   | { type: 'history' }
-  | { type: 'memory'; action?: 'compact' }
+  | { type: 'memory'; action?: 'compact' | 'dream' }
   | { type: 'remember'; fact: string }
   | { type: 'recall'; query: string }
   | { type: 'forget'; query: string }

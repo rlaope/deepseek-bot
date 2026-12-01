@@ -14,6 +14,7 @@ export type ChatCommand =
   | { kind: 'memory' }
   | { kind: 'watches' }
   | { kind: 'compact' }
+  | { kind: 'dream' }
   | { kind: 'help' }
 
 const THINK_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'default', 'reset'])
@@ -52,6 +53,8 @@ export function parseChatCommand(text: string, botName?: string | null): ChatCom
       return arg === '' ? { kind: 'watches' } : null
     case 'compact':
       return arg === '' ? { kind: 'compact' } : null
+    case 'dream':
+      return arg === '' ? { kind: 'dream' } : null
     case 'help':
       return arg === '' ? { kind: 'help' } : null
     default:
@@ -72,6 +75,7 @@ export function formatChatHelp(): string {
     '- `/status` — show gateway health, active turns, and current route',
     '- `/memory` — inspect `SOUL.md` / `USER.md` / `MEMORY.md` budgets and recall index stats',
     '- `/compact` — deduplicate repeated facts in `MEMORY.md`',
+    '- `/dream` — consolidate daily notes & episodic recall into `MEMORY.md`',
     '- `/watches` — list active watches and alert counts',
     '- `/help` — show this list',
   ].join('\n')

@@ -27,10 +27,11 @@ export function memoryIndex(cwd: string, maxMemoryChars: number): string {
   const lines: string[] = []
   try {
     for (const file of readdirSync(dir).sort()) {
-      if (!file.endsWith('.md')) continue
+      if (!file.endsWith('.md') || file === 'archive-superseded.md') continue
       const text = readTextIfPresent(join(dir, file), maxMemoryChars)
       if (text === null) continue
-      const first = text.split('\n').find((l) => l.trim() !== '' && !l.trim().startsWith('<!--')) ?? ''
+      const body = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+      const first = body.split('\n').find((l) => l.trim() !== '' && !l.trim().startsWith('<!--')) ?? ''
       lines.push(`- memory/${file} — ${first.trim().slice(0, 100)}`)
     }
   } catch { /* a missing notes directory is normal */ }
