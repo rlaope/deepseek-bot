@@ -1,6 +1,8 @@
 ---
 name: deep-research
 description: Run a structured multi-source technical or market investigation with explicit sources, tradeoffs, and verified vs unverified claims.
+input: "topic or comparison question"
+triggers: [deep research, 딥 리서치, 심층 조사, 심층 리서치, 비교 리서치, 深度调研]
 ---
 
 # Deep Research

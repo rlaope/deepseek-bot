@@ -1,6 +1,7 @@
 ---
 name: daily-brief
 description: Synthesize today's priorities, recent daily notes, MEMORY.md context, and HEARTBEAT checklist into a crisp briefing.
+triggers: [daily brief, morning brief, 오늘 브리핑, 아침 브리핑, 데일리 브리프, 오늘 할 일 정리, 每日简报]
 ---
 
 # Daily Brief

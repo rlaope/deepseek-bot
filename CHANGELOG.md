@@ -7,6 +7,19 @@ the caveat about version numbers is at the bottom.
 
 ### Added
 
+- **Zero-friction natural skill activation & one-click UX (v0.18)**:
+  - Added compact standing `[available skills]` index (`skillsIndex()` in `core/skills.ts`, prompt-cache safe, workspace-only)
+    and deterministic natural-language auto-matching (`matchSkillForMessage()` + soft dynamic `[suggested skill: <slug>]`
+    block, `autoSkills: true` default) so users can simply ask naturally (e.g. `"오늘 브리핑 해줘"`, `"회의록 정리해줘"`,
+    `"weekly review"`, `"deep research"`) without memorizing `/s:<name>` commands.
+  - Added multilingual `triggers:` and optional `input:` frontmatter metadata to `core/skills.ts` and the 4 bundled
+    starter skills (`daily-brief`, `meeting-notes`, `weekly-review`, `deep-research`), plus procedural skill guidance in
+    `agent/AGENTS.md`.
+  - Added one-click chat execution buttons (`skill:<slug>`, `<= 54` bytes for Slack/Discord/Telegram) on `/skills` replies
+    with `handleAction` dispatch, double-click debouncing, and strict tenant/allowlist isolation.
+  - Added `Alt+S` instant skills launcher shortcut in `dsh` (`tui/app.ts`), smart run-vs-prefill picker behavior in
+    `tui/cli.ts` (zero-arg skills run on Enter; `input:`-annotated skills prefill `/s:<name> ` into the editor), and
+    updated welcome/shortcut hints (`tui/strings.ts`).
 - **First-class Skills UX & streamlined ergonomics (v0.17)**:
   - Added `core/skills.ts` for skill discovery, safe invocation, and scaffolding matching DeepSeek Harness's native
     `skill-filesystem` roots (workspace `.dsh/skills` & `.agents/skills`, plus host global `$DSH_HOME/skills` &

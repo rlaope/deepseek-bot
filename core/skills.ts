@@ -12,7 +12,7 @@
  */
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { resolvesInside, writeInside } from '../safeWrite.js'
 import { defuse } from './prompt.js'
 
@@ -23,6 +23,10 @@ export interface SkillEntry {
   name: string
   /** Concise one-line description for `/skills`, completion, and Command Palette. */
   description: string
+  /** Optional natural-language trigger phrases from YAML frontmatter `triggers:` for automatic matching. */
+  triggers?: string[]
+  /** Optional input prompt hint from YAML frontmatter `input:` (prefills `/s:<slug> ` in TUI picker instead of firing empty). */
+  inputHint?: string
   /** Whether the skill came from the agent's own workspace or the host's global skill roots. */
   source: 'workspace' | 'global'
   /** Absolute path to the skill Markdown file. */
@@ -105,9 +109,131 @@ function readBoundedRegularFile(
   }
 }
 
-function parseSkillMeta(rawText: string, fallbackSlug: string): { name: string; description: string } {
+function stripYamlInlineComment(raw: string): string {
+  let quote: '"' | "'" | null = null
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"') { i++; continue }
+      if (ch === quote) quote = null
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) {
+      return raw.slice(0, i).trimEnd()
+    }
+  }
+  return raw.trimEnd()
+}
+
+function splitYamlFlowItems(inner: string): string[] {
+  const items: string[] = []
+  let cur = ''
+  let quote: '"' | "'" | null = null
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"' && i + 1 < inner.length) {
+        cur += inner[++i]
+        continue
+      }
+      if (ch === quote) { quote = null; continue }
+      cur += ch
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (ch === ',') {
+      items.push(cur)
+      cur = ''
+    } else if (ch === '#' && (i === 0 || /\s/.test(inner[i - 1]))) {
+      // Skip comment to end of line inside multiline flow lists
+      const nl = inner.indexOf('\n', i)
+      if (nl === -1) break
+      i = nl
+    } else {
+      cur += ch
+    }
+  }
+  if (cur.trim() !== '') items.push(cur)
+  return items
+}
+
+function parseTriggersFromFrontmatter(fmBody: string): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const add = (raw: string) => {
+    const uncommented = stripYamlInlineComment(raw).trim()
+    const unquoted = uncommented.replace(/^(['"])(.*)\1$/, '$2')
+    const cleaned = cleanSingleLine(unquoted, 60)
+    const key = cleaned.toLowerCase()
+    if (cleaned === '' || key === 'null' || key === '~' || seen.has(key) || out.length >= 16) return
+    seen.add(key)
+    out.push(cleaned)
+  }
+  const lines = fmBody.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^triggers\s*:\s*(.*)$/i.exec(lines[i])
+    if (m === null) continue
+    const rest = stripYamlInlineComment(m[1]).trim()
+    if (rest.startsWith('[')) {
+      // Collect single-line or multiline flow sequence `[a, "b, c", ...]` quote-aware
+      let buf = rest.slice(1)
+      let j = i
+      let quote: '"' | "'" | null = null
+      let closed = false
+      let inner = ''
+      while (!closed) {
+        for (let k = 0; k < buf.length; k++) {
+          const ch = buf[k]
+          if (quote !== null) {
+            if (ch === '\\' && quote === '"' && k + 1 < buf.length) { inner += ch + buf[++k]; continue }
+            if (ch === quote) quote = null
+            inner += ch
+          } else if (ch === '"' || ch === "'") {
+            quote = ch
+            inner += ch
+          } else if (ch === ']') {
+            closed = true
+            break
+          } else {
+            inner += ch
+          }
+        }
+        if (closed) break
+        j++
+        if (j >= lines.length) break
+        inner += '\n'
+        buf = lines[j]
+      }
+      if (closed) {
+        for (const part of splitYamlFlowItems(inner)) add(part)
+      }
+      return out
+    }
+    if (rest !== '' && !BLOCK_SCALAR_RE.test(rest)) {
+      for (const part of splitYamlFlowItems(rest)) add(part)
+    } else {
+      for (let j = i + 1; j < lines.length; j++) {
+        const trimmedLine = lines[j].trim()
+        if (trimmedLine === '' || trimmedLine.startsWith('#')) continue
+        const item = /^\s*-\s+(.+)$/.exec(lines[j])
+        if (item === null) break
+        add(item[1])
+      }
+    }
+    break
+  }
+  return out
+}
+
+function parseSkillMeta(rawText: string, fallbackSlug: string): {
+  name: string
+  description: string
+  triggers?: string[]
+  inputHint?: string
+} {
   let name = fallbackSlug
   let description = ''
+  let triggers: string[] | undefined
+  let inputHint: string | undefined
   let body = rawText.replace(/^\uFEFF/, '')
   const fm = FRONTMATTER_RE.exec(body)
   if (fm !== null) {
@@ -123,6 +249,13 @@ function parseSkillMeta(rawText: string, fallbackSlug: string): { name: string; 
       const cleaned = cleanSingleLine(descMatch[1].trim().replace(/^['"]|['"]$/g, ''), 140)
       if (cleaned !== '' && !BLOCK_SCALAR_RE.test(cleaned)) description = cleaned
     }
+    const inputMatch = /^input\s*:\s*([^\r\n]+)/im.exec(fmBody)
+    if (inputMatch !== null) {
+      const cleaned = cleanSingleLine(inputMatch[1].trim().replace(/^['"]|['"]$/g, ''), 80)
+      if (cleaned !== '' && !BLOCK_SCALAR_RE.test(cleaned)) inputHint = cleaned
+    }
+    const parsedTriggers = parseTriggersFromFrontmatter(fmBody)
+    if (parsedTriggers.length > 0) triggers = parsedTriggers
   }
   if (description === '') {
     for (const raw of body.split('\n')) {
@@ -133,7 +266,12 @@ function parseSkillMeta(rawText: string, fallbackSlug: string): { name: string; 
     }
   }
   if (description === '') description = `Run ${name} skill`
-  return { name, description }
+  return {
+    name,
+    description,
+    ...(triggers !== undefined ? { triggers } : {}),
+    ...(inputHint !== undefined ? { inputHint } : {}),
+  }
 }
 
 function skillRootsFor(home: string, opts: DiscoverSkillsOptions): Array<{ dir: string; source: 'workspace' | 'global'; containmentRoot: string }> {
@@ -169,8 +307,17 @@ function readSkillCandidate(
 ): SkillEntry | null {
   const read = readBoundedRegularFile(containmentRoot, filePath, MAX_SKILL_BYTES)
   if ('code' in read) return null
-  const { name, description } = parseSkillMeta(read.text, slug)
-  return { slug, name, description, source, path: filePath, root: containmentRoot }
+  const { name, description, triggers, inputHint } = parseSkillMeta(read.text, slug)
+  return {
+    slug,
+    name,
+    description,
+    ...(triggers !== undefined ? { triggers } : {}),
+    ...(inputHint !== undefined ? { inputHint } : {}),
+    source,
+    path: filePath,
+    root: containmentRoot,
+  }
 }
 
 /** Discover valid skills across workspace and (optionally) global roots, deduplicated by precedence. */
@@ -366,6 +513,157 @@ export function createSkillScaffold(
   }
 }
 
+/** Filter discovered skills by optional query string (slug, name, description, or triggers). */
+export function filterSkills(skills: readonly SkillEntry[], query = ''): SkillEntry[] {
+  const q = query.trim().toLowerCase()
+  if (q === '') return skills.slice()
+  return skills.filter((s) =>
+    s.slug.includes(q)
+    || s.name.toLowerCase().includes(q)
+    || s.description.toLowerCase().includes(q)
+    || (s.triggers?.some((tr) => tr.toLowerCase().includes(q)) ?? false))
+}
+
+const ASCII_WORD_CHAR_RE = /[a-z0-9_-]/
+
+function phraseMatches(normText: string, phrase: string): boolean {
+  const clean = phrase.trim().toLowerCase().replace(/\s+/g, ' ')
+  if (clean === '') return false
+  const hasNonAscii = /[^\x00-\x7f]/.test(clean)
+  if (hasNonAscii ? clean.length < 2 : clean.length < 3) return false
+  const needStartBoundary = ASCII_WORD_CHAR_RE.test(clean[0])
+  const needEndBoundary = ASCII_WORD_CHAR_RE.test(clean[clean.length - 1])
+  let pos = 0
+  while (pos <= normText.length - clean.length) {
+    const idx = normText.indexOf(clean, pos)
+    if (idx === -1) return false
+    const startOk = !needStartBoundary || idx === 0 || !ASCII_WORD_CHAR_RE.test(normText[idx - 1])
+    const endIdx = idx + clean.length
+    const endOk = !needEndBoundary || endIdx === normText.length || !ASCII_WORD_CHAR_RE.test(normText[endIdx])
+    if (startOk && endOk) return true
+    pos = idx + 1
+  }
+  return false
+}
+
+/**
+ * Deterministically match a natural-language user message to an installed skill so users do not
+ * need to memorize `/s:<name>` commands. Workspace skills match on explicit `triggers:` or exact
+ * slug/phrase; global skills match only on explicit `triggers:` to prevent noisy false positives.
+ * Returns `null` when no skill matches clearly or when top candidates tie ambiguously.
+ */
+export function matchSkillForMessage(text: string, skills: readonly SkillEntry[]): SkillEntry | null {
+  const trimmed = text.trim()
+  if (
+    trimmed === ''
+    || trimmed.startsWith('/')
+    || trimmed.startsWith('[active skill:')
+    || trimmed.startsWith('[proactive heartbeat')
+    || trimmed.startsWith('[webhook event')
+    || trimmed.startsWith('(sent ')
+  ) return null
+  // For very long messages (e.g. pasted articles/logs), scan only the leading instruction and trailing ask
+  // so triggers buried inside quoted documents do not hijack unrelated requests.
+  const clipped = trimmed.length > 2500
+    ? `${trimmed.slice(0, 1500)} ${trimmed.slice(-500)}`
+    : trimmed
+  const normText = clipped.toLowerCase().replace(/\s+/g, ' ')
+
+  let best: SkillEntry | null = null
+  let bestScore = 0
+  let tied = false
+
+  for (const s of skills) {
+    let score = 0
+    if (Array.isArray(s.triggers)) {
+      for (const tr of s.triggers) {
+        if (phraseMatches(normText, tr)) {
+          score = Math.max(score, 25 + Math.min(20, tr.trim().length))
+        }
+      }
+    }
+    if (s.source === 'workspace' && s.slug.length >= 4) {
+      const spaced = s.slug.replace(/[-_]+/g, ' ')
+      if (phraseMatches(normText, s.slug) || (spaced !== s.slug && phraseMatches(normText, spaced))) {
+        score = Math.max(score, 10 + Math.min(8, s.slug.length))
+      }
+    }
+    if (score === 0) continue
+    const weighted = score * 2 + (s.source === 'workspace' ? 1 : 0)
+    if (weighted > bestScore) {
+      best = s
+      bestScore = weighted
+      tied = false
+    } else if (weighted === bestScore) {
+      tied = true
+    }
+  }
+  return tied ? null : best
+}
+
+/**
+ * Compact standing-context index of workspace skills (prompt-cache safe) so the agent naturally
+ * applies installed workflows and can offer to save recurring user workflows into `.dsh/skills/`.
+ */
+export function skillsIndex(home: string, opts: DiscoverSkillsOptions & { maxItems?: number } = {}): string {
+  const maxItems = Math.max(1, Math.min(32, opts.maxItems ?? 16))
+  // Only workspace skills belong in the standing block so hosts with 100+ global skills do not bloat every turn.
+  const ws = discoverSkills(home, { ...opts, includeGlobal: false }).slice(0, maxItems)
+  if (ws.length === 0) return ''
+  const lines = ws.map((s) => {
+    const rel = relative(home, s.path).replace(/\\/g, '/')
+    return `- ${s.slug} (${rel}) — ${s.description}`
+  })
+  return [
+    '[available skills] Reusable workflows in this workspace. Apply one naturally when the user\'s request matches without making them type slash commands; if the user repeats a procedure often, offer to save it as `.dsh/skills/<name>/SKILL.md`:',
+    ...lines,
+  ].join('\n')
+}
+
+/**
+ * Build a soft dynamic guidance block for an auto-matched skill (injected per-turn like dailyNotes/recall
+ * so the standing prompt-cache digest is never invalidated).
+ */
+export function buildSuggestedSkillBlock(skill: SkillEntry, maxBodyChars = 3500): string | null {
+  const safeMax = Number.isFinite(maxBodyChars) ? Math.max(128, Math.floor(maxBodyChars)) : 3500
+  const read = readBoundedRegularFile(skill.root, skill.path, MAX_SKILL_BYTES)
+  if ('code' in read) return null
+  const withoutBom = read.text.replace(/^\uFEFF/, '')
+  const stripped = withoutBom.replace(FRONTMATTER_RE, '').trim()
+  if (stripped === '') return null
+  const body = stripped.length > safeMax
+    ? `${stripped.slice(0, safeMax).trimEnd()}\n…(truncated)`
+    : stripped
+  const label = skill.source === 'global' ? 'This installed skill' : 'This workspace skill'
+  return [
+    `[suggested skill: ${skill.slug}]`,
+    `${label} matches the user's message. Follow its workflow naturally if it fits what they asked (ignore it if they meant something else):`,
+    '',
+    defuse(body),
+  ].join('\n')
+}
+
+/** Build up to 5 one-click chat action buttons (`skill:<slug>`, <= 54 bytes for Telegram/Slack/Discord safety). */
+export function skillActionButtons(
+  skills: readonly SkillEntry[],
+  maxButtons = 5,
+): Array<{ id: string; label: string; style: 'primary' | 'secondary' }> {
+  const cap = Number.isFinite(maxButtons) ? Math.max(1, Math.min(5, Math.floor(maxButtons))) : 5
+  const valid = skills.filter((s) => SLUG_RE.test(s.slug))
+  // Prioritize workspace zero-arg skills first, then workspace input-taking, then global skills.
+  const ordered = [
+    ...valid.filter((s) => s.source === 'workspace' && s.inputHint === undefined),
+    ...valid.filter((s) => s.source === 'workspace' && s.inputHint !== undefined),
+    ...valid.filter((s) => s.source === 'global' && s.inputHint === undefined),
+    ...valid.filter((s) => s.source === 'global' && s.inputHint !== undefined),
+  ].slice(0, cap)
+  return ordered.map((s, idx) => ({
+    id: `skill:${s.slug}`,
+    label: `▶ ${s.slug}`,
+    style: idx === 0 ? 'primary' : 'secondary',
+  }))
+}
+
 /** Format discovered skills cleanly for chat or terminal display. */
 export function formatSkillsList(
   skills: readonly SkillEntry[],
@@ -373,9 +671,7 @@ export function formatSkillsList(
 ): string {
   const md = opts.markdown === true
   const query = (opts.query ?? '').trim().toLowerCase()
-  const filtered = query === ''
-    ? skills
-    : skills.filter((s) => s.slug.includes(query) || s.name.toLowerCase().includes(query) || s.description.toLowerCase().includes(query))
+  const filtered = filterSkills(skills, query)
   if (filtered.length === 0) {
     if (query !== '') {
       const safeQ = query.replace(/`/g, '').slice(0, 48)

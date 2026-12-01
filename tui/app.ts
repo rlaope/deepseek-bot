@@ -1420,6 +1420,10 @@ export class App {
         else if (key.alt && !key.shift && key.ch === 'z') { if (this.editor.undo()) this.showToast(t().undone) }
         else if (key.alt && (key.ch === 'u' || key.ch === 'Z' || (key.shift && key.ch === 'z'))) { if (this.editor.redo()) this.showToast(t().redone) }
         else if (key.alt && key.ch === 'y') { this.copyLastCode(); return }
+        else if (key.alt && key.ch === 's') {
+          if (this.view.kind === 'main' && this.question === null && this.picker === null) this.o.intercept?.('/skills')
+          return
+        }
         // Never a control character (an ESC, a C1 code from CSI u): nothing to see, and it would be sent.
         else if (!/^[\x00-\x1f\x7f-\x9f]$/.test(key.ch ?? '')) this.editor.insert(key.ch ?? '')
         break

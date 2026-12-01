@@ -540,11 +540,20 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
             ...(args !== '' ? { initialQuery: args } : {}),
             rows: items.map((s) => ({
               label: `/s:${s.slug}`,
-              detail: `${s.source === 'global' ? '[global] ' : ''}${s.description}`,
+              detail: `${s.source === 'global' ? '[global] ' : ''}${s.inputHint !== undefined ? '[input] ' : ''}${s.description}`,
             })),
             onPick: (i) => {
               const s = items[i]
               if (s === undefined) return
+              // Input-taking skills (e.g. meeting-notes, deep-research) prefill `/s:<slug> ` so you
+              // can paste notes or type your topic and press Enter; zero-arg skills run on one click.
+              if (s.inputHint !== undefined) {
+                if (app.editor.text !== '') app.editor.recordUndo(app.editor.text)
+                app.editor.set(`/s:${s.slug} `)
+                app.notice(t().skillPrefillHint(s.slug, s.inputHint), 'info')
+                app.terminal.requestRender(true)
+                return
+              }
               const built = buildSkillPrompt(s, '')
               if ('error' in built) {
                 app.notice(built.error, 'error')

@@ -65,6 +65,7 @@ jobs:
       - run: node test/v15-agentic-memory.test.ts
       - run: node test/v16-memory-graph-fallback.test.ts
       - run: node test/v17-skills-ux.test.ts
+      - run: node test/v18-natural-skills-ux.test.ts
       - run: node test/secrets.test.ts .
       # The scenario harness (test/run-scenario.ts) boots a real profile and is
       # deliberately NOT run here: it needs a harness installation and a model
@@ -135,4 +136,5 @@ jobs:
       - run: node test/v15-agentic-memory.test.ts
       - run: node test/v16-memory-graph-fallback.test.ts
       - run: node test/v17-skills-ux.test.ts
+      - run: node test/v18-natural-skills-ux.test.ts
       - run: node test/secrets.test.ts .

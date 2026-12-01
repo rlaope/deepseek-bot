@@ -1,6 +1,8 @@
 ---
 name: meeting-notes
 description: Turn raw meeting notes, chat threads, or voice transcripts into structured Decisions, Action Items, and memory candidates.
+input: "paste meeting notes, thread, or attach a voice note"
+triggers: [meeting notes, 회의록, 회의 정리, 미팅 정리, 미팅 요약, 회의 요약, 会议纪要]
 ---
 
 # Meeting Notes
