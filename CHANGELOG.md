@@ -7,6 +7,25 @@ the caveat about version numbers is at the bottom.
 
 ### Added
 
+- **Skills lifecycle, follow-up chaining, multilingual picker search & woken-turn reliability (v0.19)**:
+  - Added `/skills show <name>` across chat (`core/commands.ts`, `index.ts`) and `dsh` (`tui/cli.ts`) via
+    `formatSkillDetail()` (`core/skills.ts`, symlink-safe, bounded read, zero host-path leakage, tenant-safe)
+    with a one-click `▶ <slug>` button in chat, plus TUI `/skills edit <name>` launching `$EDITOR` safely on
+    workspace skills with immediate discovery-cache invalidation (`clearSkillsCache()`).
+  - Enriched `createSkillScaffold()` with optional `triggers`/`inputHint`/`next` metadata and commented YAML
+    template hints when omitted, and attached a one-click `▶ <slug>` button on chat `/skills new <name>` replies.
+  - Added declarative `next:` YAML frontmatter skill chaining (`followUpSkillButtons()` in `core/skills.ts`):
+    after an explicit (`/s:<name>` / button) or auto-matched (`[suggested skill: <slug>]`) chat turn completes,
+    up to 3 validated, in-scope follow-up buttons (`↪ <slug>`) attach directly to the answer.
+  - Added hidden search keywords (`PickerRow.keywords` in `tui/picker.ts`) so typing multilingual skill triggers
+    (e.g. `브리핑`, `회의록`, `주간`, `리서치`) in `dsh` `Alt+S` / `/skills` immediately matches the right skill.
+  - Fixed 4 background-job / woken-turn reliability gaps from `PLAN.md`: `summarizeTurn(session, firstSeq, endSeq)`
+    isolation + releasing `activeTurns` before `sessions.flush()` + `liveKeyOf` fallback in `deliveryWatcher` so
+    woken answers during flush are delivered; `maxKeptAgents` cap exemption for already-woken finishing replies;
+    `watchJobs()` re-subscription and kept-agent sweep when the `jobs` service reloads; and accurate terminal
+    `busy(key)` while a kept agent awaits a woken turn.
+  - Added real-model acceptance scenario `test/scenarios/auto-skills.json` and hermetic cross-platform regression
+    suite `test/v19-skills-lifecycle-and-woken.test.ts`.
 - **Zero-friction natural skill activation & one-click UX (v0.18)**:
   - Added compact standing `[available skills]` index (`skillsIndex()` in `core/skills.ts`, prompt-cache safe, workspace-only)
     and deterministic natural-language auto-matching (`matchSkillForMessage()` + soft dynamic `[suggested skill: <slug>]`

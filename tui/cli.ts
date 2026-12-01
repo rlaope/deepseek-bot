@@ -3,12 +3,12 @@
  * the tests can import them without starting a terminal.
  */
 import { existsSync } from 'node:fs'
-import { join, resolve, win32 } from 'node:path'
+import { isAbsolute, join, relative, resolve, win32 } from 'node:path'
 import type { App } from './app.js'
 import { expandDshHome, NAME, type ClientFrame, type ConversationItem, type InlineAttachment, type ModelChoice, type ModelItem, type ServerFrame } from './protocol.js'
 import { interviewPrompt } from './interview.js'
 import { expandPromptTemplate, loadCustomPrompts } from './prompts.js'
-import { buildSkillPrompt, createSkillScaffold, discoverSkills, findSkill, isValidSkillSlug } from '../core/skills.js'
+import { buildSkillPrompt, clearSkillsCache, createSkillScaffold, discoverSkills, findSkill, formatSkillDetail, isValidSkillSlug } from '../core/skills.js'
 import { exportTranscriptHtml, exportTranscriptMarkdown, loadLocalImageAttachment } from './transcript-tools.js'
 import type { CommandInfo } from './complete.js'
 import type { PickerSpec } from './picker.js'
@@ -532,6 +532,34 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
             else app.notice(t().skillCreated(created.slug, created.relPath), 'ok')
             break
           }
+          const showMatch = /^show(?:\s+(.*))?$/i.exec(args)
+          if (showMatch !== null) {
+            const slug = (showMatch[1] ?? '').trim()
+            if (slug === '' || /\s/.test(slug)) { app.notice(t().skillShowUsage, 'error'); break }
+            const skill = findSkill(app.status.workspace, slug, { includeGlobal: link.tenant === undefined })
+            if (skill === null) { app.notice(t().unknownSkill(slug), 'error'); break }
+            const detail = formatSkillDetail(skill, { markdown: false })
+            if ('error' in detail) app.notice(detail.error, 'error')
+            else app.card(`skill · /s:${skill.slug}`, detail.text, 'info')
+            break
+          }
+          const editMatch = /^edit(?:\s+(.*))?$/i.exec(args)
+          if (editMatch !== null) {
+            const slug = (editMatch[1] ?? '').trim()
+            if (slug === '' || /\s/.test(slug)) { app.notice(t().skillEditUsage, 'error'); break }
+            if (!isValidSkillSlug(slug)) { app.notice(t().unknownSkill(slug), 'error'); break }
+            const skill = findSkill(app.status.workspace, slug, { includeGlobal: link.tenant === undefined })
+            if (skill === null) { app.notice(t().unknownSkill(slug), 'error'); break }
+            if (skill.source !== 'workspace') { app.notice(t().skillEditGlobalRefused(skill.slug), 'error'); break }
+            const rel = relative(app.status.workspace, skill.path).replace(/\\/g, '/')
+            if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+              app.notice(t().editorFailed(`refusing path outside workspace`), 'error')
+              break
+            }
+            app.openWorkspaceFile(rel, '', false)
+            clearSkillsCache()
+            break
+          }
           const items = discoverSkills(app.status.workspace, { includeGlobal: link.tenant === undefined, fresh: true })
           if (items.length === 0) { app.notice(t().noSkills, 'info'); break }
           app.openPicker({
@@ -541,6 +569,7 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
             rows: items.map((s) => ({
               label: `/s:${s.slug}`,
               detail: `${s.source === 'global' ? '[global] ' : ''}${s.inputHint !== undefined ? '[input] ' : ''}${s.description}`,
+              ...(s.triggers !== undefined && s.triggers.length > 0 ? { keywords: s.triggers.join(' ') } : {}),
             })),
             onPick: (i) => {
               const s = items[i]

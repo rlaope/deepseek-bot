@@ -33,15 +33,17 @@ export function userMessage(content: string | unknown[]) {
 }
 
 /**
- * Fold a session log interval `[firstSeq, session.seq)` into final assistant text,
+ * Fold a session log interval `[firstSeq, endSeq ?? session.seq)` into final assistant text,
  * turn outcome reason, and tool names invoked.
  */
-export function summarizeTurn(session: { seq: number; eventAt: (seq: number) => any }, firstSeq: number): TurnSummary {
+export function summarizeTurn(session: { seq: number; eventAt: (seq: number) => any }, firstSeq: number, endSeq?: number): TurnSummary {
   let started = false
   let text = ''
   let reason: any = undefined
   const toolsUsed: string[] = []
-  const length = session.seq
+  const length = typeof endSeq === 'number' && Number.isFinite(endSeq)
+    ? Math.min(session.seq, Math.max(firstSeq, Math.floor(endSeq)))
+    : session.seq
   for (let seq = firstSeq; seq < length; seq++) {
     const event = session.eventAt(seq)
     if (event === undefined) continue

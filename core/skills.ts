@@ -27,6 +27,8 @@ export interface SkillEntry {
   triggers?: string[]
   /** Optional input prompt hint from YAML frontmatter `input:` (prefills `/s:<slug> ` in TUI picker instead of firing empty). */
   inputHint?: string
+  /** Optional follow-up skill slugs from YAML frontmatter `next:` offered as one-click buttons after a chat turn finishes. */
+  next?: string[]
   /** Whether the skill came from the agent's own workspace or the host's global skill roots. */
   source: 'workspace' | 'global'
   /** Absolute path to the skill Markdown file. */
@@ -55,6 +57,11 @@ const CACHE_TTL_MS = 3000
 const MAX_CACHE_ENTRIES = 16
 
 const discoveryCache = new Map<string, { at: number; items: SkillEntry[] }>()
+
+/** Clear the short-lived skill discovery cache (call after editing or writing skill files). */
+export function clearSkillsCache(): void {
+  discoveryCache.clear()
+}
 
 export function isValidSkillSlug(raw: string): boolean {
   return SLUG_RE.test(raw.trim().toLowerCase())
@@ -156,25 +163,54 @@ function splitYamlFlowItems(inner: string): string[] {
   return items
 }
 
-function parseTriggersFromFrontmatter(fmBody: string): string[] {
+function unquoteYamlScalar(raw: string): string {
+  const uncommented = stripYamlInlineComment(raw).trim()
+  if (uncommented.length >= 2 && uncommented.startsWith('"') && uncommented.endsWith('"')) {
+    let out = ''
+    const inner = uncommented.slice(1, -1)
+    for (let i = 0; i < inner.length; i++) {
+      if (inner[i] === '\\' && i + 1 < inner.length) {
+        const next = inner[++i]
+        if (next === 'n') out += ' '
+        else if (next === 't') out += ' '
+        else if (next === 'r') continue
+        else out += next
+      } else {
+        out += inner[i]
+      }
+    }
+    return out
+  }
+  if (uncommented.length >= 2 && uncommented.startsWith("'") && uncommented.endsWith("'")) {
+    return uncommented.slice(1, -1).replace(/''/g, "'")
+  }
+  return uncommented
+}
+
+function parseYamlListField(
+  fmBody: string,
+  fieldName: 'triggers' | 'next',
+  maxItems: number,
+  maxItemLen: number,
+): string[] {
   const out: string[] = []
   const seen = new Set<string>()
-  const add = (raw: string) => {
-    const uncommented = stripYamlInlineComment(raw).trim()
-    const unquoted = uncommented.replace(/^(['"])(.*)\1$/, '$2')
-    const cleaned = cleanSingleLine(unquoted, 60)
+  const add = (raw: string, preCleaned = false) => {
+    const val = preCleaned ? raw : unquoteYamlScalar(raw)
+    const cleaned = cleanSingleLine(val, maxItemLen)
     const key = cleaned.toLowerCase()
-    if (cleaned === '' || key === 'null' || key === '~' || seen.has(key) || out.length >= 16) return
+    if (cleaned === '' || key === 'null' || key === '~' || seen.has(key) || out.length >= maxItems) return
     seen.add(key)
     out.push(cleaned)
   }
+  const keyRe = fieldName === 'triggers' ? /^triggers\s*:\s*(.*)$/i : /^next\s*:\s*(.*)$/i
   const lines = fmBody.split(/\r?\n/)
   for (let i = 0; i < lines.length; i++) {
-    const m = /^triggers\s*:\s*(.*)$/i.exec(lines[i])
+    const m = keyRe.exec(lines[i])
     if (m === null) continue
     const rest = stripYamlInlineComment(m[1]).trim()
     if (rest.startsWith('[')) {
-      // Collect single-line or multiline flow sequence `[a, "b, c", ...]` quote-aware
+      // Collect single-line or multiline flow sequence `[a, "b, c", ...]` quote- and comment-aware
       let buf = rest.slice(1)
       let j = i
       let quote: '"' | "'" | null = null
@@ -190,6 +226,9 @@ function parseTriggersFromFrontmatter(fmBody: string): string[] {
           } else if (ch === '"' || ch === "'") {
             quote = ch
             inner += ch
+          } else if (ch === '#' && (k === 0 || /\s/.test(buf[k - 1]))) {
+            // Skip YAML comment to end of line so `]` inside comments cannot close the list early
+            break
           } else if (ch === ']') {
             closed = true
             break
@@ -204,19 +243,19 @@ function parseTriggersFromFrontmatter(fmBody: string): string[] {
         buf = lines[j]
       }
       if (closed) {
-        for (const part of splitYamlFlowItems(inner)) add(part)
+        for (const part of splitYamlFlowItems(inner)) add(part, true)
       }
       return out
     }
     if (rest !== '' && !BLOCK_SCALAR_RE.test(rest)) {
-      for (const part of splitYamlFlowItems(rest)) add(part)
+      for (const part of splitYamlFlowItems(rest)) add(part, true)
     } else {
       for (let j = i + 1; j < lines.length; j++) {
         const trimmedLine = lines[j].trim()
         if (trimmedLine === '' || trimmedLine.startsWith('#')) continue
         const item = /^\s*-\s+(.+)$/.exec(lines[j])
         if (item === null) break
-        add(item[1])
+        add(item[1], false)
       }
     }
     break
@@ -229,11 +268,13 @@ function parseSkillMeta(rawText: string, fallbackSlug: string): {
   description: string
   triggers?: string[]
   inputHint?: string
+  next?: string[]
 } {
   let name = fallbackSlug
   let description = ''
   let triggers: string[] | undefined
   let inputHint: string | undefined
+  let next: string[] | undefined
   let body = rawText.replace(/^\uFEFF/, '')
   const fm = FRONTMATTER_RE.exec(body)
   if (fm !== null) {
@@ -241,21 +282,25 @@ function parseSkillMeta(rawText: string, fallbackSlug: string): {
     const fmBody = fm[1] ?? ''
     const nameMatch = /^name\s*:\s*([^\r\n]+)/im.exec(fmBody)
     if (nameMatch !== null) {
-      const cleaned = cleanSingleLine(nameMatch[1].trim().replace(/^['"]|['"]$/g, ''), 60)
+      const cleaned = cleanSingleLine(unquoteYamlScalar(nameMatch[1]), 60)
       if (cleaned !== '' && !BLOCK_SCALAR_RE.test(cleaned)) name = cleaned
     }
     const descMatch = /^description\s*:\s*([^\r\n]+)/im.exec(fmBody)
     if (descMatch !== null) {
-      const cleaned = cleanSingleLine(descMatch[1].trim().replace(/^['"]|['"]$/g, ''), 140)
+      const cleaned = cleanSingleLine(unquoteYamlScalar(descMatch[1]), 140)
       if (cleaned !== '' && !BLOCK_SCALAR_RE.test(cleaned)) description = cleaned
     }
     const inputMatch = /^input\s*:\s*([^\r\n]+)/im.exec(fmBody)
     if (inputMatch !== null) {
-      const cleaned = cleanSingleLine(inputMatch[1].trim().replace(/^['"]|['"]$/g, ''), 80)
+      const cleaned = cleanSingleLine(unquoteYamlScalar(inputMatch[1]), 80)
       if (cleaned !== '' && !BLOCK_SCALAR_RE.test(cleaned)) inputHint = cleaned
     }
-    const parsedTriggers = parseTriggersFromFrontmatter(fmBody)
+    const parsedTriggers = parseYamlListField(fmBody, 'triggers', 16, 60)
     if (parsedTriggers.length > 0) triggers = parsedTriggers
+    const parsedNext = parseYamlListField(fmBody, 'next', 16, 80)
+      .map((s) => s.toLowerCase())
+      .filter((s) => SLUG_RE.test(s) && s !== fallbackSlug)
+    if (parsedNext.length > 0) next = [...new Set(parsedNext)].slice(0, 5)
   }
   if (description === '') {
     for (const raw of body.split('\n')) {
@@ -271,6 +316,7 @@ function parseSkillMeta(rawText: string, fallbackSlug: string): {
     description,
     ...(triggers !== undefined ? { triggers } : {}),
     ...(inputHint !== undefined ? { inputHint } : {}),
+    ...(next !== undefined ? { next } : {}),
   }
 }
 
@@ -307,13 +353,14 @@ function readSkillCandidate(
 ): SkillEntry | null {
   const read = readBoundedRegularFile(containmentRoot, filePath, MAX_SKILL_BYTES)
   if ('code' in read) return null
-  const { name, description, triggers, inputHint } = parseSkillMeta(read.text, slug)
+  const { name, description, triggers, inputHint, next } = parseSkillMeta(read.text, slug)
   return {
     slug,
     name,
     description,
     ...(triggers !== undefined ? { triggers } : {}),
     ...(inputHint !== undefined ? { inputHint } : {}),
+    ...(next !== undefined ? { next } : {}),
     source,
     path: filePath,
     root: containmentRoot,
@@ -461,11 +508,18 @@ export function buildSkillPrompt(
   return { ok: true, prompt }
 }
 
+export interface CreateSkillOptions {
+  triggers?: readonly string[]
+  inputHint?: string
+  next?: readonly string[]
+}
+
 /** Scaffold a new workspace skill at `<home>/.dsh/skills/<slug>/SKILL.md` safely via `writeInside`. */
 export function createSkillScaffold(
   home: string,
   rawSlug: string,
   description = '',
+  opts: CreateSkillOptions = {},
 ): { ok: true; slug: string; relPath: string } | { ok: false; error: string } {
   const slug = rawSlug.trim().toLowerCase()
   if (!SLUG_RE.test(slug)) {
@@ -486,11 +540,32 @@ export function createSkillScaffold(
     return { ok: false, error: `skill "${slug}" already exists in .dsh/skills/` }
   }
   const cleanDesc = cleanSingleLine(description, 140) || `Custom workflow for ${slug}`
-  const content = [
+  const cleanTriggers = (opts.triggers ?? [])
+    .map((tr) => cleanSingleLine(tr, 60))
+    .filter((tr, idx, arr) => tr !== '' && arr.findIndex((x) => x.toLowerCase() === tr.toLowerCase()) === idx)
+    .slice(0, 16)
+  const cleanInput = opts.inputHint !== undefined ? cleanSingleLine(opts.inputHint, 80) : ''
+  const cleanNext = (opts.next ?? [])
+    .map((n) => n.trim().toLowerCase())
+    .filter((n, idx, arr) => SLUG_RE.test(n) && n !== slug && arr.indexOf(n) === idx)
+    .slice(0, 5)
+  const fmLines = [
     '---',
     `name: ${slug}`,
     `description: ${JSON.stringify(cleanDesc)}`,
+    cleanTriggers.length > 0
+      ? `triggers: [${cleanTriggers.map((tr) => JSON.stringify(tr)).join(', ')}]`
+      : `# triggers: ["natural phrase that activates ${slug}"]`,
+    cleanInput !== ''
+      ? `input: ${JSON.stringify(cleanInput)}`
+      : '# input: paste text or topic (prefills /s:<name> instead of firing empty)',
+    cleanNext.length > 0
+      ? `next: [${cleanNext.join(', ')}]`
+      : '# next: [follow-up-skill]',
     '---',
+  ]
+  const content = [
+    ...fmLines,
     '',
     `# ${slug}`,
     '',
@@ -662,6 +737,83 @@ export function skillActionButtons(
     label: `▶ ${s.slug}`,
     style: idx === 0 ? 'primary' : 'secondary',
   }))
+}
+
+/** Build up to 3 follow-up chat buttons from a skill's `next:` list, only for skills installed in scope. */
+export function followUpSkillButtons(
+  skill: SkillEntry,
+  availableSkills: readonly SkillEntry[],
+  maxButtons = 3,
+): Array<{ id: string; label: string; style: 'secondary' }> {
+  if (!Array.isArray(skill.next) || skill.next.length === 0) return []
+  const cap = Number.isFinite(maxButtons) ? Math.max(1, Math.min(5, Math.floor(maxButtons))) : 3
+  const bySlug = new Map(availableSkills.map((s) => [s.slug, s]))
+  const out: Array<{ id: string; label: string; style: 'secondary' }> = []
+  const seen = new Set<string>([skill.slug.trim().toLowerCase()])
+  for (const raw of skill.next) {
+    if (out.length >= cap) break
+    const slug = raw.trim().toLowerCase()
+    if (!SLUG_RE.test(slug) || seen.has(slug)) continue
+    const target = bySlug.get(slug)
+    if (target === undefined) continue
+    seen.add(slug)
+    out.push({ id: `skill:${target.slug}`, label: `↪ ${target.slug}`, style: 'secondary' })
+  }
+  return out
+}
+
+/** Read and format a single skill's metadata and workflow body safely (no host path leakage). */
+export function formatSkillDetail(
+  skill: SkillEntry,
+  opts: { markdown?: boolean; maxBodyChars?: number } = {},
+): { ok: true; text: string } | { ok: false; error: string } {
+  const safeMax = Number.isFinite(opts.maxBodyChars) ? Math.max(128, Math.floor(opts.maxBodyChars!)) : 2400
+  const read = readBoundedRegularFile(skill.root, skill.path, MAX_SKILL_BYTES)
+  if ('code' in read) {
+    return {
+      ok: false,
+      error: read.code === 'OUTSIDE_ROOT' || read.code === 'ELOOP' || read.code === 'TOO_LARGE'
+        ? `skill "${skill.slug}" is unreadable or outside its allowed root`
+        : `failed to read skill "${skill.slug}" (${read.code})`,
+    }
+  }
+  const withoutBom = read.text.replace(/^\uFEFF/, '')
+  const stripped = withoutBom.replace(FRONTMATTER_RE, '').trim()
+  const body = stripped === ''
+    ? '(empty body)'
+    : stripped.length > safeMax
+      ? `${stripped.slice(0, safeMax).trimEnd()}\n…(truncated)`
+      : stripped
+  const md = opts.markdown === true
+  const lines: string[] = []
+  if (md) {
+    lines.push(`**Skill \`/s:${skill.slug}\`** (${skill.source})`)
+    lines.push(skill.description)
+    if (skill.triggers !== undefined && skill.triggers.length > 0) {
+      lines.push(`_Triggers:_ ${skill.triggers.map((tr) => `\`${tr.replace(/`/g, '')}\``).join(', ')}`)
+    }
+    if (skill.inputHint !== undefined) {
+      lines.push(`_Input:_ ${skill.inputHint}`)
+    }
+    if (skill.next !== undefined && skill.next.length > 0) {
+      lines.push(`_Next:_ ${skill.next.map((n) => `\`/s:${n}\``).join(', ')}`)
+    }
+    lines.push('', body)
+  } else {
+    lines.push(`/s:${skill.slug}  [${skill.source}]`)
+    lines.push(`description: ${skill.description}`)
+    if (skill.triggers !== undefined && skill.triggers.length > 0) {
+      lines.push(`triggers:    ${skill.triggers.join(', ')}`)
+    }
+    if (skill.inputHint !== undefined) {
+      lines.push(`input:       ${skill.inputHint}`)
+    }
+    if (skill.next !== undefined && skill.next.length > 0) {
+      lines.push(`next:        ${skill.next.map((n) => `/s:${n}`).join(', ')}`)
+    }
+    lines.push('', body)
+  }
+  return { ok: true, text: lines.join('\n') }
 }
 
 /** Format discovered skills cleanly for chat or terminal display. */

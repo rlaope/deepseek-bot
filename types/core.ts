@@ -35,6 +35,8 @@ export interface TurnOutcome extends TurnSummary {
   /** The turn's agent owned a background job and could not be kept (maxKeptAgents, or past backgroundKeepMs): released,
    * the job stopped with it. What to tell the conversation, after the answer. */
   jobsStopped?: string
+  /** Optional slug of the workspace/global skill auto-matched for this turn (for follow-up `next:` buttons). */
+  matchedSkill?: string
 }
 
 /** Where a message came from: the transport's idea of a conversation. */

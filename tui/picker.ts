@@ -13,6 +13,8 @@ import { graphemes } from './render/width.js'
 export interface PickerRow {
   label: string
   detail?: string
+  /** Optional hidden search keywords (e.g. multilingual skill triggers) matched during filtering without cluttering `detail`. */
+  keywords?: string
   /** What the conversation is on now: marked, and where the highlight starts. */
   current?: boolean
   /** The efforts the row's model takes; [] for none. Absent: not a model, or not known. */
@@ -86,7 +88,7 @@ export class Picker {
     for (let i = 0; i < this.spec.rows.length; i++) {
       const r = this.spec.rows[i]
       const label = r.label.toLowerCase()
-      const text = `${label} ${r.detail ?? ''}`.toLowerCase()
+      const text = `${label} ${r.detail ?? ''} ${r.keywords ?? ''}`.toLowerCase()
       if (!words.every((w) => text.includes(w))) continue
       const cleanLabel = label.replace(/^(?:\/|★\s+)/, '')
       const bare = cleanLabel.split(/\s+/)[0] ?? cleanLabel

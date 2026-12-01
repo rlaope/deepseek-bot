@@ -51,6 +51,7 @@ is built before the thing it stands on. The detailed history of each milestone i
 | Memory Graph, Fallback & Doctor v0.16 | opt-in model fallback chain with per-route cooldown (`core/fallback.ts`, `fallbackModels`, `fallbackCooldownMs`, tenant-pinned isolation, `/status` cooldown telemetry); 1-hop memory graph link following (`see memory/*.md`, `[[note]]`), entity + recency boosting, and daily-note channel isolation in `searchNotes()`; channel-scoped `memoryTimeline()`, chat `/recall <query>` & `/memory log`, TUI `/memory log`; `dsh gateway doctor` checks for recall parse cache, stale daily notes (>7d), and heartbeat/webhook config consistency |
 | Skills UX & Ergonomics v0.17 | first-class skill discovery, invocation & scaffolding (`core/skills.ts`) matching DeepSeek Harness `skill-filesystem` roots (workspace `.dsh/skills` & `.agents/skills`, global `$DSH_HOME/skills` & `~/.agents/skills`, excluded for isolated tenants); 4 bundled starter skills (`daily-brief`, `meeting-notes`, `weekly-review`, `deep-research`) scaffolded by `init.sh`; `/skills [query\|new <name> [desc]]`, `/s:<name> [request]` & `/skill <name> [request]` across TUI (fuzzy picker, `/` completion, `Ctrl+P` Command Palette) and chat (including file/voice attachments); streamlined 4-group `/help` in TUI and chat |
 | Natural Skills & One-Click UX v0.18 | standing `[available skills]` workspace index (prompt-cache safe) + deterministic natural-language trigger matching (`matchSkillForMessage`, dynamic `[suggested skill: <slug>]`, `autoSkills: true`) with multilingual `triggers:`/`input:` metadata on starter skills; one-click `skill:<slug>` chat buttons on `/skills` (with double-click debounce & tenant isolation); `Alt+S` skills launcher shortcut and smart run-vs-prefill picker in `dsh` |
+| Skills Lifecycle & Woken Reliability v0.19 | `/skills show <name>` (chat + TUI card, zero host-path leakage, tenant-safe), TUI `/skills edit <name>` (`$EDITOR` with symlink guard & cache invalidation), enriched `createSkillScaffold()` with optional `triggers`/`input`/`next` & commented template hints + one-click run button on chat `/skills new`; declarative `next:` YAML frontmatter follow-up buttons (`↪ <slug>`) after explicit & auto-matched skill turns; multilingual trigger search in `Alt+S` picker (`PickerRow.keywords`); background-job & woken-turn reliability fixes (`summarizeTurn` `endSeq` isolation + pre-flush `activeTurns` release & `liveKeyOf` fallback so woken answers during flush are delivered, `maxKeptAgents` cap exemption for already-woken finishing replies, `watchJobs()` reload re-subscription + kept-agent sweep, accurate `busy(key)` during kept-agent waits); real-model `test/scenarios/auto-skills.json` (1/1 passed on 2026-12-01) |
 
 ## Open
 
@@ -87,35 +88,18 @@ is built before the thing it stands on. The detailed history of each milestone i
   against live bots).
 - **Linux `bwrap` and `systemd --user` on a real Linux host**: verified by profile/unit generation and mocked
   `systemctl` tests on macOS; not yet exercised on a live Linux machine with `bwrap` and `systemd`.
-- **Working messages that can still be left, or a stop said twice** (found in review, not fixed; since
-  `progressAfterMs` is `0` by default, only where a time is set or the platform refuses its indicator):
-  - A stop already reported, whose working message's delete is refused, edits that message into the stop's report;
-    the edit falls back to a new message when it is refused too, and the stop is said a second time (`index.ts`, the
-    cancelled branch after a turn).
-  - A progress edit that fails falls back, in the transport, to a new message, which `progress.ts` does not track
-    (it keeps the first id): the answer then deletes or edits only the first working message, and the second stays.
-    On Slack too.
-- **What the part cutter leaves** (`transports/parts.ts`). Not fixed:
-  - a Slack answer whose last part is over 2 900 characters goes without its buttons' Block Kit, as before: the
-    person answers by typing.
 - **A background job outlives its turn, within limits.** An agent that owns a running job is kept after
   its turn (up to `backgroundKeepMs` from its first keeping, at most `maxKeptAgents`), the harness's wake turn
   answers when the job settles, its token usage is recorded on release, and a restart reports interrupted jobs
   (`restartLostJobs`). Checked with fakes, and against a real model by `test/scenarios/background-job.json`
-  (4/4 on 2026-10-27, OpenGateway route; not yet in the daily list). Still not:
+  (4/4 on 2026-10-27, OpenGateway route; not yet in the daily list). v0.19 fixed woken answers during
+  `sessions.flush()`, the `maxKeptAgents` cap disposing an already-woken finishing reply, `jobs` service reload
+  re-subscription/sweep, and terminal `busy(key)` undercounting while waiting on a woken turn. Still not:
   - a woken turn has no working status, no progress message and no in-flight record;
   - woken turns run outside `maxConcurrency`: at most `maxConcurrency + maxKeptAgents` turns at once;
   - with dsh-tool-jobs' `completionDelivery: quiet`, or past its `maxConsecutiveWakes`, the notice is injected
     instead of waking the agent, and is lost when the agent is released;
   - a woken turn that asks a question nobody answers holds the agent until `runTimeoutMs`;
-  - a reload of the jobs service drops the adapter's subscription without a word, and kept agents are then
-    released only by their deadline;
-  - at the cap, an agent woken at the very end of its turn (running, its job done) is disposed without a word,
-    and the turn it was woken for with it;
-  - a woken answer that arrives before the turn's own end (its job settled as its log was flushed) is not
-    delivered: the turn is still among the running turns then;
-  - the terminal's busy count undercounts while a kept agent's next turn waits for a woken turn before its
-    message goes (the turn is out of the running turns then);
   - a continuable subagent can be messaged only while its parent's turn runs; whether a kept parent changes
     that is not checked.
 - **Muting, what is still left** (found in the integration review of the answer markers):

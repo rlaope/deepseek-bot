@@ -465,17 +465,20 @@ Every option below lives under the `deepbot` row in `cordis.patch.yml` and is sa
 
 - **Chat slash commands** (always enabled on Slack, Discord, and Telegram; no model turn spent except `/s:<name>`):
   `/new`, `/model [provider/model|default]`, `/think [off|minimal|low|medium|high|xhigh|default]`,
-  `/status`, `/memory [log]`, `/recall <query>`, `/skills [new <name> [desc]]`, `/s:<name> [request]`,
+  `/status`, `/memory [log]`, `/recall <query>`, `/skills [query|show <name>|new <name> [desc]]`, `/s:<name> [request]`,
   `/compact`, `/dream`, `/watches`, `/help`.
 - **First-class Skills (`.dsh/skills/`, `.agents/skills/`, `$DSH_HOME/skills/`, `autoSkills: true`)**:
   `init.sh` scaffolds 4 personal-agent starter skills (`daily-brief`, `meeting-notes`, `weekly-review`, `deep-research`)
   into `<home>/.dsh/skills/` without overwriting edits. Users do not need to memorize commands: workspace skills are
   indexed in the standing prompt (`[available skills]`), and natural-language requests matching a skill's `triggers:`
   (e.g. `"오늘 브리핑 해줘"`, `"회의록 정리해줘"`, `"weekly review"`, `"deep research"`) automatically inject soft
-  workflow guidance (`autoSkills: true`, opt-out). For one-click execution, `/skills` attaches clickable buttons on
-  Slack/Discord/Telegram, and `dsh` offers `Alt+S` (Enter runs zero-arg skills immediately and prefills `/s:<name> `
-  for input-taking skills), `/` tab-completion, `Ctrl+P` Command Palette, and `/skills new <name> [desc]`. Isolated
-  tenants only see skills inside their own workspace, never host global roots.
+  workflow guidance (`autoSkills: true`, opt-out). Skills can also declare `input:` (prefills `/s:<name> ` instead of
+  firing empty) and `next: [follow-up-skill]` (attaches up to 3 one-click `↪ <slug>` follow-up buttons to chat answers).
+  For one-click execution, `/skills`, `/skills show <name>`, and `/skills new <name>` attach clickable buttons on
+  Slack/Discord/Telegram, and `dsh` offers `Alt+S` (multilingual trigger search; Enter runs zero-arg skills immediately
+  and prefills `/s:<name> ` for input-taking skills), `/skills show <name>`, `/skills edit <name>` (`$EDITOR`), `/`
+  tab-completion, `Ctrl+P` Command Palette, and `/skills new <name> [desc]`. Isolated tenants only see skills inside
+  their own workspace, never host global roots.
 - **Model fallback chain (`fallbackModels`, `fallbackCooldownMs`, default `[]` / `60000`)**:
   an ordered list of `{ provider, model, effort? }` routes tried automatically when the primary route fails with a
   transient 429/quota/5xx/network error before any partial output is delivered. Failed routes cool down for

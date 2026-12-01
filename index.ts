@@ -71,7 +71,8 @@ import { createInboundDebouncer } from './core/debounce.js'
 import { formatChatHelp, isValidThinkLevel, parseChatCommand } from './core/commands.js'
 import {
   buildSkillPrompt, buildSuggestedSkillBlock, createSkillScaffold, discoverSkills,
-  filterSkills, findSkill, formatSkillsList, matchSkillForMessage, skillActionButtons, skillsIndex,
+  filterSkills, findSkill, followUpSkillButtons, formatSkillDetail, formatSkillsList,
+  matchSkillForMessage, skillActionButtons, skillsIndex,
 } from './core/skills.js'
 import { buildHeartbeatPrompt, isWithinActiveHours, parseActiveHours, readHeartbeatChecklist } from './core/heartbeat.js'
 import { startWebhookServer, type WebhookServerHandle } from './core/webhook.js'
@@ -1108,8 +1109,8 @@ export function apply(ctx, config) {
   // ── Context injection ─────────────────────────────────────────────────────
   const memoryIndex = (cwd: string) => buildMemoryIndex(cwd, cfg.maxMemoryChars)
 
-  async function contextPreamble(origin = null, historyText = '', attachmentText = '', sessionKey = null, prompt = '', sessionId = '') {
-    if (!cfg.injectInstructions) return { preamble: '', instructions: 0, memory: 0 }
+  async function contextPreamble(origin = null, historyText = '', attachmentText = '', sessionKey = null, prompt = '', sessionId = ''): Promise<{ preamble: string; instructions: number; memory: number; standingIncluded: boolean; matchedSkillSlug?: string }> {
+    if (!cfg.injectInstructions) return { preamble: '', instructions: 0, memory: 0, standingIncluded: false }
     const cwd = await sessionCwd()
 
     const standing = []
@@ -1244,6 +1245,7 @@ export function apply(ctx, config) {
     // lets users ask naturally ("오늘 브리핑 해줘", "회의록 정리해줘") without memorizing `/s:<name>`.
     // Never fires on heartbeats, external webhooks, quiet turns, or wordless file-only prompts.
     const isSyntheticSystemTurn = typeof sessionKey === 'string' && (sessionKey.startsWith('__heartbeat__:') || sessionKey.startsWith('__webhook__:'))
+    let matchedSkillSlug: string | undefined
     if (
       cfg.autoSkills === true
       && !isSyntheticSystemTurn
@@ -1263,6 +1265,7 @@ export function apply(ctx, config) {
             log(`injection-like content in suggested skill ${matchedSkill.slug}: ${guardedSkill.findings.map((f) => f.kind).join(', ')}`)
           }
           parts.push(defuse(guardedSkill.text))
+          matchedSkillSlug = matchedSkill.slug
           log(`skill auto-matched: ${matchedSkill.slug} (${matchedSkill.source})`)
         }
       }
@@ -1319,6 +1322,7 @@ export function apply(ctx, config) {
       instructions: includeStanding ? standingText.length : 0,
       memory: 0,
       standingIncluded: includeStanding,
+      ...(matchedSkillSlug !== undefined ? { matchedSkillSlug } : {}),
     }
   }
 
@@ -1778,11 +1782,19 @@ export function apply(ctx, config) {
    * place had every answer reach a phone as "⏳ 아리 작업 중…". Elsewhere the reply edits it.
    */
   /** Post `text` in the working message's place. True when it went out. */
-  async function replyInPlaceOf(target: Origin, text: string, placeholderTs: string | null, answer = false, replyTo?: string): Promise<boolean> {
+  async function replyInPlaceOf(
+    target: Origin,
+    text: string,
+    placeholderTs: string | null,
+    answer = false,
+    replyTo?: string,
+    buttons?: Array<{ id: string; label: string; style?: 'primary' | 'secondary' | 'danger' }>,
+  ): Promise<boolean> {
     const part = via(target)
     // `answer` marks the turn's own reply, so a platform that streamed it can put this in its place; `replyTo` is the
     // message it answers, for a platform that attaches the reply to it.
-    const marked = answer ? { answer: true, ...(replyTo !== undefined && replyTo !== '' ? { replyTo } : {}) } : {}
+    const extraButtons = buttons !== undefined && buttons.length > 0 ? { buttons } : {}
+    const marked = answer ? { answer: true, ...(replyTo !== undefined && replyTo !== '' ? { replyTo } : {}), ...extraButtons } : extraButtons
     if (placeholderTs === null || typeof part.remove !== 'function') {
       return (await transport.post(target, text, { replace: placeholderTs, ...marked })) !== null
     }
@@ -1851,6 +1863,8 @@ export function apply(ctx, config) {
     silent?: boolean
     /** The conversation was reset (`/new`) while this turn ran; do not restore its session mapping. */
     resetSession?: boolean
+    /** Quiet (unaddressed) turn: never sends a working indicator and must not count toward terminal `busy`. */
+    quiet?: boolean
     /** Its agent owned a background job and was released all the same, stopping it: what to tell the conversation. */
     jobsStopped?: string
   }
@@ -2193,7 +2207,7 @@ export function apply(ctx, config) {
         if (event?.type !== 'assistant/message') return
         const sessionId = liveSessionId
         if (activeTurns.has(sessionId)) return
-        const key = sessionKeyOf(sessionId) ?? keptAgents.get(sessionId)?.key ?? undefined
+        const key = sessionKeyOf(sessionId) ?? keptAgents.get(sessionId)?.key ?? liveKeyOf(sessionId) ?? undefined
         if (key === undefined) return
         const text = (event.data?.message?.content ?? [])
           .filter((b) => b.type === 'text').map((b) => b.text).join('').trim()
@@ -2351,7 +2365,7 @@ export function apply(ctx, config) {
     if (typeof host.on !== 'function') return
     questionListener = host.on('user-questions/request', async (request, next) => {
       const sessionId = request?.agent?.id ?? request?.agent?.session?.header?.id ?? request?.agent?.session?.id
-      const origin = typeof sessionId === 'string' ? liveOrigins.get(sessionId) : undefined
+      const origin = typeof sessionId === 'string' && activeTurns.has(sessionId) ? liveOrigins.get(sessionId) : undefined
       const part = origin === undefined ? null : via(origin)
       if (part === null || typeof part.ask !== 'function') return next()
       const questions = (Array.isArray(request?.questions) ? request.questions : []).map((q) => ({
@@ -2423,7 +2437,7 @@ export function apply(ctx, config) {
     streamForwarder = ctx.on('agent/assistant-stream', (payload) => {
       try {
         const sessionId = payload?.agent?.id ?? payload?.agent?.session?.header?.id
-        const origin = typeof sessionId === 'string' ? liveOrigins.get(sessionId) : undefined
+        const origin = typeof sessionId === 'string' && activeTurns.has(sessionId) ? liveOrigins.get(sessionId) : undefined
         if (origin === undefined || !streamsTo(origin)) return
         const part = via(origin)
         const frame = payload?.frame
@@ -2489,6 +2503,7 @@ export function apply(ctx, config) {
     const turnState: TurnState = {
       cause: null,
       prepared: false,
+      ...(origin?.quiet === true ? { quiet: true } : {}),
       cancel: (reason) => { turnState.cause = reason },   // upgraded once the agent exists
     }
     runningTurns.set(turnKey, turnState)
@@ -2924,7 +2939,7 @@ export function apply(ctx, config) {
         return { text: '', reason: { kind: 'cancelled', cause: turnState.cause }, toolsUsed: [], sessionId }
       }
       if (!reusedKept) await (handle?.borrowed === true ? Promise.race([agent.whenIdle(), stopped]) : agent.whenIdle())
-      const { preamble } = await contextPreamble(origin ?? null, historyText, attachmentText, sessionKey, prompt, sessionId)
+      const { preamble, matchedSkillSlug } = await contextPreamble(origin ?? null, historyText, attachmentText, sessionKey, prompt, sessionId)
       // Whose message this is, in the platform's mention form: the persona names people that way
       // (`<@U…>는 길동`), which means nothing to a model that cannot see who is speaking. A line of
       // its own, before the marker: the recall indexer keeps only what follows the last
@@ -2957,6 +2972,11 @@ export function apply(ctx, config) {
         ? body
         : [{ type: 'text', text: body }, ...refs.map((attachment) => ({ type: 'image', attachment }))]))
       await agent.whenIdle()
+      // Snapshot this turn's end sequence and release `activeTurns` before flushing so any woken
+      // background-job answer emitted while the log flushes is delivered by `deliveryWatcher` and
+      // never folded into this turn's summary.
+      const endSeq = agent.session.seq
+      if (runningTurns.get(turnKey) === turnState) activeTurns.delete(sessionId)
       await sessions.flush(agent.session)
       // Refresh here, not in the Slack event handler: this is the one place every
       // path passes through (Slack messages, the test harness, any other caller),
@@ -2984,7 +3004,7 @@ export function apply(ctx, config) {
           saveStateNow()
         }
       } catch (e) { log(`token readout failed: ${String(e?.message ?? e)}`) }
-      const outcome = summarize(agent.session, firstSeq)
+      const outcome = summarize(agent.session, firstSeq, endSeq)
       // Recorded once the turn has answered: one the provider refused ended without throwing, with an error
       // reason, and is not named later as having answered.
       if (sessionKey !== null && (outcome.reason?.kind === 'completed' || outcome.text !== '')) {
@@ -2996,7 +3016,13 @@ export function apply(ctx, config) {
       // this a stopped turn reached the user as "the turn did not complete
       // (unknown)", which tells them nothing about what happened.
       const reason = outcome.reason ?? (turnState.cause !== null ? { kind: 'cancelled', cause: turnState.cause } : null)
-      return { text: outcome.text, reason, toolsUsed: outcome.toolsUsed, sessionId }
+      return {
+        text: outcome.text,
+        reason,
+        toolsUsed: outcome.toolsUsed,
+        sessionId,
+        ...(matchedSkillSlug !== undefined ? { matchedSkill: matchedSkillSlug } : {}),
+      }
     } finally {
       // The timers belong to this turn and must not outlive it: a stale turn
       // timeout firing during a later turn in the same conversation would cancel
@@ -3019,7 +3045,7 @@ export function apply(ctx, config) {
       }
       if (handle?.agent !== undefined) { pinnedRoutes.delete(handle.agent); borrowedAgents.delete(handle.agent) }
       // Unless it owns a background job that is still running: then it is kept until the job is done. A stop the
-      // person asked for stops that too.
+      // person asked for stops that too (and `keepForJobs` refuses draining-only keeps when `turnState.cause !== null`).
       if (handle?.borrowed === true || turnState.cause === 'user' || !keepForJobs(sessionId, handle, scope, sessionKey, turnState)) {
         try { await handle.dispose?.() } catch (e) { log('dispose failed', String(e)) }
         try { await scope?.[Symbol.asyncDispose]?.() } catch (e) { log('preset scope dispose failed', String(e)) }
@@ -3031,7 +3057,7 @@ export function apply(ctx, config) {
    * Last assistant text and turn outcome over the owned interval.
    * Ported from the shipped one-shot runner's `summarize` (SessionSeq(n) -> n).
    */
-  const summarize = (session: any, firstSeq: number): TurnSummary => summarizeTurn(session, firstSeq)
+  const summarize = (session: any, firstSeq: number, endSeq?: number): TurnSummary => summarizeTurn(session, firstSeq, endSeq)
 
   // ── Transport ─────────────────────────────────────────────────────────────
   // Everything platform-shaped lives behind this: credentials, identity, the
@@ -3213,8 +3239,9 @@ export function apply(ctx, config) {
    * jobs service disposes an agent's jobs with it, so released after every turn, "I'll tell you when it finishes"
    * could never be kept. A kept agent holds its session: the conversation's next turn runs in it (adopt).
    */
-  type Kept = { handle: AgentHandle; scope: ReturnType<AgentPresetsService['acquireScope']> | null; key: string | null; timer: ReturnType<typeof setTimeout> }
+  type Kept = { handle: AgentHandle; scope: ReturnType<AgentPresetsService['acquireScope']> | null; key: string | null; timer: ReturnType<typeof setTimeout>; draining?: boolean }
   const keptAgents = new Map<string, Kept>()
+  const releasingKept = new Set<string>()
   /** When each kept agent's backgroundKeepMs ends, from its first keeping: a later turn in it does not start it again. */
   const keptUntil = new WeakMap<object, number>()
   const keepMinutes = () => Math.max(1, Math.ceil(cfg.backgroundKeepMs / 60000))
@@ -3222,6 +3249,8 @@ export function apply(ctx, config) {
   const labelsOf = (jobs: Array<{ label: string }>) => jobs.map((job) => String(job.label).slice(0, 120)).join(', ').replace(/</g, '‹').replace(/>/g, '›').replace(/@(?=[A-Za-z])/g, '@\u200b')
   /** Whether the job events are followed: without them a kept agent would never be released, so none is kept. */
   let jobsUnsubscribe: (() => void) | null = null
+  let watchedJobsEvents: unknown = null
+  let watchedJobsService: unknown = null
   const jobsService = () => ctx.get('jobs') as JobsService | undefined
   /** The session's own jobs still running (or stopping). */
   function liveJobs(sessionId: string) {
@@ -3238,12 +3267,15 @@ export function apply(ctx, config) {
   function keepForJobs(sessionId: string, handle: AgentHandle, scope: Kept['scope'], key: string | null, turnState: TurnState): boolean {
     if (!keepsAgents()) return false
     const jobs = liveJobs(sessionId)
-    if (jobs.length === 0 && handle.agent.status !== 'running') return false
+    if (jobs.length === 0 && (handle.agent.status !== 'running' || turnState.cause !== null)) return false
     const until = keptUntil.get(handle.agent) ?? Date.now() + cfg.backgroundKeepMs
-    const full = keptAgents.size >= cfg.maxKeptAgents
+    // Only count non-draining job-owning agents against `maxKeptAgents`; an already-woken agent
+    // whose jobs are finished is marked `draining` and releases immediately in `releaseWhenDone`.
+    const activeKept = [...keptAgents.values()].filter((k) => k.draining !== true).length
+    const full = jobs.length > 0 && activeKept >= cfg.maxKeptAgents
     if (full || (jobs.length > 0 && until <= Date.now())) {
       if (jobs.length > 0) {
-        log(`session ${sessionId}: owns ${jobs.length} background job(s), but ${full ? `${keptAgents.size} agent(s) are kept already (maxKeptAgents)` : 'its backgroundKeepMs is over'} — released, which stops them`)
+        log(`session ${sessionId}: owns ${jobs.length} background job(s), but ${full ? `${activeKept} agent(s) are kept already (maxKeptAgents)` : 'its backgroundKeepMs is over'} — released, which stops them`)
         turnState.jobsStopped = full ? say.backgroundTooMany : say.backgroundStopped(labelsOf(jobs), keepMinutes())
       }
       return false
@@ -3251,7 +3283,13 @@ export function apply(ctx, config) {
     keptUntil.set(handle.agent, until)
     // Its woken turns take the conversation's route as it is then, not the one the agent was made on.
     followConversationRoute(handle.agent)
-    keptAgents.set(sessionId, { handle, scope, key, timer: setTimeout(() => expireKept(sessionId), Math.max(0, until - Date.now())) })
+    keptAgents.set(sessionId, {
+      handle,
+      scope,
+      key,
+      timer: setTimeout(() => expireKept(sessionId), Math.max(0, until - Date.now())),
+      ...(jobs.length === 0 ? { draining: true } : {}),
+    })
     if (jobs.length > 0 && key !== null) {
       state.backgroundJobs = {
         ...(state.backgroundJobs ?? {}),
@@ -3303,36 +3341,66 @@ export function apply(ctx, config) {
     await releaseHandle(kept)
   }
   async function releaseWhenDone(sessionId: string): Promise<void> {
-    await Promise.resolve()
-    const kept = keptAgents.get(sessionId)
-    if (kept === undefined) return
-    const keptFor = () => { if (Date.now() >= (keptUntil.get(kept.handle.agent) ?? Infinity)) expireKept(sessionId) }
-    if (liveJobs(sessionId).length > 0) { keptFor(); return }
-    let limit: ReturnType<typeof setTimeout> | undefined
-    wokenTurns.add(sessionId)
-    writeHealth()
+    if (releasingKept.has(sessionId)) return
+    releasingKept.add(sessionId)
     try {
-      const idle = kept.handle.agent.whenIdle()
-      void idle.catch(() => {})
-      await Promise.race([idle, new Promise<void>((resolve) => { limit = setTimeout(resolve, cfg.runTimeoutMs) })])
-    } catch { /* released all the same */ } finally {
-      clearTimeout(limit)
-      wokenTurns.delete(sessionId)
+      await Promise.resolve()
+      const kept = keptAgents.get(sessionId)
+      if (kept === undefined) return
+      const keptFor = () => { if (Date.now() >= (keptUntil.get(kept.handle.agent) ?? Infinity)) expireKept(sessionId) }
+      if (liveJobs(sessionId).length > 0) { keptFor(); return }
+      let limit: ReturnType<typeof setTimeout> | undefined
+      wokenTurns.add(sessionId)
       writeHealth()
-    }
-    // Record cumulative usage produced by the woken turn before releasing the agent.
-    try {
-      const projections = ctx.get('sessionProjections') as SessionProjectionsService | undefined
-      const usage = projections?.snapshot?.(kept.handle.agent.session)?.values?.tokenUsage
-      if (usage && kept.key !== null) {
-        usageTracker.record(kept.key, sessionId, usage)
-        saveState()
+      try {
+        const idle = kept.handle.agent.whenIdle()
+        void idle.catch(() => {})
+        await Promise.race([idle, new Promise<void>((resolve) => { limit = setTimeout(resolve, cfg.runTimeoutMs) })])
+      } catch { /* released all the same */ } finally {
+        clearTimeout(limit)
+        wokenTurns.delete(sessionId)
+        writeHealth()
       }
-    } catch { /* best effort */ }
-    if (keptAgents.get(sessionId) !== kept) return
-    if (liveJobs(sessionId).length > 0) { keptFor(); return }
-    log(`session ${sessionId}: its background jobs finished — its agent is released`)
-    await releaseKept(sessionId)
+      // Record cumulative usage produced by the woken turn before releasing the agent.
+      try {
+        const projections = ctx.get('sessionProjections') as SessionProjectionsService | undefined
+        const usage = projections?.snapshot?.(kept.handle.agent.session)?.values?.tokenUsage
+        if (usage && kept.key !== null) {
+          usageTracker.record(kept.key, sessionId, usage)
+          saveState()
+        }
+      } catch { /* best effort */ }
+      if (keptAgents.get(sessionId) !== kept) return
+      const remainingJobs = liveJobs(sessionId)
+      if (remainingJobs.length > 0) {
+        if (kept.draining === true) {
+          const activeKept = [...keptAgents.values()].filter((k) => k.draining !== true).length
+          if (activeKept >= cfg.maxKeptAgents) {
+            log(`session ${sessionId}: woken turn started ${remainingJobs.length} background job(s), but ${activeKept} agent(s) are kept already (maxKeptAgents) — released, which stops them`)
+            if (kept.key !== null) {
+              transport.post(targetFromKey(kept.key), say.backgroundTooMany)
+                .catch((e) => log(`background job notice failed: ${String((e as Error)?.message ?? e)}`))
+            }
+            await releaseKept(sessionId)
+            return
+          }
+          kept.draining = false
+          if (kept.key !== null) {
+            state.backgroundJobs = {
+              ...(state.backgroundJobs ?? {}),
+              [sessionId]: { key: kept.key, target: targetFromKey(kept.key), labels: remainingJobs.map((j) => labelsOf([{ label: j.label || j.id }])), since: Date.now() },
+            }
+            saveStateNow()
+          }
+        }
+        keptFor()
+        return
+      }
+      log(`session ${sessionId}: its background jobs finished — its agent is released`)
+      await releaseKept(sessionId)
+    } finally {
+      releasingKept.delete(sessionId)
+    }
   }
   /** Whether the job events are followed, subscribing first if they are not yet (a jobs service loaded after this plugin). */
   function followingJobs(): boolean {
@@ -3340,14 +3408,45 @@ export function apply(ctx, config) {
     return jobsUnsubscribe !== null
   }
   function watchJobs(): void {
-    const events = jobsService()?.events
-    if (stopped || jobsUnsubscribe !== null || typeof events?.subscribe !== 'function' || typeof jobsService()?.list !== 'function') return
+    if (stopped) return
+    const svc = jobsService()
+    const events = svc?.events
+    if (typeof events?.subscribe !== 'function' || typeof svc?.list !== 'function') {
+      if (jobsUnsubscribe !== null) {
+        try { jobsUnsubscribe() } catch { /* jobs service unloaded */ }
+        jobsUnsubscribe = null
+        watchedJobsEvents = null
+        watchedJobsService = null
+        log(`background jobs: jobs service unavailable — cleared subscription`)
+      }
+      if (keptAgents.size > 0) {
+        for (const sid of [...keptAgents.keys()]) {
+          if (liveJobs(sid).length === 0) void releaseWhenDone(sid)
+        }
+      }
+      return
+    }
+    if (jobsUnsubscribe !== null && watchedJobsEvents === events && watchedJobsService === svc) return
+    if (jobsUnsubscribe !== null) {
+      try { jobsUnsubscribe() } catch { /* previous jobs service reloaded */ }
+      jobsUnsubscribe = null
+      watchedJobsEvents = null
+      watchedJobsService = null
+    }
     try {
       const off = events.subscribe({ owners: 'all' }, (event) => {
         const owner = event?.job?.owner
         if ((event?.type === 'settled' || event?.type === 'removed') && typeof owner === 'string' && keptAgents.has(owner)) void releaseWhenDone(owner)
       })
       jobsUnsubscribe = typeof off === 'function' ? off as () => void : () => {}
+      watchedJobsEvents = events
+      watchedJobsService = svc
+      if (keptAgents.size > 0) {
+        log(`background jobs: jobs service subscribed — sweeping ${keptAgents.size} kept agent(s)`)
+        for (const sid of [...keptAgents.keys()]) {
+          if (liveJobs(sid).length === 0) void releaseWhenDone(sid)
+        }
+      }
     } catch (e) { log(`background jobs: their events could not be followed, so no agent is kept for one: ${String((e as Error)?.message ?? e)}`) }
   }
   function followConversationRoute(agent: Agent): void {
@@ -3662,10 +3761,15 @@ export function apply(ctx, config) {
     validTenant: (name: string) => isTenantName(name),
     // Whether the conversation has a turn running or a message waiting, for a terminal that (re)connects.
     // Counted only where turns send typing: with no indicator, a count would be a spinner nothing stops.
+    // Includes non-quiet turns registered in `runningTurns` so the count stays accurate while a kept/borrowed
+    // agent temporarily leaves `liveOrigins` to wait for a prior woken/reminder turn.
     busy: (key: string) => cfg.workingIndicator !== true
       ? 0
-      : [...liveOrigins.values()].filter((o) => keyOf(o) === key).length
-        + (waiting.get(key)?.size ?? 0),
+      : Math.max(
+          [...liveOrigins.values()].filter((o) => keyOf(o) === key && o.quiet !== true).length,
+          runningTurns.has(key) && runningTurns.get(key)?.quiet !== true ? 1 : 0,
+        )
+        + [...(waiting.get(key) ?? [])].filter((t) => t.quiet !== true).length,
     services: { get: (name: string) => ctx.get(name), on: (name: string, listener: (...args: any[]) => unknown) => (typeof ctx.on === 'function' ? ctx.on(name, listener) : undefined) },
     // A conversation's root session, from its first turn on (state.sessions is written when a turn ends).
     sessionFor: (key: string) => state.sessions[key] ?? [...liveOrigins].find(([, o]) => keyOf(o) === key)?.[0] ?? null,
@@ -4108,6 +4212,7 @@ export function apply(ctx, config) {
     // `/s:<name>`, `/watches`, `/compact`, `/dream`, `/help`) give Slack, Discord, and Telegram users
     // direct control. `/s:<name>` and `/skill <name>` also work with attached files (e.g. voice notes or transcripts).
     let skillExpanded = false
+    let explicitSkillSlug: string | null = null
     if (!quiet && channel !== LOCAL_CHANNEL) {
       const cmd = parseChatCommand(prompt, knownBotName)
       if (cmd !== null && (cmd.kind === 'skill' || message.files.length === 0)) {
@@ -4119,22 +4224,53 @@ export function apply(ctx, config) {
         if (cmd.kind === 'skills') {
           const home = await cwdFor(key)
           const includeGlobal = tenantOf(key) === null
+          const listTarget = { channel, threadTs }
           if (cmd.action === 'new') {
             if (!cmd.name) {
-              await transport.post({ channel, threadTs }, 'Usage: `/skills new <name> [description]` (lowercase letters, digits, `-` or `_`)')
+              await transport.post(listTarget, 'Usage: `/skills new <name> [description]` (lowercase letters, digits, `-` or `_`)')
               return
             }
             const created = createSkillScaffold(home, cmd.name, cmd.desc ?? '')
             if ('error' in created) {
-              await transport.post({ channel, threadTs }, say.runFailed(withoutHome(created.error).slice(0, 200)))
+              await transport.post(listTarget, say.runFailed(withoutHome(created.error).slice(0, 200)))
             } else {
-              await transport.post({ channel, threadTs }, `Created skill \`/s:${created.slug}\` at \`${created.relPath}\`. Run it with \`/s:${created.slug} [request]\`.`)
+              const runBtn = via(listTarget).supportsButtons === true
+                ? [{ id: `skill:${created.slug}`, label: `▶ ${created.slug}`, style: 'primary' as const }]
+                : undefined
+              if (runBtn !== undefined) recordSkillButtonKey(key)
+              await transport.post(
+                listTarget,
+                `Created skill \`/s:${created.slug}\` at \`${created.relPath}\`. Run it with \`/s:${created.slug} [request]\`.`,
+                runBtn !== undefined ? { buttons: runBtn } : undefined,
+              )
             }
+            return
+          }
+          if (cmd.action === 'show') {
+            if (!cmd.name) {
+              await transport.post(listTarget, 'Usage: `/skills show <name>` — inspect a skill\'s triggers, input hint, and workflow.')
+              return
+            }
+            const targetSkill = findSkill(home, cmd.name, { includeGlobal })
+            if (targetSkill === null) {
+              const safeSlug = cmd.name.replace(/`/g, '').slice(0, 48)
+              await transport.post(listTarget, `Unknown skill \`${safeSlug}\`. Run \`/skills\` to list installed skills.`)
+              return
+            }
+            const detail = formatSkillDetail(targetSkill, { markdown: true })
+            if ('error' in detail) {
+              await transport.post(listTarget, say.runFailed(withoutHome(detail.error).slice(0, 200)))
+              return
+            }
+            const runBtn = via(listTarget).supportsButtons === true
+              ? [{ id: `skill:${targetSkill.slug}`, label: `▶ ${targetSkill.slug}`, style: 'primary' as const }]
+              : undefined
+            if (runBtn !== undefined) recordSkillButtonKey(key)
+            await transport.post(listTarget, withoutHome(detail.text), runBtn !== undefined ? { buttons: runBtn } : undefined)
             return
           }
           const skills = discoverSkills(home, { includeGlobal, fresh: true })
           const matchedList = filterSkills(skills, cmd.query ?? '')
-          const listTarget = { channel, threadTs }
           const buttons = via(listTarget).supportsButtons === true && matchedList.length > 0
             ? skillActionButtons(matchedList, 5)
             : undefined
@@ -4166,6 +4302,7 @@ export function apply(ctx, config) {
           log(`invoking skill ${skill.slug} (${skill.source}) in ${key}`)
           prompt = built.prompt.slice(0, cfg.maxPromptChars)
           skillExpanded = true
+          explicitSkillSlug = skill.slug
         }
         if (cmd.kind === 'new') {
           const withdrawn = withdrawWaiting(key, { channel, threadTs })
@@ -4798,9 +4935,29 @@ export function apply(ctx, config) {
           health.answered++
           scheduleHealthWrite()
           log(`answered channel=${channel} len=${plan.text.length} ${Date.now() - started}ms`)
+          // Resolve optional one-click follow-up skill buttons declared via YAML `next:` on the active/matched skill.
+          let followUpButtons: Array<{ id: string; label: string; style: 'secondary' }> | undefined
+          const usedSkillSlug = explicitSkillSlug ?? r.matchedSkill ?? null
+          if (usedSkillSlug !== null && !quiet && channel !== LOCAL_CHANNEL && via(replyTarget).supportsButtons === true) {
+            try {
+              const skillHome = await cwdFor(key)
+              const includeGlobalSkills = tenantOf(key) === null
+              const usedSkill = findSkill(skillHome, usedSkillSlug, { includeGlobal: includeGlobalSkills })
+              if (usedSkill !== null && usedSkill.next !== undefined && usedSkill.next.length > 0) {
+                const resolvedNext = usedSkill.next
+                  .map((slug) => findSkill(skillHome, slug, { includeGlobal: includeGlobalSkills }))
+                  .filter((s): s is NonNullable<typeof s> => s !== null)
+                const nextBtns = followUpSkillButtons(usedSkill, resolvedNext, 3)
+                if (nextBtns.length > 0) {
+                  followUpButtons = nextBtns
+                  recordSkillButtonKey(key)
+                }
+              }
+            } catch { /* best effort: follow-up buttons are optional */ }
+          }
           // The check once the answer is out: a refused post is a cross. Only an answer that went out is a typical
           // turn, timed without the waits for an approval.
-          const out = await replyInPlaceOf(replyTarget, plan.text, placeholderTs, true, ts)
+          const out = await replyInPlaceOf(replyTarget, plan.text, placeholderTs, true, ts, followUpButtons)
           if (out) advancePointers()
           // Only with an answer that went out: a refused one ends with a cross, and a 👍 beside it would say otherwise.
           if (out && plan.reaction !== null && ts !== '') via(replyTarget).react(replyTarget, ts, plan.reaction)
@@ -5693,7 +5850,7 @@ export function apply(ctx, config) {
     startToolPolicy()
     void startCommandNetwork().catch((e) => log(`command network failed to start: ${String((e as Error)?.message ?? e)} — commands have no way out until it starts`))
     writeHealth()
-    if (healthTimer === null) healthTimer = setInterval(writeHealth, cfg.heartbeatMs)
+    if (healthTimer === null) healthTimer = setInterval(() => { watchJobs(); writeHealth() }, cfg.heartbeatMs)
     return () => {
       stopped = true
       if (startRetryTimer !== null) { clearTimeout(startRetryTimer); startRetryTimer = null }
@@ -5720,6 +5877,8 @@ export function apply(ctx, config) {
       stopCommandNetwork()
       // Its jobs go with it.
       if (jobsUnsubscribe !== null) { try { jobsUnsubscribe() } catch { /* already gone */ } jobsUnsubscribe = null }
+      watchedJobsEvents = null
+      watchedJobsService = null
       for (const sessionId of [...keptAgents.keys()]) void releaseKept(sessionId, true)
       if (healthTimer !== null) { clearInterval(healthTimer); healthTimer = null }
       health.connected = false
