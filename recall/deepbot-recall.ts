@@ -249,14 +249,53 @@ function readSession(file, sessionId, includeInjected) {
 }
 
 /**
+ * Load the host-side incremental parse cache (`$DSH_HOME/recall/parse-cache.v1.json`) so unchanged
+ * zstd session logs do not have to be decompressed on every scheduled refresh.
+ */
+function parseCachePath() {
+  return join(DSH_HOME, 'recall', 'parse-cache.v1.json')
+}
+
+function loadParseCache() {
+  const path = parseCachePath()
+  try {
+    if (!existsSync(path) || lstatSync(path).isSymbolicLink()) return { existed: false, entries: {} }
+    const raw = JSON.parse(readFileSync(path, 'utf8'))
+    if (raw && raw.version === 1 && raw.entries && typeof raw.entries === 'object' && !Array.isArray(raw.entries)) {
+      return { existed: true, entries: raw.entries }
+    }
+  } catch { /* corrupt or unreadable cache: rebuild cleanly */ }
+  return { existed: false, entries: {} }
+}
+
+function saveParseCache(entries) {
+  const path = parseCachePath()
+  const root = dirname(path)
+  try {
+    mkdirSync(root, { recursive: true })
+    writeInside(root, path, JSON.stringify({ version: 1, entries }))
+  } catch { /* best-effort: never fail indexing because the cache could not be written */ }
+}
+
+/**
  * The session logs of the workspaces being indexed, parsed once: one run indexes several from it.
  * The store is shared by every profile and directory, so a session from anywhere else is dropped as
- * soon as it is read — keeping it would hold the whole store in memory. `cwds` null keeps every one
- * (--all-cwds).
+ * soon as it is read — keeping it would hold the whole store in memory (and only its lightweight
+ * header cwd is cached so unrelated workspaces' transcripts are never kept in RAM or written to
+ * the parse cache). `cwds` null keeps every one (--all-cwds). Unchanged session files reuse the
+ * host-side parse cache unless `--full` or `--include-injected` is passed.
  */
 function parseLogs(quiet, cwds) {
   // --include-injected indexes harness protocol traffic too (debugging only).
   const includeInjected = argv.includes('--include-injected')
+  const forceFull = argv.includes('--full')
+  const useCache = !includeInjected
+  const loaded = useCache ? loadParseCache() : { existed: false, entries: {} }
+  const prevEntries = loaded.entries
+  const nextEntries = {}
+  let cacheHits = 0
+  let parsedFresh = 0
+  let cacheDirty = false
   const out = []
   let elsewhere = 0
   // By real path, as buildIndex compares: one directory spelled two ways (a link, /var and /private/var)
@@ -268,17 +307,80 @@ function parseLogs(quiet, cwds) {
     return realOf.get(p)
   }
   const wanted = cwds === null ? null : new Set([...cwds].map(real))
+  const statMatches = (entry, st) => (
+    entry !== undefined
+    && entry !== null
+    && typeof entry === 'object'
+    && entry.mtimeMs === st.mtimeMs
+    && entry.size === st.size
+    && entry.ctimeMs === st.ctimeMs
+    && entry.ino === st.ino
+  )
   for (const { file, sessionId } of findSessionLogs(join(DSH_HOME, 'sessions'))) {
+    const cacheKey = real(file)
+    let st = null
+    if (useCache) {
+      try { st = statSync(file) } catch { st = null }
+    }
+    const prev = useCache && !forceFull && st !== null && Object.hasOwn(prevEntries, cacheKey)
+      ? prevEntries[cacheKey]
+      : undefined
+    if (st !== null && statMatches(prev, st)) {
+      if (prev.cwdOnly === true && prev.header && typeof prev.header === 'object') {
+        if (wanted !== null && !wanted.has(real(prev.header.cwd))) {
+          nextEntries[cacheKey] = prev
+          elsewhere++
+          continue
+        }
+        // Now targeted by this run: fall through to parse fresh.
+      } else if (prev.parsed && typeof prev.parsed === 'object' && prev.parsed.header && Array.isArray(prev.parsed.records)) {
+        if (wanted === null || wanted.has(real(prev.parsed.header.cwd))) {
+          nextEntries[cacheKey] = prev
+          out.push({ sessionId, parsed: prev.parsed })
+          cacheHits++
+        } else {
+          nextEntries[cacheKey] = { mtimeMs: st.mtimeMs, size: st.size, ctimeMs: st.ctimeMs, ino: st.ino, cwdOnly: true, header: prev.parsed.header }
+          elsewhere++
+          cacheDirty = true
+        }
+        continue
+      }
+    }
     let parsed
     try { parsed = readSession(file, sessionId, includeInjected) } catch (e) {
       if (!quiet) console.error(`  skip ${sessionId}: ${String(e.message ?? e)}`)
       continue
     }
-    if (wanted === null || wanted.has(real(parsed.header.cwd))) out.push({ sessionId, parsed })
-    else elsewhere++
+    let stAfter = null
+    if (useCache && st !== null) {
+      try { stAfter = statSync(file) } catch { stAfter = null }
+    }
+    const stable = st !== null && stAfter !== null
+      && stAfter.mtimeMs === st.mtimeMs && stAfter.size === st.size && stAfter.ctimeMs === st.ctimeMs && stAfter.ino === st.ino
+    if (wanted === null || wanted.has(real(parsed.header.cwd))) {
+      out.push({ sessionId, parsed })
+      parsedFresh++
+      if (stable) {
+        nextEntries[cacheKey] = { mtimeMs: st.mtimeMs, size: st.size, ctimeMs: st.ctimeMs, ino: st.ino, parsed }
+        cacheDirty = true
+      }
+    } else {
+      elsewhere++
+      if (stable) {
+        nextEntries[cacheKey] = { mtimeMs: st.mtimeMs, size: st.size, ctimeMs: st.ctimeMs, ino: st.ino, cwdOnly: true, header: parsed.header }
+        cacheDirty = true
+      }
+    }
+  }
+  if (useCache) {
+    const prevCount = Object.keys(prevEntries).length
+    const nextCount = Object.keys(nextEntries).length
+    if (cacheDirty || prevCount !== nextCount || forceFull || !loaded.existed) {
+      saveParseCache(nextEntries)
+    }
   }
   // Dropped sessions still count as "skipped, different working directory" in each index's report.
-  return { logs: out, elsewhere }
+  return { logs: out, elsewhere, cacheHits, parsedFresh }
 }
 
 /**
@@ -293,7 +395,7 @@ function tenantWorkspaces(home) {
   return readdirSync(root).map((name) => join(root, name)).filter((dir) => { try { return lstatSync(dir).isDirectory() } catch { return false } })
 }
 
-function buildIndex(outFile, quiet, wantedCwd, { logs, elsewhere }) {
+function buildIndex(outFile, quiet, wantedCwd, { logs, elsewhere, cacheHits = 0, parsedFresh = 0 }) {
   // Privacy default: only the agent's own sessions. The store is shared by every
   // profile and working directory, so indexing everything would let the bot
   // recall unrelated contexts (other profiles' sessions, build/planning runs).
@@ -347,12 +449,17 @@ function buildIndex(outFile, quiet, wantedCwd, { logs, elsewhere }) {
       scope: includeAllCwds ? 'all working directories' : wantedCwd,
       skippedOtherCwd,
       skippedInjected: injected,
+      cacheHits,
+      parsedFresh,
       sessions: perSession.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0)),
     }, null, 1),
   )
   removeOldIndex()
   if (!quiet) {
     console.log(`indexed ${all.length} messages from ${perSession.length} session(s) -> ${outFile}`)
+    if (cacheHits > 0) {
+      console.log(`  ${cacheHits} unchanged session(s) reused from parse cache (use --full to re-parse)`)
+    }
     if (skippedOtherCwd > 0) {
       console.log(`  ${skippedOtherCwd} session(s) skipped (different working directory; use --all-cwds to include)`)
     }

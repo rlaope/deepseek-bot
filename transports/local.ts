@@ -92,8 +92,8 @@ interface LocalHost {
   renameConversation?: (key: string, title: string) => string | Promise<string>
   /** TUI `/pin [on|off]`: pin or unpin a conversation at the top of `/sessions`. */
   pinConversation?: (key: string, pinned?: boolean) => string | Promise<string>
-  /** TUI `/memory`: formatted summary of persona & memory file budgets. */
-  inspectMemory?: (key: string, action?: 'compact') => Promise<string>
+  /** TUI `/memory`: formatted summary of persona & memory file budgets, or compact/dream consolidation. */
+  inspectMemory?: (key: string, action?: 'compact' | 'dream') => Promise<string>
   /** TUI `/remember <fact>`: pin a dated fact line into `MEMORY.md`. */
   rememberMemory?: (key: string, fact: string) => Promise<string>
   /** TUI `/recall <query>`: formatted search hits from notes + workspace recall index. */
@@ -536,14 +536,15 @@ export function createLocalTransport(host: LocalHost): LocalTransport {
       case 'memory': {
         if (client.conversation === null) return refuse(client, 'no-hello', 'say hello first')
         const key = `${LOCAL_CHANNEL}:${client.conversation}`
-        const action = frame.action === 'compact' ? 'compact' : undefined
+        const action = frame.action === 'compact' || frame.action === 'dream' ? frame.action : undefined
         let failed = false
         const body = await (host.inspectMemory?.(key, action) ?? Promise.resolve('memory inspection unavailable')).catch((e) => {
           failed = true
           return `could not inspect memory: ${String((e as Error)?.message ?? e)}`
         })
-        const isErr = failed || body.startsWith('could not compact:')
-        send(client, { type: 'info', title: action === 'compact' ? 'memory · compact' : 'memory', body, kind: isErr ? 'error' : action === 'compact' ? 'ok' : 'info' })
+        const isErr = failed || body.startsWith('could not compact:') || body.startsWith('could not consolidate:')
+        const title = action === 'compact' ? 'memory · compact' : action === 'dream' ? 'memory · dream' : 'memory'
+        send(client, { type: 'info', title, body, kind: isErr ? 'error' : action !== undefined ? 'ok' : 'info' })
         return
       }
       case 'remember': {
