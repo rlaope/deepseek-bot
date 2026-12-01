@@ -10,6 +10,7 @@
 import { mkdirSync } from 'node:fs'
 import { writeInside } from '../safeWrite.js'
 import { join, sep } from 'node:path'
+import { isAudioMime } from './voice.js'
 
 export interface AttachmentSource {
   name?: string
@@ -31,6 +32,8 @@ export interface AttachmentWriterOptions {
   maxFiles?: number
   /** Total inline text excerpt budget across all attachments in one message (defaults to max(12000, inlineChars * 3)). */
   maxTotalInlineChars?: number
+  /** Optional voice/audio transcription callback; invoked on `audio/*` attachments after saving. */
+  transcribe?: (savedPath: string, mimetype: string) => Promise<string | null>
 }
 
 /**
@@ -134,6 +137,14 @@ export async function writeAttachments(sources: AttachmentSource[], options: Att
         const excerpt = bytes.toString('utf8').slice(0, budget)
         remainingInline -= excerpt.length
         line += `\n  content:\n${excerpt.split('\n').map((l) => `    ${l}`).join('\n')}`
+      } else if (typeof options.transcribe === 'function' && isAudioMime(mimetype, name) && remainingInline > 0) {
+        const transcript = await options.transcribe(where, mimetype || 'audio/ogg').catch(() => null)
+        if (typeof transcript === 'string' && transcript.trim() !== '') {
+          const budget = Math.min(options.inlineChars, remainingInline)
+          const excerpt = transcript.trim().slice(0, budget)
+          remainingInline -= excerpt.length
+          line += `\n  [voice transcript]:\n${excerpt.split('\n').map((l) => `    ${l}`).join('\n')}`
+        }
       }
       lines.push(line)
       // An image is shown, not read: the model gets the picture itself when the

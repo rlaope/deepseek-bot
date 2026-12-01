@@ -57,11 +57,15 @@ import { createDiscordTransport } from './transports/discord.js'
 import { createLocalTransport, LOCAL_CHANNEL } from './transports/local.js'
 import { createCompositeTransport } from './transports/composite.js'
 import { safeFileName } from './transports/attachments.js'
-import { deltaLines, quoted } from './transports/history.js'
+import { deltaLines, pointerAfter, quoted } from './transports/history.js'
 import { classifyAnswer, humanizeToolName, MARKS_MODES, NOT_ADDRESSED, OWN_MARKER, OWN_NOTE, REACTIONS, saysNothing, stripAnsi } from './shared/markers.js'
 import { atomicWriteFileSync, createStateStore } from './core/state.js'
 import { compactMemory, forgetMemory, inspectMemory, pruneExpiredNotes, rememberMemory, searchNotes } from './core/memory.js'
 import { PAIRING_TTL_MS, pairingFile, rejectPairing, requestPairing } from './core/pairing.js'
+import { createInboundDebouncer } from './core/debounce.js'
+import { formatChatHelp, isValidThinkLevel, parseChatCommand } from './core/commands.js'
+import { buildHeartbeatPrompt, isWithinActiveHours, parseActiveHours, readHeartbeatChecklist } from './core/heartbeat.js'
+import { startWebhookServer, type WebhookServerHandle } from './core/webhook.js'
 import {
   classifyApprovalReply, isChannelAllowed, isMutedForMessage, isUserAllowed, isWordlessText,
   matchForgetCommand, matchRememberCommand, shouldHearQuiet,
@@ -144,6 +148,30 @@ const DEFAULTS = {
   maxQueuePerConversation: 10,
   maxTotalQueued: 100,
   maxQueueWaitMs: 5 * 60 * 1000,
+  /** Coalesce rapid consecutive text messages from the same user into one turn (0 = disabled). */
+  inboundDebounceMs: 0,
+  /** Default channel for proactive heartbeat reports and unmapped webhook events. */
+  homeChannel: undefined,
+  /** Proactive heartbeat checklist file inside the agent home. */
+  heartbeatFile: 'HEARTBEAT.md',
+  /** Interval in ms for proactive heartbeat checks (0 = disabled). */
+  heartbeatIntervalMs: 0,
+  /** Optional local active-hours window for heartbeats, e.g. "09:00-22:00". */
+  heartbeatActiveHours: undefined,
+  /** Optional loopback-only HTTP webhook ingress port (0 = disabled). */
+  webhookPort: 0,
+  /** Credential ref for webhook Bearer / X-Hub-Signature-256 HMAC verification. */
+  webhookSecretRef: 'DEEPBOT_WEBHOOK_SECRET',
+  /** Map of webhook hookId -> target channel id (falls back to homeChannel). */
+  webhookChannels: {},
+  /** Optional local CLI command template to transcribe audio attachments (`{file}` placeholder). */
+  transcribeCommand: undefined,
+  /** Optional OpenAI-compatible HTTP `/audio/transcriptions` URL for voice notes. */
+  transcribeUrl: undefined,
+  /** Credential ref for `transcribeUrl` Bearer auth (unset defaults to OPENAI_API_KEY only for https://api.openai.com). */
+  transcribeTokenRef: undefined,
+  /** Model name sent to `transcribeUrl`. */
+  transcribeModel: 'whisper-1',
   runTimeoutMs: 15 * 60 * 1000,
   // A command the agent runs in the background outlives its turn: the agent that owns it is kept, not released, until
   // the job is done and the turn its notice wakes has answered. For at most backgroundKeepMs: then the job is stopped
@@ -449,6 +477,22 @@ export function apply(ctx, config) {
   }
   if (!Number.isInteger(cfg.maxQueueWaitMs) || cfg.maxQueueWaitMs < 0) {
     problems.push(`maxQueueWaitMs: must be a whole number of milliseconds, 0 or more (got: ${String(cfg.maxQueueWaitMs)})`)
+  }
+  if (!Number.isInteger(cfg.inboundDebounceMs) || cfg.inboundDebounceMs < 0 || cfg.inboundDebounceMs > 30_000) {
+    problems.push(`inboundDebounceMs: must be a whole number from 0 to 30000 ms (got: ${String(cfg.inboundDebounceMs)})`)
+  }
+  if (!Number.isInteger(cfg.heartbeatIntervalMs) || cfg.heartbeatIntervalMs < 0) {
+    problems.push(`heartbeatIntervalMs: must be a whole number of milliseconds, 0 or more (got: ${String(cfg.heartbeatIntervalMs)})`)
+  }
+  if (cfg.heartbeatActiveHours != null && String(cfg.heartbeatActiveHours).trim() !== '' && parseActiveHours(cfg.heartbeatActiveHours) === null) {
+    problems.push(`heartbeatActiveHours: must be "HH:MM-HH:MM" with start != end (got: ${String(cfg.heartbeatActiveHours)})`)
+  }
+  if (!Number.isInteger(cfg.webhookPort) || cfg.webhookPort < 0 || cfg.webhookPort > 65535) {
+    problems.push(`webhookPort: must be 0 (disabled) or a valid port 1..65535 (got: ${String(cfg.webhookPort)})`)
+  }
+  if (cfg.webhookChannels != null && (typeof cfg.webhookChannels !== 'object' || Array.isArray(cfg.webhookChannels)
+    || Object.values(cfg.webhookChannels).some((v) => typeof v !== 'string'))) {
+    problems.push('webhookChannels: must be a mapping of hookId -> channelId strings')
   }
   for (const setting of ['backgroundKeepMs', 'maxKeptAgents']) {
     if (!Number.isInteger(cfg[setting]) || cfg[setting] < 0) problems.push(`${setting}: must be a whole number, 0 or more (got: ${String(cfg[setting])})`)
@@ -1571,6 +1615,8 @@ export function apply(ctx, config) {
     reported?: boolean
     /** The stop came from a quiet word, whose only answer is a salute: not even its working message says it stopped. */
     silent?: boolean
+    /** The conversation was reset (`/new`) while this turn ran; do not restore its session mapping. */
+    resetSession?: boolean
     /** Its agent owned a background job and was released all the same, stopping it: what to tell the conversation. */
     jobsStopped?: string
   }
@@ -2153,13 +2199,23 @@ export function apply(ctx, config) {
         const history = await onGone()
         if (turnState.cause !== null) {
           const cancelled: TurnOutcome = { text: '', reason: { kind: 'cancelled', cause: turnState.cause }, toolsUsed: [], sessionId: '' }
-          return turnState.reported === true ? { ...cancelled, reported: true, ...(turnState.silent === true ? { silent: true } : {}) } : cancelled
+          return {
+            ...cancelled,
+            ...(turnState.reported === true ? { reported: true } : {}),
+            ...(turnState.silent === true ? { silent: true } : {}),
+            ...(turnState.resetSession === true ? { resetSession: true } : {}),
+          }
         }
         const fresh = `${sessionPrefixFor(origin)}-${randomUUID()}`
         outcome = { ...(await runRegisteredTurn({ sessionId: fresh, turnKey, turnState }, prompt, undefined, origin, history, attachmentText, sessionKey, images)), sessionLost: true }
       }
       if (turnState.jobsStopped !== undefined) outcome = { ...outcome, jobsStopped: turnState.jobsStopped }
-      return turnState.reported === true ? { ...outcome, reported: true, ...(turnState.silent === true ? { silent: true } : {}) } : outcome
+      return {
+        ...outcome,
+        ...(turnState.reported === true ? { reported: true } : {}),
+        ...(turnState.silent === true ? { silent: true } : {}),
+        ...(turnState.resetSession === true ? { resetSession: true } : {}),
+      }
     } finally {
       if (runningTurns.get(turnKey) === turnState) {
         runningTurns.delete(turnKey)
@@ -2926,7 +2982,7 @@ export function apply(ctx, config) {
    * A conversation's own model, from the terminal's /model: only one the providers list, with an
    * effort that model takes. The next turn runs on it; a running one keeps its own. null clears it.
    */
-  async function setModel(key: string, choice: { provider: string; model: string; effort?: string | null } | null): Promise<null | { code: 'unknown-model' } | { code: 'no-key'; ref: string } | { code: 'effort'; efforts: string[] }> {
+  async function setModel(key: string, choice: { provider: string; model: string; effort?: string | null; resetEffort?: boolean } | null): Promise<null | { code: 'unknown-model' } | { code: 'no-key'; ref: string } | { code: 'effort'; efforts: string[] }> {
     if (choice === null) { if (state.models) delete state.models[key]; saveStateNow(); return null }
     const keyless = await keylessProviders()
     const ref = keyless.get(choice.provider)
@@ -2938,9 +2994,12 @@ export function apply(ctx, config) {
     // No effort named: stored explicitly, so what runs is what the terminal shows — left unnamed, the
     // harness keeps the effort the session last ran with on the same route. The model's declared default;
     // else, on the route it is already on, the effort it runs with now; else none (a new route's own default).
+    // Explicit `resetEffort: true` (`/think default`) clears any prior override instead of keeping it.
     const current = modelFor(key)
     const kept = current.provider === choice.provider && current.model === choice.model && current.reasoningEffort !== undefined && efforts.includes(current.reasoningEffort) ? current.reasoningEffort : null
-    const effort = choice.effort ?? (defaultEffort !== null && efforts.includes(defaultEffort) ? defaultEffort : kept)
+    const effort = choice.resetEffort === true
+      ? (defaultEffort !== null && efforts.includes(defaultEffort) ? defaultEffort : null)
+      : (choice.effort ?? (defaultEffort !== null && efforts.includes(defaultEffort) ? defaultEffort : kept))
     // `at`: when it was chosen, so a choice in a conversation that never runs a turn is pruned in time,
     // without counting as activity (which would move the conversation up /sessions).
     state.models = { ...(state.models ?? {}), [key]: { provider: choice.provider, model: choice.model, ...(effort !== null ? { reasoningEffort: effort } : {}), at: Date.now() } }
@@ -3139,7 +3198,7 @@ export function apply(ctx, config) {
     gatewayStatus: () => {
       const pEntries = Object.entries(health.platforms ?? {}) as Array<[string, { connected: boolean; lastError: string | null }]>
       const pText = pEntries.length > 0
-        ? pEntries.map(([name, st]) => `${name}: ${st.connected ? 'up' : `down${st.lastError ? ` (${st.lastError})` : ''}`}`).join(', ')
+        ? pEntries.map(([name, st]) => `${name}: ${st.connected ? 'up' : `down${st.lastError ? ` (${withoutHome(st.lastError)})` : ''}`}`).join(', ')
         : platforms.join(', ')
       return [
         `pid: ${health.pid} · connected: ${health.connected ? 'yes' : 'no'} · active turns: ${runningTurns.size + wokenTurns.size}`,
@@ -3469,6 +3528,19 @@ export function apply(ctx, config) {
    * answered, de-duplication, the turn, and the reply — none of which is
    * platform-specific.
    */
+  /** Earlier eventIds folded into a coalesced message by `inboundDebouncer` (marked seen only after gates pass). */
+  const mergedEventIds = new WeakMap<InboundMessage, string[]>()
+
+  /** Advance a conversation's history pointer past `ts`, safely handling 64-bit numeric Discord snowflakes. */
+  function advanceHistoryPast(key: string, ts: string): void {
+    const orderTs = (v: string): number | bigint => (/^\d+$/.test(v) ? BigInt(v) : Number(v))
+    const nextPtr = pointerAfter(ts, state.history?.[key] ?? null, orderTs)
+    if (nextPtr !== null) state.history = { ...(state.history ?? {}), [key]: nextPtr }
+  }
+
+  /** Bot display/username learned at boot for matching `/cmd@botname` on Telegram. */
+  let knownBotName: string | null = null
+
   async function handleEvent(message: InboundMessage) {
     const { target, ts } = message
     const channel = target.channel
@@ -3531,6 +3603,10 @@ export function apply(ctx, config) {
       return
     }
     if (alreadySeen(message.eventId)) { log(`duplicate event ignored event_id=${message.eventId}`); return }
+    const extraIds = mergedEventIds.get(message)
+    if (extraIds !== undefined) {
+      for (const id of extraIds) alreadySeen(id)
+    }
 
     // Platforms with threads get a session per thread; platforms without one (a
     // Telegram chat, for example) get a session per conversation. The transport
@@ -3596,6 +3672,154 @@ export function apply(ctx, config) {
     }
     // Unaddressed chatter that only slipped past the quiet gate to check for a pending approval goes no further.
     if (approvalOnlyQuiet) return
+
+    // Messenger slash commands (`/new`, `/model`, `/think`, `/status`, `/memory`, `/watches`, `/compact`, `/help`)
+    // give Slack, Discord, and Telegram users direct control without spending a model turn.
+    if (!quiet && channel !== LOCAL_CHANNEL && message.files.length === 0) {
+      const cmd = parseChatCommand(prompt, knownBotName)
+      if (cmd !== null) {
+        log(`chat command /${cmd.kind} in ${key}`)
+        if (cmd.kind === 'help') {
+          await transport.post({ channel, threadTs }, formatChatHelp())
+          return
+        }
+        if (cmd.kind === 'new') {
+          const withdrawn = withdrawWaiting(key, { channel, threadTs })
+          const activeTurn = runningTurns.get(key)
+          if (activeTurn !== undefined) {
+            activeTurn.reported = true
+            activeTurn.silent = true
+            activeTurn.resetSession = true
+          }
+          const stoppedState = cancelRunning(key, 'user')
+          await stopKept(key)
+          deleteSessionMapping(key)
+          delete state.standing?.[key]
+          delete state.history?.[key]
+          delete state.muted?.[key]
+          saveStateNow()
+          if (stoppedState !== 'running') {
+            await progress.settle(key)
+            const left = progress.take(key)?.ts ?? null
+            if (left !== null) await takeDown({ channel, threadTs }, left)
+            settleInflight(key)
+          }
+          await transport.post({ channel, threadTs }, withdrawn > 0
+            ? `Started a fresh session (withdrew ${withdrawn} waiting message${withdrawn === 1 ? '' : 's'}).`
+            : 'Started a fresh session for this conversation.')
+          return
+        }
+        if (cmd.kind === 'status') {
+          const route = modelFor(key)
+          const effort = shownEffort(key)
+          const modelLine = `model: \`${route.provider}/${route.model}\`${effort ? ` · think: \`${effort}\`` : ''} · session: \`${state.sessions[key] ?? 'new'}\``
+          const isTenant = tenantOf(key) !== null
+          const body = isTenant
+            ? `connected: ${health.connected ? 'yes' : 'no'}\n${modelLine}`
+            : `${transportHost.gatewayStatus()}\n${modelLine}`
+          await transport.post({ channel, threadTs }, body)
+          return
+        }
+        if (cmd.kind === 'memory') {
+          const home = await cwdFor(key)
+          const report = inspectMemory(home, {
+            personaFile: cfg.personaFile, userFile: cfg.userFile, factsFile: cfg.factsFile,
+            maxPersonaChars: cfg.maxPersonaChars, maxUserChars: cfg.maxUserChars, maxFactsChars: cfg.maxFactsChars,
+          })
+          const rStats = recallStats(recallIndexPath(home))
+          const lines = [
+            '**Memory status**',
+            ...report.core.map((f) => `- \`${f.name}\`: ${f.exists ? `${f.chars}/${f.budget ?? '∞'} chars (${f.lines} lines)${f.overflow > 0 ? ' ⚠️ over budget' : ''}` : 'absent'}`),
+            `- \`memory/*.md\`: ${report.notes.length} note file(s)`,
+            `- recall index: ${rStats.rows} row(s), ${rStats.tombstones} forgotten mask(s)`,
+            ...(report.duplicateFacts > 0 ? [`- duplicate facts in \`${cfg.factsFile}\`: ${report.duplicateFacts} (run \`/compact\`)`] : []),
+          ]
+          await transport.post({ channel, threadTs }, lines.join('\n'))
+          return
+        }
+        if (cmd.kind === 'compact') {
+          const home = await cwdFor(key)
+          const res = compactMemory(home, { factsFile: cfg.factsFile, retentionDays: cfg.memoryRetentionDays })
+          const removed = res.removedDuplicates + res.removedExpired
+          const saved = Math.max(0, res.beforeChars - res.afterChars)
+          await transport.post({ channel, threadTs }, res.ok
+            ? (removed > 0
+              ? `Compacted \`${res.file}\`: removed ${res.removedDuplicates} duplicate and ${res.removedExpired} expired line(s) (saved ${saved} chars).`
+              : `\`${res.file}\` is already clean (no duplicate or expired lines found).`)
+            : say.runFailed(withoutHome(res.error ?? 'compact failed').slice(0, 200)))
+          return
+        }
+        if (cmd.kind === 'watches') {
+          await transport.post({ channel, threadTs }, await transportHost.listWatches(key))
+          return
+        }
+        if (cmd.kind === 'model') {
+          if (cmd.arg === '') {
+            const route = modelFor(key)
+            const effort = shownEffort(key)
+            const available = (await listModels()).slice(0, 12).map((m) => `\`${m.provider}/${m.id}\``)
+            await transport.post({ channel, threadTs }, [
+              `Current model: \`${route.provider}/${route.model}\`${effort ? ` (think: \`${effort}\`)` : ''}`,
+              ...(available.length > 0 ? [`Available: ${available.join(', ')}`] : []),
+              'Use `/model <provider/model>` or `/model default`.',
+            ].join('\n'))
+            return
+          }
+          if (cmd.arg.toLowerCase() === 'default' || cmd.arg.toLowerCase() === 'reset') {
+            await setModel(key, null)
+            const route = modelFor(key)
+            await transport.post({ channel, threadTs }, `Reset to default model: \`${route.provider}/${route.model}\`.`)
+            return
+          }
+          const catalog = await listModels()
+          const targetSpec = cmd.arg.toLowerCase()
+          const picked = catalog.find((m) => `${m.provider}/${m.id}`.toLowerCase() === targetSpec)
+            ?? catalog.find((m) => m.id.toLowerCase() === targetSpec)
+          const slash = cmd.arg.indexOf('/')
+          const choice = picked !== undefined
+            ? { provider: picked.provider, model: picked.id }
+            : slash > 0
+              ? { provider: cmd.arg.slice(0, slash), model: cmd.arg.slice(slash + 1) }
+              : { provider: modelFor(key).provider, model: cmd.arg }
+          const problem = await setModel(key, choice)
+          if (problem === null) {
+            await transport.post({ channel, threadTs }, `Switched this conversation to \`${choice.provider}/${choice.model}\`.`)
+          } else if (problem.code === 'no-key') {
+            await transport.post({ channel, threadTs }, `Cannot switch: credential \`${problem.ref}\` is not configured.`)
+          } else {
+            const safeArg = cmd.arg.replace(/`/g, '').slice(0, 120)
+            await transport.post({ channel, threadTs }, `Unknown model \`${safeArg}\`. Run \`/model\` to list available models.`)
+          }
+          return
+        }
+        if (cmd.kind === 'think') {
+          const route = modelFor(key)
+          if (cmd.arg === '') {
+            const efforts = await effortsOf(route.provider, route.model)
+            const cur = shownEffort(key) ?? 'default'
+            await transport.post({ channel, threadTs }, `Reasoning effort for \`${route.provider}/${route.model}\`: \`${cur}\`${efforts.length > 0 ? ` (supported: ${efforts.map((e) => `\`${e}\``).join(', ')})` : ''}.`)
+            return
+          }
+          if (!isValidThinkLevel(cmd.arg)) {
+            await transport.post({ channel, threadTs }, 'Usage: `/think [off | minimal | low | medium | high | xhigh | default]`')
+            return
+          }
+          const isReset = cmd.arg === 'default' || cmd.arg === 'reset'
+          const nextEffort = isReset ? null : cmd.arg
+          const problem = await setModel(key, { provider: route.provider, model: route.model, effort: nextEffort, ...(isReset ? { resetEffort: true } : {}) })
+          if (problem === null) {
+            await transport.post({ channel, threadTs }, nextEffort === null
+              ? `Reset reasoning effort for \`${route.provider}/${route.model}\` to default.`
+              : `Set reasoning effort for \`${route.provider}/${route.model}\` to \`${nextEffort}\`.`)
+          } else if (problem.code === 'effort') {
+            await transport.post({ channel, threadTs }, `\`${route.model}\` does not support \`${cmd.arg}\`${problem.efforts.length > 0 ? ` (supported: ${problem.efforts.join(', ')})` : ''}.`)
+          } else {
+            await transport.post({ channel, threadTs }, `Could not update reasoning effort (${problem.code}).`)
+          }
+          return
+        }
+      }
+    }
 
     // Asking what this has cost is not a turn either: it is answered from the durable
     // totals, so it costs nothing and works even while the model is busy.
@@ -3690,6 +3914,8 @@ export function apply(ctx, config) {
       if (turn !== undefined) { turn.reported = true; turn.silent = true }
       const stopped = cancelRunning(key, 'user')
       state.muted = { ...(state.muted ?? {}), [key]: Date.now() }
+      // Advance history pointer past the quiet word itself so a later @mention does not replay it and re-mute.
+      advanceHistoryPast(key, ts)
       saveStateNow()
       log(`quiet requested in ${key} — muted${stopped === 'none' ? '' : `, stopped a ${stopped} turn`}${withdrawn > 0 ? `, withdrew ${withdrawn} waiting message(s)` : ''}`)
       markOf({ channel, threadTs }, ts, { kind: 'quiet' })
@@ -3897,9 +4123,9 @@ export function apply(ctx, config) {
           ticking.stop()
           ran = ticking.ran()
         }
-        if (r.sessionId && r.sessionId !== state.sessions[key]) { setSessionMapping(key, r.sessionId); saveStateNow() }
+        if (r.resetSession !== true && r.sessionId && r.sessionId !== state.sessions[key]) { setSessionMapping(key, r.sessionId); saveStateNow() }
         // If the plugin is unloading, leave state.inflight intact for the next process instead of posting to a closing transport.
-        if (stopped) return
+        if (stopped || r.resetSession === true) return
         // Advance the thread & watch-alert pointers only after the turn succeeds AND its answer is delivered
         // (or intentionally silent/quiet/reacted), so a failed delivery does not swallow unread context.
         const advancePointers = () => {
@@ -3944,6 +4170,7 @@ export function apply(ctx, config) {
         if (plan.kind === 'quiet') {
           state.muted = { ...(state.muted ?? {}), [key]: Date.now() }
           advancePointers()
+          if (historyLastTs === null) advanceHistoryPast(key, ts)
           saveStateNow()
           log(`quiet: the model asked to stay out of ${key} — muted${r.sessionLost === true ? '; its session was lost, not said' : ''}`)
           // What was streamed of it comes down; so does a working message.
@@ -4535,6 +4762,7 @@ export function apply(ctx, config) {
     }
 
     const me = await transport.identity()
+    knownBotName = me?.name ?? null
 
     if (!bootInitialized) {
       checkHarnessContract(ctx, log)
@@ -4567,7 +4795,13 @@ export function apply(ctx, config) {
     try {
       await transport.connect({
         onMessage: (message: InboundMessage) => {
-          handleEvent(message).catch((e) => log('handleEvent threw', String(e)))
+          // Route already-seen eventIds straight to handleEvent (which logs and ignores them)
+          // so replays never merge into or disrupt a live buffered burst.
+          if (message.eventId && Object.hasOwn(state.seen, message.eventId)) {
+            handleEvent(message).catch((e) => log('handleEvent threw', String(e)))
+            return
+          }
+          inboundDebouncer.push(keyOf(message.target), message)
         },
         onAction: (action) => {
           handleAction(action).catch((e) => log('handleAction threw', String(e)))
@@ -4591,6 +4825,8 @@ export function apply(ctx, config) {
       Object.assign(health, { connected: true, connectedAt: now, disconnectedAt: null })
       writeHealth()
     }
+    startProactiveHeartbeat()
+    void startWebhookIngress().catch((e) => log(`webhook ingress failed to start: ${String((e as Error)?.message ?? e)}`))
     await recover()
   }
 
@@ -4605,8 +4841,198 @@ export function apply(ctx, config) {
   let startFailures = 0
   let startBackoff = 1000
   let startRetryTimer: ReturnType<typeof setTimeout> | null = null
+  // Created once at plugin scope so composite-transport startup retries never orphan or close live listeners.
+  const inboundDebouncer = createInboundDebouncer<InboundMessage>({
+    windowMs: cfg.inboundDebounceMs,
+    canMerge: (m) => {
+      const ch = m.target.channel
+      const k = keyOf(m.target)
+      return ch !== LOCAL_CHANNEL
+        && m.addressed === true
+        && m.files.length === 0
+        && isChannelAllowed(ch, m.parent, allChannels, targetChannels)
+        && mayTalk(m.user, ch)
+        && !isMutedForMessage(false, m.byMode, state.muted?.[k])
+        && !pendingApprovals.has(k)
+        && !isWordlessText(m.text)
+        && parseChatCommand(m.text, knownBotName) === null
+        && !isCancelRequest(m.text)
+        && !wordIn(m.text, QUIET_WORDS)
+        && !wordIn(m.text, cfg.usageWords)
+        && !matchRememberCommand(m.text).matched
+        && !matchForgetCommand(m.text, cfg.forgetWords ?? []).matched
+    },
+    senderOf: (m) => m.user,
+    merge: (items) => {
+      const unique: InboundMessage[] = []
+      const seenIds = new Set<string>()
+      for (const item of items) {
+        if (item.eventId && (seenIds.has(item.eventId) || Object.hasOwn(state.seen, item.eventId))) continue
+        if (item.eventId) seenIds.add(item.eventId)
+        unique.push(item)
+      }
+      if (unique.length === 0) return items[items.length - 1]
+      const last = unique[unique.length - 1]
+      const earlierIds = unique.slice(0, -1).map((m) => m.eventId).filter((id): id is string => typeof id === 'string' && id !== '')
+      // Preserve explicit mention unmute: only remain byMode when EVERY merged item was byMode.
+      const merged: InboundMessage = {
+        ...last,
+        byMode: unique.every((m) => m.byMode === true) ? true : undefined,
+        text: unique.map((m) => m.text).filter((t) => t !== '').join('\n'),
+      }
+      if (earlierIds.length > 0) mergedEventIds.set(merged, earlierIds)
+      return merged
+    },
+    onFlush: (message) => {
+      handleEvent(message).catch((e) => log('handleEvent threw', String(e)))
+    },
+  })
+  let proactiveHeartbeatTimer: ReturnType<typeof setInterval> | null = null
+  let heartbeatInFlight = false
+  let webhookServer: WebhookServerHandle | null = null
   /** What the last failed start wrote to the health file, so a start that works can clear that and nothing else. */
   let startupError: string | null = null
+
+  async function runProactiveHeartbeat(): Promise<void> {
+    if (stopped || heartbeatInFlight) return
+    const targetChannel = typeof cfg.homeChannel === 'string' ? cfg.homeChannel.trim() : ''
+    if (targetChannel === '') return
+    if (!isWithinActiveHours(cfg.heartbeatActiveHours)) return
+    if (!isChannelAllowed(targetChannel, undefined, allChannels, targetChannels)) {
+      log(`heartbeat skipped: homeChannel ${targetChannel} is not in targetChannels`)
+      return
+    }
+    if (cfg.tenantIsolation === true && tenantOf(targetChannel) !== null) {
+      log(`heartbeat refused: homeChannel ${targetChannel} belongs to an isolated tenant`)
+      return
+    }
+    // Claim single-flight synchronously before any await so overlapping ticks cannot race.
+    heartbeatInFlight = true
+    let checklist: string | null = null
+    try {
+      const home = await sessionCwd()
+      checklist = readHeartbeatChecklist(home, cfg.heartbeatFile)
+    } catch (e) {
+      log(`heartbeat read failed: ${String((e as Error)?.message ?? e)}`)
+      heartbeatInFlight = false
+      return
+    }
+    if (checklist === null) {
+      heartbeatInFlight = false
+      return
+    }
+    const text = checklist
+    enqueue(async () => {
+      const hbKey = '__heartbeat__'
+      try {
+        if (stopped) return
+        const prompt = buildHeartbeatPrompt(text, new Date().toISOString())
+        const backstopMs = cfg.runTimeoutMs + Math.min(60_000, cfg.runTimeoutMs)
+        // Run with origin=null so askTools/approvals fail closed rather than waiting on a non-human requester.
+        const r = await withTimeout(runTurn(prompt, undefined, null, '', '', hbKey), backstopMs)
+        if (stopped) return
+        health.lastHeartbeatAt = Date.now()
+        scheduleHealthWrite()
+        if (r.reason?.kind !== 'completed') {
+          log(`heartbeat ended abnormally (${String(r.reason?.kind ?? 'unknown')})`)
+          return
+        }
+        const cls = classifyAnswer(r.text, { quietTurn: true, reactions: null })
+        if (cls.kind === 'text' && !saysNothing(cls.text) && via({ channel: targetChannel, threadTs: null }).ready()) {
+          await transport.post({ channel: targetChannel, threadTs: null }, cls.text)
+          log(`heartbeat reported to ${targetChannel} (${cls.text.length} chars)`)
+        } else {
+          log(`heartbeat silent (${cls.kind})`)
+        }
+      } catch (e) {
+        cancelRunning(hbKey, 'timed out')
+        detachTurn(hbKey)
+        log(`heartbeat failed: ${String((e as Error)?.message ?? e)}`)
+      } finally {
+        heartbeatInFlight = false
+      }
+    })
+  }
+
+  function startProactiveHeartbeat(): void {
+    if (proactiveHeartbeatTimer !== null || cfg.heartbeatIntervalMs <= 0) return
+    if (typeof cfg.homeChannel !== 'string' || cfg.homeChannel.trim() === '') {
+      log('heartbeat disabled: heartbeatIntervalMs is set but homeChannel is empty')
+      return
+    }
+    proactiveHeartbeatTimer = setInterval(() => {
+      void runProactiveHeartbeat().catch((e) => log(`heartbeat error: ${String((e as Error)?.message ?? e)}`))
+    }, cfg.heartbeatIntervalMs)
+    proactiveHeartbeatTimer.unref?.()
+    log(`proactive heartbeat armed: every ${cfg.heartbeatIntervalMs}ms → ${cfg.homeChannel}${cfg.heartbeatActiveHours ? ` (active ${cfg.heartbeatActiveHours})` : ''}`)
+  }
+
+  async function startWebhookIngress(): Promise<void> {
+    if (cfg.webhookPort <= 0 || webhookServer !== null) return
+    const secret = await credential(cfg.webhookSecretRef)
+    if (!secret) {
+      log(`webhook ingress not started: credential ${cfg.webhookSecretRef} not found`)
+      return
+    }
+    const handle = await startWebhookServer({
+      port: cfg.webhookPort,
+      secret,
+      log,
+      onHook: async ({ hookId, promptText }) => {
+        if (stopped) return
+        const channelsMap = cfg.webhookChannels && typeof cfg.webhookChannels === 'object' && !Array.isArray(cfg.webhookChannels)
+          ? (cfg.webhookChannels as Record<string, string>)
+          : null
+        const mapped = channelsMap !== null && Object.hasOwn(channelsMap, hookId) ? channelsMap[hookId] : undefined
+        const targetChannel = typeof mapped === 'string' && mapped.trim() !== ''
+          ? mapped.trim()
+          : (typeof cfg.homeChannel === 'string' ? cfg.homeChannel.trim() : '')
+        if (targetChannel === '') {
+          log(`webhook ${hookId} dropped: no channel mapped in webhookChannels and no homeChannel configured`)
+          return
+        }
+        if (!isChannelAllowed(targetChannel, undefined, allChannels, targetChannels)) {
+          log(`webhook ${hookId} refused: target channel ${targetChannel} is not in targetChannels`)
+          return
+        }
+        if (cfg.tenantIsolation === true && tenantOf(targetChannel) !== null) {
+          log(`webhook ${hookId} refused: target channel ${targetChannel} belongs to an isolated tenant`)
+          return
+        }
+        if (queue.length >= cfg.maxTotalQueued) {
+          log(`webhook ${hookId} dropped: global queue full (${queue.length}/${cfg.maxTotalQueued})`)
+          return
+        }
+        enqueue(async () => {
+          const hookKey = `__webhook__:${hookId}:${randomUUID().slice(0, 8)}`
+          try {
+            if (stopped) return
+            const backstopMs = cfg.runTimeoutMs + Math.min(60_000, cfg.runTimeoutMs)
+            const r = await withTimeout(runTurn(promptText, undefined, null, '', '', hookKey), backstopMs)
+            if (stopped) return
+            if (r.reason?.kind !== 'completed') {
+              log(`webhook ${hookId} ended abnormally (${String(r.reason?.kind ?? 'unknown')})`)
+              return
+            }
+            const cls = classifyAnswer(r.text, { quietTurn: true, reactions: null })
+            if (cls.kind === 'text' && !saysNothing(cls.text) && via({ channel: targetChannel, threadTs: null }).ready()) {
+              await transport.post({ channel: targetChannel, threadTs: null }, cls.text)
+              log(`webhook ${hookId} delivered response to ${targetChannel} (${cls.text.length} chars)`)
+            } else {
+              log(`webhook ${hookId} silent (${cls.kind})`)
+            }
+          } catch (e) {
+            cancelRunning(hookKey, 'timed out')
+            detachTurn(hookKey)
+            log(`webhook ${hookId} turn failed: ${String((e as Error)?.message ?? e)}`)
+          }
+        })
+      },
+    })
+    if (stopped) { await handle.close(); return }
+    webhookServer = handle
+    log(`webhook ingress listening on 127.0.0.1:${handle.port} (POST /hooks/<id>)`)
+  }
 
   async function startWithRetry() {
     try { await start() }
@@ -4648,6 +5074,9 @@ export function apply(ctx, config) {
       if (startRetryTimer !== null) { clearTimeout(startRetryTimer); startRetryTimer = null }
       if (healthWriteTimer !== null) { clearTimeout(healthWriteTimer); healthWriteTimer = null }
       if (refreshFollowupTimer !== null) { clearTimeout(refreshFollowupTimer); refreshFollowupTimer = null }
+      if (proactiveHeartbeatTimer !== null) { clearInterval(proactiveHeartbeatTimer); proactiveHeartbeatTimer = null }
+      inboundDebouncer.close()
+      if (webhookServer !== null) { const srv = webhookServer; webhookServer = null; void srv.close().catch(() => {}) }
       // Registered on the root or adapter scope; dispose explicitly on unload.
       if (typeof questionListener === 'function') { questionListener(); questionListener = null }
       if (typeof approvalListener === 'function') { approvalListener(); approvalListener = null }

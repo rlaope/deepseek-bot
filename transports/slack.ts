@@ -23,13 +23,20 @@ import type {
 } from '../types/slack.js'
 import type { AttachmentManifest, InboundMessage, PostedMessage, StreamFrame, Target, Transport, ActionButton, ActionEvent } from '../types/transport.js'
 import { readBoundedBytes, writeAttachments, type AttachmentSource } from './attachments.js'
+import { createAttachmentTranscriber } from './voice.js'
 import { tablesAsLists } from './tables.js'
 import { numberedParts } from './parts.js'
 import { reactionMarks, type MarkOutcome } from './marks.js'
 import { humanizeToolName, isQuietAnswer, reactionIn, stripAnsi } from '../shared/markers.js'
 import { LATER_NOT_SHOWN, OWN_MARKER, OWN_NOTE, deltaLines, pointerAfter, quoted } from './history.js'
 
-export function createSlackApi({ cfg, log, sessionCwd, signal }: { cfg: any; log: any; sessionCwd: any; signal?: AbortSignal }) {
+export function createSlackApi({ cfg, log, sessionCwd, signal, transcribe }: {
+  cfg: any
+  log: any
+  sessionCwd: any
+  signal?: AbortSignal
+  transcribe?: (savedPath: string, mimetype: string) => Promise<string | null>
+}) {
   const HTTP_TIMEOUT_MS = Number(cfg?.httpTimeoutMs) > 0 ? Number(cfg.httpTimeoutMs) : 20_000
   const TRANSFER_TIMEOUT_MS = Number(cfg?.transferTimeoutMs) > 0 ? Number(cfg.transferTimeoutMs) : 60_000
   const reqSignal = (ms: number): AbortSignal => {
@@ -303,6 +310,7 @@ export function createSlackApi({ cfg, log, sessionCwd, signal }: { cfg: any; log
       stamp,
       maxBytes: cfg.maxAttachmentBytes,
       inlineChars: cfg.attachmentTextChars,
+      transcribe,
     })
   }
 
@@ -485,7 +493,10 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
   const TRANSFER_TIMEOUT_MS = Number(cfg?.transferTimeoutMs) > 0 ? Number(cfg.transferTimeoutMs) : 60_000
   const HANDSHAKE_TIMEOUT_MS = Number(cfg?.handshakeTimeoutMs) > 0 ? Number(cfg.handshakeTimeoutMs) : 20_000
 
-  const api = createSlackApi({ cfg, log, sessionCwd: host.sessionCwd, signal: shutdownAbort.signal })
+  const api = createSlackApi({
+    cfg, log, sessionCwd: host.sessionCwd, signal: shutdownAbort.signal,
+    transcribe: createAttachmentTranscriber({ cfg, credential, log }),
+  })
 
   /**
    * Resolve the credentials. Explicit, never lazy: a scenario or self-test run has
