@@ -7,6 +7,18 @@ the caveat about version numbers is at the bottom.
 
 ### Added
 
+- **Model fallback chain, 1-hop memory graph, chat `/recall` & `/memory log`, and doctor diagnostics (v0.16)**:
+  - Added opt-in model fallback chain with per-route cooldown tracking (`core/fallback.ts`, `fallbackModels`,
+    `fallbackCooldownMs`): transparently retries transient 429/quota/5xx/network failures on the next configured route
+    when zero partial text was delivered, respects tenant-pinned models, and surfaces active cooldowns in `/status`.
+  - Upgraded `searchNotes()` in `core/memory.ts` with 1-hop link following (`see memory/<file>.md`, `[[note]]`),
+    exact entity boosting (including pure-entity queries like `#777`), gentle date recency weighting, and channel
+    isolation on daily notes.
+  - Added channel-scoped `memoryTimeline()` (`core/memory.ts`), chat `/recall <query>` and `/memory log`
+    (`core/commands.ts`, `index.ts`), and TUI `/memory log` (`tui/protocol.ts`, `tui/cli.ts`, `transports/local.ts`).
+  - Upgraded `dsh gateway doctor` (`service/ops.ts`) to report incremental recall parse-cache entries, warn on
+    unconsolidated daily notes older than 7 days, and check `heartbeatIntervalMs`/`homeChannel` and
+    `webhookPort`/`DEEPBOT_WEBHOOK_SECRET` profile consistency.
 - **Next-generation agentic memory architecture (v0.15)**:
   - Added daily episodic notes (`memory/YYYY-MM-DD.md` via `appendDailyNote` / `readRecentDailyNotes` in `core/memory.ts`)
     with dynamic today + yesterday prompt injection (`dailyNotes`, `maxDailyNoteChars`) that never invalidates the

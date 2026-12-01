@@ -47,7 +47,7 @@ const en = {
     tenant: { usage: '[name]', hint: "a new conversation in that tenant's workspace (no name: the configured default, else home)" },
     interview: { usage: '<topic>', hint: 'deep interview: one question at a time until it is clear, then a spec' },
     prompts: { hint: 'pick or list custom workspace prompts (prompts/*.md, run as /p:<name>)' },
-    memory: { usage: '[compact|dream|edit]', hint: 'inspect memory budgets/hygiene, /memory compact, /memory dream, or /memory edit [file]' },
+    memory: { usage: '[compact|dream|log|edit]', hint: 'inspect memory budgets, /memory compact, /memory dream, /memory log, or /memory edit [file]' },
     remember: { usage: '<fact>', hint: 'pin a dated fact directly into MEMORY.md' },
     recall: { usage: '<query>', hint: 'search both notes and past sessions in this workspace' },
     forget: { usage: '<phrase>', hint: 'remove matching notes and hide matching passages from recall' },

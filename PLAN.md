@@ -48,6 +48,7 @@ is built before the thing it stands on. The detailed history of each milestone i
 | Gate Stability & Load Perf v0.13 | tenant-confined subagent read scope & fail-closed tool policy, `<tenantCwd>/.env` write guard, IPv6-mapped metadata SSRF block, proxy port validation, linear-time `injection.ts`, `guardFetchedText` on recall, `resolvesInside` in `core/memory.ts`; `handleAction` channel/allowlist checks, bounded per-conversation & global queue backpressure + stale TTL (`maxQueuePerConversation`, `maxTotalQueued`, `maxQueueWaitMs`), O(1) `sessionToKey` reverse index; bounded 429 retry across Slack/Discord/Telegram, typing refcounting, Discord 20s handshake timeout, streaming byte-capped attachment downloads; zero-`fsync` `health.json`/`alreadySeen`, tail-bounded watch alerts, memoized recall candidates, bounded Maps/Sets, and clean unload disposal |
 | OpenClaw-style Gateway UX v0.14 | opt-in inbound message debouncing & coalescing (`core/debounce.ts`, `inboundDebounceMs`); direct chat slash commands (`core/commands.ts`: `/new`, `/model`, `/think`, `/status`, `/memory`, `/compact`, `/watches`, `/help`); proactive `HEARTBEAT.md` loop (`core/heartbeat.ts`, `agent/HEARTBEAT.md`, `heartbeatIntervalMs`, `heartbeatActiveHours`, `homeChannel`); loopback-only authenticated webhook ingress (`core/webhook.ts`, `POST /hooks/<id>`, Bearer/HMAC, rate limiting); opt-in voice-note transcription (`transports/voice.ts`, `transcribeCommand`/`transcribeUrl`); 64-bit snowflake-safe `[quiet]` history-pointer advancement preventing re-mute on later `@mention` |
 | Next-Gen Agentic Memory v0.15 | channel-scoped daily episodic notes (`memory/YYYY-MM-DD.md` + dynamic today/yesterday `dailyNotes` injection through `guardFetchedText` + `defuse`); non-destructive fact supersession & composite-channel provenance (`memory/archive-superseded.md`, preserving topic pointers); sleep-time consolidation (`core/dream.ts`, `/dream`, TUI `/memory dream`, opt-in `dreamIntervalHours`, per-home locking, YAML-tagged `memory/topic-<slug>.md` spill, merged `memory/archive/`); automatic session idle/daily reset (`sessionIdleResetHours`, `sessionDailyResetHour`) & pre-reset silent memory flush (`preResetMemoryFlush`, shared-workspace DM/TUI privacy isolation); exact entity & YAML tag recall boosting (`extractEntities` in `recallContext.ts`, frontmatter-safe `searchNotes`/`memoryIndex`/`forgetMemory`); host-side incremental recall parse cache (`$DSH_HOME/recall/parse-cache.v1.json`, `--full`) |
+| Memory Graph, Fallback & Doctor v0.16 | opt-in model fallback chain with per-route cooldown (`core/fallback.ts`, `fallbackModels`, `fallbackCooldownMs`, tenant-pinned isolation, `/status` cooldown telemetry); 1-hop memory graph link following (`see memory/*.md`, `[[note]]`), entity + recency boosting, and daily-note channel isolation in `searchNotes()`; channel-scoped `memoryTimeline()`, chat `/recall <query>` & `/memory log`, TUI `/memory log`; `dsh gateway doctor` checks for recall parse cache, stale daily notes (>7d), and heartbeat/webhook config consistency |
 
 ## Open
 
@@ -122,14 +123,8 @@ is built before the thing it stands on. The detailed history of each milestone i
   - Under `replyMode: all`, each top-level message starts its own thread: a mute said there covers only that
     message's thread, and the next top-level message is heard (the documented scope). A possible feature: a
     channel-level mute for top-level messages under `all`.
-  - A mention waiting behind a `[quiet]` answer when the process crashes ends ❌ with no notice: `recoverInflight`'s
-    muted branch drops every notice for a muted conversation. To fix later: compare the record's `since` with
-    `state.muted[key]` and post the restart-lost notice only for a message that named the bot after the mute, with a
-    test of its own — a blind fix would also announce a turn the quiet word itself stopped.
   - A byMode message (`replyMode: all`) that arrives while muted gets no mark; one already waiting when the mute came
     ends with the stopped mark. Intended, and only cosmetic.
-  - The model's reaction and the marks compare emoji differently: `reactionIn` ignores VS16 and skin tones,
-    `transports/marks.ts` only VS16.
 - **Architecture:** `shared/markers.ts` (v0.3), `core/gates.ts` (v0.8), and `core/answer.ts` (v0.9) extracted shared
   markers, pure ingress gates, and turn-delivery planning out of `index.ts`.
 - **The terminal's Markdown, what is still left** (from the QA pass that fixed tabs, fences and escapes):
@@ -379,9 +374,10 @@ Decided against:
 - With several platforms, the "already reported" stop removing a working message put up after the
   report (`index.ts`, routed through `via()`): no test reaches that branch — the immediate working
   message is replaced by the report, and the slow-turn one is not put up after it.
-- v0.14 gateway UX (`inboundDebounceMs`, chat slash commands, proactive `HEARTBEAT.md`, loopback webhook ingress,
-  voice-note transcription via CLI/Whisper HTTP) and v0.15 agentic memory (`dailyNotes`, fact supersession, `/dream`
-  & `dreamIntervalHours`, `sessionIdleResetHours` / `sessionDailyResetHour` + `preResetMemoryFlush`, entity/tag recall
-  boosting, incremental `parse-cache.v1.json`): verified by unit & fake-transport integration suites on macOS, Ubuntu,
-  and Windows CI (`test/v14-openclaw-ux.test.ts`, `test/v15-agentic-memory.test.ts`), not yet exercised end to end
-  against a live LLM endpoint or multi-hour wall-clock timers.
+- v0.14–v0.16 gateway UX (`inboundDebounceMs`, chat slash commands including `/recall` & `/memory log`, proactive
+  `HEARTBEAT.md`, loopback webhook ingress, voice-note transcription, `fallbackModels` failover chain) and agentic
+  memory (`dailyNotes`, fact supersession, `/dream` & `dreamIntervalHours`, `sessionIdleResetHours` /
+  `sessionDailyResetHour` + `preResetMemoryFlush`, 1-hop memory graph & entity/tag recall boosting, incremental
+  `parse-cache.v1.json`): verified by unit & fake-transport integration suites on macOS, Ubuntu, and Windows CI
+  (`test/v14-openclaw-ux.test.ts`, `test/v15-agentic-memory.test.ts`, `test/v16-memory-graph-fallback.test.ts`), not
+  yet exercised end to end against a live LLM endpoint or multi-hour wall-clock timers.

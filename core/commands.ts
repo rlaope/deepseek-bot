@@ -11,7 +11,8 @@ export type ChatCommand =
   | { kind: 'model'; arg: string }
   | { kind: 'think'; arg: string }
   | { kind: 'status' }
-  | { kind: 'memory' }
+  | { kind: 'memory'; sub?: 'log' }
+  | { kind: 'recall'; arg: string }
   | { kind: 'watches' }
   | { kind: 'compact' }
   | { kind: 'dream' }
@@ -47,8 +48,14 @@ export function parseChatCommand(text: string, botName?: string | null): ChatCom
       return { kind: 'think', arg: arg.toLowerCase() }
     case 'status':
       return arg === '' ? { kind: 'status' } : null
-    case 'memory':
-      return arg === '' ? { kind: 'memory' } : null
+    case 'memory': {
+      const sub = arg.toLowerCase()
+      if (sub === '') return { kind: 'memory' }
+      if (sub === 'log' || sub === 'history') return { kind: 'memory', sub: 'log' }
+      return null
+    }
+    case 'recall':
+      return { kind: 'recall', arg }
     case 'watches':
       return arg === '' ? { kind: 'watches' } : null
     case 'compact':
@@ -73,7 +80,8 @@ export function formatChatHelp(): string {
     '- `/model [provider/model | default]` — inspect or switch the model for this conversation',
     '- `/think [off | minimal | low | medium | high | xhigh | default]` — set reasoning effort',
     '- `/status` — show gateway health, active turns, and current route',
-    '- `/memory` — inspect `SOUL.md` / `USER.md` / `MEMORY.md` budgets and recall index stats',
+    '- `/memory [log]` — inspect memory budgets/stats, or view recent daily notes & superseded facts',
+    '- `/recall <query>` — search pinned notes, linked topic files, and this channel\'s past sessions',
     '- `/compact` — deduplicate repeated facts in `MEMORY.md`',
     '- `/dream` — consolidate daily notes & episodic recall into `MEMORY.md`',
     '- `/watches` — list active watches and alert counts',

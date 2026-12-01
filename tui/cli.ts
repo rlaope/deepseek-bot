@@ -461,6 +461,8 @@ export function createCommands(app: App, link: ConversationLink, options: { now?
             send({ type: 'memory', action: 'compact' })
           } else if (parts[0] === 'dream') {
             send({ type: 'memory', action: 'dream' })
+          } else if (parts[0] === 'log' || parts[0] === 'history') {
+            send({ type: 'memory', action: 'log' })
           } else if (parts[0] === 'edit') {
             const targetMap: Record<string, [string, string]> = {
               memory: ['MEMORY.md', '# Memory'],

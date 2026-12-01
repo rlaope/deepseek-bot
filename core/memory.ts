@@ -8,7 +8,7 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { resolvesInside, writeInside } from '../safeWrite.js'
-import { recallTombstonePath, stem, words } from '../recallContext.js'
+import { extractEntities, recallTombstonePath, stem, words } from '../recallContext.js'
 
 /** Extract trailing `(ch:<id>)` channel provenance from a memory bullet, or null if untagged. */
 export function channelTagOf(line: string): string | null {
@@ -416,35 +416,79 @@ export interface NoteHit {
   file: string
   line: string
   score: number
+  /** True when surfaced by following a 1-hop `see memory/<file>.md` or `[[note]]` link. */
+  linked?: boolean
+}
+
+const DAILY_NAME_RE = /^20\d{2}-\d{2}-\d{2}\.md$/
+
+/** Extract safe `memory/<name>.md` link targets from a note line (`see memory/foo.md` or `[[foo]]`). */
+function extractLinkedNotes(line: string): string[] {
+  const out = new Set<string>()
+  for (const m of line.matchAll(/\bmemory\/([A-Za-z0-9가-힣\u3400-\u9fff._-]+\.md)\b/gi)) {
+    const name = m[1]
+    if (name.toLowerCase() !== 'archive-superseded.md' && !name.includes('..')) out.add(`memory/${name}`)
+  }
+  for (const m of line.matchAll(/\[\[([A-Za-z0-9가-힣\u3400-\u9fff._-]{2,64})\]\]/g)) {
+    const raw = /\.md$/i.test(m[1]) ? m[1] : `${m[1]}.md`
+    if (raw.toLowerCase() !== 'archive-superseded.md' && !raw.includes('..')) out.add(`memory/${raw}`)
+  }
+  return [...out]
+}
+
+function recencyBonusForLine(line: string, nowMs: number): number {
+  const m = /\b(20\d{2}-\d{2}-\d{2})\b/.exec(line)
+  if (m === null) return 0
+  const ts = Date.parse(`${m[1]}T00:00:00Z`)
+  if (!Number.isFinite(ts)) return 0
+  const ageDays = Math.max(0, (nowMs - ts) / 86400_000)
+  return 0.35 * Math.exp(-ageDays / 90)
 }
 
 /**
  * Search mutable semantic memory files (`USER.md`, `MEMORY.md`, `memory/*.md`) for matching fact
- * lines so `/recall <query>` surfaces both pinned notes and episodic past sessions together.
+ * lines so `/recall <query>` surfaces pinned notes, 1-hop linked topic notes, and episodic past
+ * sessions together. Applies YAML frontmatter tag boost, exact entity boost, gentle recency weighting,
+ * and channel-provenance filtering across all files.
  */
 export function searchNotes(
   home: string,
   query: string,
-  opts: { limit?: number; userFile?: string; factsFile?: string } = {},
+  opts: { limit?: number; userFile?: string; factsFile?: string; channel?: string | null; now?: number } = {},
 ): NoteHit[] {
   const terms = [...new Set(words(query).map(stem))]
-  if (terms.length === 0) return []
+  const queryEntities = extractEntities(query)
+  if (terms.length === 0 && queryEntities.length === 0) return []
+  const nowMs = opts.now ?? Date.now()
+  const filterChannel = typeof opts.channel === 'string' && opts.channel !== '' ? opts.channel : null
   const targets: string[] = [opts.userFile ?? 'USER.md', opts.factsFile ?? 'MEMORY.md']
   const notesDir = join(home, 'memory')
-  if (existsSync(notesDir)) {
+  if (existsSync(notesDir) && lstatSync(notesDir, { throwIfNoEntry: false })?.isDirectory() === true && resolvesInside(home, notesDir)) {
     try {
       for (const entry of readdirSync(notesDir).sort()) {
-        if (entry.endsWith('.md') && entry !== 'archive-superseded.md') targets.push(join('memory', entry))
+        if (/\.md$/i.test(entry) && entry.toLowerCase() !== 'archive-superseded.md') targets.push(join('memory', entry))
       }
     } catch { /* ignore */ }
   }
   const hits: NoteHit[] = []
+  const seenKeys = new Set<string>()
+  const linkedFollow = new Map<string, number>()
   const needle = query.trim().toLowerCase()
+  const MAX_NOTE_BYTES = 256 * 1024
+
+  // Enforce explicit `(ch:X)` provenance tags across every searched file (untagged lines stay shared).
+  const lineAllowed = (line: string): boolean => {
+    if (filterChannel === null) return true
+    const ch = channelTagOf(line)
+    return ch === null || ch === filterChannel
+  }
+
   for (const rel of targets) {
     const full = join(home, rel)
     if (!existsSync(full)) continue
     try {
-      if (!lstatSync(full).isFile() || !resolvesInside(home, full)) continue
+      const st = lstatSync(full)
+      if (!st.isFile() || st.size > MAX_NOTE_BYTES || !resolvesInside(home, full)) continue
       const text = readFileSync(full, 'utf8')
       // Optional YAML frontmatter tags boost matching topic notes (`tags: [deploy, infra]`).
       let tagBonus = 0
@@ -461,15 +505,153 @@ export function searchNotes(
       for (const raw of bodyText.split('\n')) {
         const s = raw.trim()
         if (s === '' || s.startsWith('#') || s.startsWith('<!--') || s === '---') continue
+        if (!lineAllowed(s)) continue
         const low = s.toLowerCase()
         const matched = terms.filter((w) => low.includes(w)).length
-        if (matched === 0) continue
+        const lineEntities = queryEntities.length > 0 ? new Set(extractEntities(s)) : null
+        const entityHits = lineEntities === null ? 0 : queryEntities.filter((e) => lineEntities.has(e)).length
+        if (matched === 0 && entityHits === 0) continue
         const phraseBonus = needle.length >= 3 && low.includes(needle) ? 0.5 : 0
-        hits.push({ file: rel, line: s.replace(/^-\s*/, '').slice(0, 220), score: matched + phraseBonus + tagBonus })
+        const recency = recencyBonusForLine(s, nowMs)
+        const score = matched + entityHits * 1.2 + phraseBonus + tagBonus + recency
+        const display = s.replace(/^[-*]\s*/, '').slice(0, 220)
+        const normRel = rel.replace(/\\/g, '/')
+        const dedupeKey = `${normRel}::${display.toLowerCase()}`
+        if (!seenKeys.has(dedupeKey)) {
+          seenKeys.add(dedupeKey)
+          hits.push({ file: rel, line: display, score })
+        }
+        // Record 1-hop linked notes referenced by matched pointer/fact lines (ranked & capped below).
+        for (const targetRel of extractLinkedNotes(s)) {
+          if (targetRel.toLowerCase() !== normRel.toLowerCase()) {
+            const prev = linkedFollow.get(targetRel) ?? 0
+            if (score > prev) linkedFollow.set(targetRel, score)
+          }
+        }
       }
     } catch { /* skip unreadable note */ }
   }
+
+  // Follow up to 4 highest-scoring valid 1-hop linked topic notes.
+  const rankedLinks = [...linkedFollow.entries()].sort((a, b) => b[1] - a[1])
+  let followedCount = 0
+  for (const [linkRel, parentScore] of rankedLinks) {
+    if (followedCount >= 4) break
+    const full = join(home, ...linkRel.split('/'))
+    if (!existsSync(full)) continue
+    try {
+      const st = lstatSync(full)
+      if (!st.isFile() || st.size > MAX_NOTE_BYTES || !resolvesInside(home, full)) continue
+      followedCount++
+      const text = readFileSync(full, 'utf8')
+      const bodyText = text.replace(/^---\r?\n[\s\S]{0,600}?\r?\n---(?:\r?\n|$)/, '')
+      let addedFromLink = 0
+      for (const raw of bodyText.split('\n')) {
+        if (addedFromLink >= 3) break
+        const s = raw.trim()
+        if (!/^[-*]\s+/.test(s)) continue
+        if (!lineAllowed(s)) continue
+        const display = s.replace(/^[-*]\s*/, '').slice(0, 220)
+        const dedupeKey = `${linkRel}::${display.toLowerCase()}`
+        if (seenKeys.has(dedupeKey)) continue
+        seenKeys.add(dedupeKey)
+        const low = s.toLowerCase()
+        const matched = terms.filter((w) => low.includes(w)).length
+        const score = Math.max(0.6, Math.min(parentScore, 1.5) * 0.6 + matched * 0.5 + recencyBonusForLine(s, nowMs))
+        hits.push({ file: linkRel, line: display, score, linked: true })
+        addedFromLink++
+      }
+    } catch { /* skip unreadable linked note */ }
+  }
+
   return hits.sort((a, b) => b.score - a.score).slice(0, Math.max(1, opts.limit ?? 5))
+}
+
+export interface MemoryTimeline {
+  daily: Array<{ date: string; lines: string[] }>
+  superseded: string[]
+  text: string
+}
+
+/**
+ * Build a read-only audit timeline of recent daily episodic notes (`memory/YYYY-MM-DD.md`)
+ * and recent superseded facts (`memory/archive-superseded.md`), respecting channel isolation
+ * and symlink boundaries.
+ */
+export function memoryTimeline(
+  home: string,
+  opts: { days?: number; maxDailyLines?: number; maxSuperseded?: number; channel?: string | null } = {},
+): MemoryTimeline {
+  const maxDays = Math.max(1, Math.min(30, opts.days ?? 7))
+  const maxDailyLines = Math.max(1, Math.min(50, opts.maxDailyLines ?? 15))
+  const maxSuperseded = Math.max(1, Math.min(30, opts.maxSuperseded ?? 10))
+  const filterChannel = typeof opts.channel === 'string' && opts.channel !== '' ? opts.channel : null
+  const memDir = join(home, 'memory')
+  const daily: Array<{ date: string; lines: string[] }> = []
+  const superseded: string[] = []
+
+  if (existsSync(memDir) && lstatSync(memDir, { throwIfNoEntry: false })?.isDirectory() === true && resolvesInside(home, memDir)) {
+    let entries: string[] = []
+    try { entries = readdirSync(memDir).sort().reverse() } catch { entries = [] }
+    let remainingDaily = maxDailyLines
+    for (const entry of entries) {
+      if (daily.length >= maxDays || remainingDaily <= 0) break
+      if (!DAILY_NAME_RE.test(entry)) continue
+      const full = join(memDir, entry)
+      try {
+        const st = lstatSync(full)
+        if (!st.isFile() || st.size > 64 * 1024 || !resolvesInside(home, full)) continue
+        const lines: string[] = []
+        for (const raw of readFileSync(full, 'utf8').split('\n')) {
+          if (remainingDaily <= 0) break
+          const s = raw.trim()
+          if (!/^[-*]\s+/.test(s)) continue
+          const ch = channelTagOf(s)
+          if (filterChannel !== null && ch !== null && ch !== filterChannel) continue
+          lines.push(s.replace(/^[-*]\s+/, '').slice(0, 200))
+          remainingDaily--
+        }
+        if (lines.length > 0) daily.push({ date: entry.slice(0, 10), lines })
+      } catch { /* skip unreadable */ }
+    }
+
+    const supPath = join(memDir, 'archive-superseded.md')
+    if (existsSync(supPath)) {
+      try {
+        const st = lstatSync(supPath)
+        if (st.isFile() && st.size <= 128 * 1024 && resolvesInside(home, supPath)) {
+          const allSup = readFileSync(supPath, 'utf8')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => /^[-*]\s+/.test(l))
+            .filter((l) => {
+              if (filterChannel === null) return true
+              const ch = channelTagOf(l)
+              return ch === null || ch === filterChannel
+            })
+          for (const item of allSup.slice(-maxSuperseded).reverse()) {
+            superseded.push(item.replace(/^[-*]\s+/, '').slice(0, 200))
+          }
+        }
+      } catch { /* skip unreadable */ }
+    }
+  }
+
+  const out: string[] = []
+  if (daily.length > 0) {
+    out.push('[recent daily notes]')
+    for (const d of daily) {
+      out.push(`  ${d.date}:`)
+      for (const l of d.lines) out.push(`    - ${l}`)
+    }
+  }
+  if (superseded.length > 0) {
+    if (out.length > 0) out.push('')
+    out.push('[superseded facts (newest first)]')
+    for (const s of superseded) out.push(`  - ${s}`)
+  }
+  const text = out.length > 0 ? out.join('\n') : 'no daily notes or superseded facts recorded yet'
+  return { daily, superseded, text }
 }
 
 export interface ForgetResult {

@@ -62,9 +62,10 @@ import { classifyAnswer, humanizeToolName, MARKS_MODES, NOT_ADDRESSED, OWN_MARKE
 import { atomicWriteFileSync, createStateStore } from './core/state.js'
 import {
   appendDailyNote, compactMemory, extractFlushFacts, forgetMemory, inspectMemory,
-  pruneExpiredNotes, readRecentDailyNotes, rememberMemory, searchNotes, shouldResetSession,
+  memoryTimeline, pruneExpiredNotes, readRecentDailyNotes, rememberMemory, searchNotes, shouldResetSession,
 } from './core/memory.js'
 import { consolidateMemory, type DreamReport } from './core/dream.js'
+import { createFallbackTracker, isFallbackableFailure, parseFallbackModels, routeKeyOf } from './core/fallback.js'
 import { PAIRING_TTL_MS, pairingFile, rejectPairing, requestPairing } from './core/pairing.js'
 import { createInboundDebouncer } from './core/debounce.js'
 import { formatChatHelp, isValidThinkLevel, parseChatCommand } from './core/commands.js'
@@ -224,6 +225,10 @@ const DEFAULTS = {
   preResetMemoryFlush: true,
   /** Opt-in sleep-time memory consolidation interval in hours (0 = disabled; manual `/dream` always works). */
   dreamIntervalHours: 0,
+  /** Optional ordered fallback model routes (`[{ provider, model, effort? }]`) tried on transient 429/5xx/quota errors. */
+  fallbackModels: [],
+  /** Cooldown window in ms before retrying a failed primary route when fallbackModels is configured. */
+  fallbackCooldownMs: 60_000,
   // A progress edit is a message edit against a rate-limited API, so the message
   // says roughly what is happening, not every step of it.
   progressUpdateMs: 2500,
@@ -528,6 +533,11 @@ export function apply(ctx, config) {
   if (typeof cfg.dreamIntervalHours !== 'number' || !Number.isFinite(cfg.dreamIntervalHours) || cfg.dreamIntervalHours < 0 || cfg.dreamIntervalHours > 168) {
     problems.push(`dreamIntervalHours: must be a number from 0 to 168 (got: ${String(cfg.dreamIntervalHours)})`)
   }
+  const parsedFallbacks = parseFallbackModels(cfg.fallbackModels)
+  if ('error' in parsedFallbacks) problems.push(parsedFallbacks.error)
+  if (!Number.isInteger(cfg.fallbackCooldownMs) || cfg.fallbackCooldownMs < 0 || cfg.fallbackCooldownMs > 3600_000) {
+    problems.push(`fallbackCooldownMs: must be a whole number from 0 to 3600000 ms (got: ${String(cfg.fallbackCooldownMs)})`)
+  }
   for (const setting of ['backgroundKeepMs', 'maxKeptAgents']) {
     if (!Number.isInteger(cfg[setting]) || cfg[setting] < 0) problems.push(`${setting}: must be a whole number, 0 or more (got: ${String(cfg[setting])})`)
   }
@@ -544,6 +554,8 @@ export function apply(ctx, config) {
     if (allowlistHost(entry) === null) problems.push(`fetchAllowedHosts: ${JSON.stringify(entry)} is not a host name (no scheme, port, path, user, wildcard or leading dot)`)
   }
   if (problems.length > 0) throw new Error(`deepbot config error:\n  - ${problems.join('\n  - ')}`)
+  const fallbackModels = parsedFallbacks.ok ? parsedFallbacks.models : []
+  const fallbackTracker = createFallbackTracker({ cooldownMs: Number(cfg.fallbackCooldownMs) })
   const allowedHosts = allowlistEntries.map(allowlistHost).filter((h: string | null): h is string => h !== null)
 
   const language = languageOf(cfg.language)
@@ -2361,8 +2373,9 @@ export function apply(ctx, config) {
    * one's. The per-conversation queue made both reachable; found by its review.
    */
   async function runTurn(prompt: string, existingSessionId: string | undefined, origin: Origin | null = null, historyText = '', attachmentText = '', sessionKey: string | null = null, images: unknown[] = [], onGone?: () => Promise<string>): Promise<TurnOutcome> {
-    const sessionId = existingSessionId ?? `${sessionPrefixFor(origin)}-${randomUUID()}`   // stands in for brandString(...)
-    const turnKey = sessionKey ?? sessionId ?? ''
+    const initialSessionId = existingSessionId ?? `${sessionPrefixFor(origin)}-${randomUUID()}`   // stands in for brandString(...)
+    const turnKey = sessionKey ?? initialSessionId ?? ''
+    const deadline = Date.now() + cfg.runTimeoutMs
     const turnState: TurnState = {
       cause: null,
       prepared: false,
@@ -2371,27 +2384,132 @@ export function apply(ctx, config) {
     runningTurns.set(turnKey, turnState)
     writeHealth()
     try {
-      let outcome: TurnOutcome
-      try {
-        outcome = await runRegisteredTurn({ sessionId, turnKey, turnState }, prompt, existingSessionId, origin, historyText, attachmentText, sessionKey, images)
-      } catch (e) {
-        // The session's log is gone (removed by hand, or by a cleanup of the harness's sessions): resuming it failed
-        // every later turn. The caller forgets it and gives the thread whole; the turn then runs in a new session,
-        // still this turn — a stop said meanwhile is this turn's.
-        if (onGone === undefined || existingSessionId === undefined || (e as { sessionGone?: string })?.sessionGone !== existingSessionId) throw e
-        const history = await onGone()
-        if (turnState.cause !== null) {
-          const cancelled: TurnOutcome = { text: '', reason: { kind: 'cancelled', cause: turnState.cause }, toolsUsed: [], sessionId: '' }
+      const canFallback = fallbackModels.length > 0 && tenantPolicy(tenantOf(sessionKey)).model === undefined
+      let candidates: Array<{ provider: string; model: string; reasoningEffort?: string } | undefined> = [undefined]
+      if (canFallback) {
+        const primary = await turnModel(sessionKey)
+        const keyless = await keylessProviders()
+        const fallbacks: Array<{ provider: string; model: string; reasoningEffort?: string }> = []
+        for (const m of fallbackModels) {
+          if (keyless.has(m.provider)) continue
+          let reasoningEffort = m.effort
+          if (reasoningEffort !== undefined) {
+            const supported = await effortsOf(m.provider, m.model)
+            if (supported.length > 0 && !supported.includes(reasoningEffort)) reasoningEffort = undefined
+          }
+          fallbacks.push({
+            provider: m.provider,
+            model: m.model,
+            ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          })
+        }
+        candidates = fallbackTracker.orderCandidates(primary, fallbacks)
+      }
+
+      let activeExisting = existingSessionId
+      let activeHistory = historyText
+      let wasSessionLost = false
+
+      const executeOnce = async (
+        attemptSessionId: string,
+        attemptState: { sent: boolean },
+        override?: { provider: string; model: string; reasoningEffort?: string },
+      ): Promise<TurnOutcome> => {
+        const prevStanding = sessionKey !== null ? state.standing?.[sessionKey] : undefined
+        const restoreStandingIfUnsent = () => {
+          if (sessionKey === null || attemptState.sent) return
+          if (prevStanding === undefined) delete state.standing?.[sessionKey]
+          else state.standing = { ...(state.standing ?? {}), [sessionKey]: prevStanding }
+        }
+        try {
+          const res = await runRegisteredTurn(
+            { sessionId: attemptSessionId, turnKey, turnState, deadline, attemptState },
+            prompt, activeExisting, origin, activeHistory, attachmentText, sessionKey, images, override,
+          )
+          if (res.reason?.kind !== 'completed') restoreStandingIfUnsent()
+          return res
+        } catch (e) {
+          restoreStandingIfUnsent()
+          // The session's log is gone (removed by hand, or by a cleanup of the harness's sessions): resuming it failed
+          // every later turn. The caller forgets it and gives the thread whole; the turn then runs in a new session,
+          // still this turn — a stop said meanwhile is this turn's.
+          if (onGone === undefined || activeExisting === undefined || (e as { sessionGone?: string })?.sessionGone !== activeExisting) throw e
+          const history = await onGone()
+          activeExisting = undefined
+          activeHistory = history
+          wasSessionLost = true
+          if (turnState.cause !== null) {
+            return { text: '', reason: { kind: 'cancelled', cause: turnState.cause }, toolsUsed: [], sessionId: '' }
+          }
+          const fresh = `${sessionPrefixFor(origin)}-${randomUUID()}`
+          attemptState.sent = false
           return {
-            ...cancelled,
-            ...(turnState.reported === true ? { reported: true } : {}),
-            ...(turnState.silent === true ? { silent: true } : {}),
-            ...(turnState.resetSession === true ? { resetSession: true } : {}),
+            ...(await runRegisteredTurn(
+              { sessionId: fresh, turnKey, turnState, deadline, attemptState },
+              prompt, undefined, origin, activeHistory, attachmentText, sessionKey, images, override,
+            )),
+            sessionLost: true,
           }
         }
-        const fresh = `${sessionPrefixFor(origin)}-${randomUUID()}`
-        outcome = { ...(await runRegisteredTurn({ sessionId: fresh, turnKey, turnState }, prompt, undefined, origin, history, attachmentText, sessionKey, images)), sessionLost: true }
       }
+
+      let outcome: TurnOutcome | undefined
+      let lastThrown: unknown = undefined
+      for (let i = 0; i < candidates.length; i++) {
+        if (i > 0 && (turnState.cause !== null || stopped || Date.now() >= deadline)) break
+        // Reset per-attempt cancellation closure & prepared flag so a retry never retains a disposed agent.
+        turnState.prepared = false
+        turnState.cancel = (reason) => { turnState.cause = reason }
+        const candidate = candidates[i]
+        const nextCandidate = candidates[i + 1]
+        const attemptSessionId = i === 0
+          ? initialSessionId
+          : (activeExisting ?? `${sessionPrefixFor(origin)}-${randomUUID()}`)
+        const attemptState = { sent: false }
+        try {
+          outcome = await executeOnce(attemptSessionId, attemptState, candidate)
+          lastThrown = undefined
+        } catch (e) {
+          const transient = candidate !== undefined && candidates.length > 1 && turnState.cause === null && !stopped && isFallbackableFailure(String((e as Error)?.message ?? e))
+          if (transient) fallbackTracker.markFailed(candidate)
+          if (transient && nextCandidate !== undefined && Date.now() < deadline && !(activeExisting !== undefined && attemptState.sent)) {
+            if (origin !== null && origin.quiet !== true && streamsTo(origin)) {
+              try { via(origin).stream(origin, { kind: 'reset' }) } catch { /* best effort */ }
+            }
+            log(`model fallback: ${routeKeyOf(candidate)} threw transient error — retrying with ${routeKeyOf(nextCandidate)}`)
+            lastThrown = e
+            continue
+          }
+          throw e
+        }
+        if (outcome.reason?.kind === 'completed') {
+          if (candidate !== undefined) fallbackTracker.markSucceeded(candidate)
+          break
+        }
+        const transientFailure = candidate !== undefined
+          && candidates.length > 1
+          && turnState.cause === null
+          && !stopped
+          && isFallbackableFailure(outcome.reason)
+        if (transientFailure) fallbackTracker.markFailed(candidate)
+        if (
+          transientFailure
+          && nextCandidate !== undefined
+          && Date.now() < deadline
+          && outcome.text.trim() === ''
+          && outcome.toolsUsed.length === 0
+          && !(activeExisting !== undefined && attemptState.sent)
+        ) {
+          if (origin !== null && origin.quiet !== true && streamsTo(origin)) {
+            try { via(origin).stream(origin, { kind: 'reset' }) } catch { /* best effort */ }
+          }
+          log(`model fallback: ${routeKeyOf(candidate)} failed transiently — retrying with ${routeKeyOf(nextCandidate)}`)
+          continue
+        }
+        break
+      }
+      if (outcome === undefined) throw lastThrown ?? new Error('deepbot: turn produced no outcome')
+      if (wasSessionLost && outcome.sessionLost !== true) outcome = { ...outcome, sessionLost: true }
       if (turnState.jobsStopped !== undefined) outcome = { ...outcome, jobsStopped: turnState.jobsStopped }
       return {
         ...outcome,
@@ -2407,11 +2525,8 @@ export function apply(ctx, config) {
     }
   }
 
-  async function runRegisteredTurn(turn: { sessionId: string; turnKey: string; turnState: TurnState }, prompt: string, existingSessionId: string | undefined, origin: Origin | null = null, historyText = '', attachmentText = '', sessionKey: string | null = null, images: unknown[] = []): Promise<TurnOutcome> {
-    const { sessionId, turnKey, turnState } = turn
-    // One deadline for the whole turn, a wait for a borrowed agent included: the queue's backstop is set from the same
-    // runTimeoutMs, and a turn past it would answer nobody.
-    const deadline = Date.now() + cfg.runTimeoutMs
+  async function runRegisteredTurn(turn: { sessionId: string; turnKey: string; turnState: TurnState; deadline: number; attemptState: { sent: boolean } }, prompt: string, existingSessionId: string | undefined, origin: Origin | null = null, historyText = '', attachmentText = '', sessionKey: string | null = null, images: unknown[] = [], modelOverride?: { provider: string; model: string; reasoningEffort?: string }): Promise<TurnOutcome> {
+    const { sessionId, turnKey, turnState, deadline, attemptState } = turn
     // Settles when the turn is stopped (a stop, its timeout): a wait on an agent's turn that is not this one's ends there.
     let stop: () => void = () => {}
     const stopped = new Promise<void>((resolve) => { stop = resolve })
@@ -2439,9 +2554,12 @@ export function apply(ctx, config) {
     // The same selection is used for create and resume: the conversation's own (/model), else its
     // tenant's, else the deployment's — with the reasoning effort that goes with it.
     const selection = defaultModel.currentSelection()
-    const agentOptions = await turnModel(sessionKey)
+    const agentOptions = modelOverride ?? await turnModel(sessionKey)
     if (agentOptions.provider !== selection.provider || agentOptions.model !== selection.model) {
-      log(`${state.models?.[sessionKey] !== undefined ? 'conversation' : `tenant ${tenantOf(sessionKey)}`}: model ${agentOptions.provider}/${agentOptions.model} instead of the deployment default ${selection.provider}/${selection.model}`)
+      const label = modelOverride !== undefined
+        ? 'fallback'
+        : (state.models?.[sessionKey] !== undefined ? 'conversation' : `tenant ${tenantOf(sessionKey)}`)
+      log(`${label}: model ${agentOptions.provider}/${agentOptions.model} instead of the deployment default ${selection.provider}/${selection.model}`)
     }
     // The conversation's own directory — the tenant's when isolation is on.
       const tenant = tenantOf(sessionKey)
@@ -2724,6 +2842,7 @@ export function apply(ctx, config) {
       // A borrowed agent follows the conversation's route per request; this turn keeps the route it started on.
       if (handle?.borrowed === true) pinnedRoutes.set(agent, agentOptions)
       sent = true
+      attemptState.sent = true
       agent.followup(userMessage(refs.length === 0
         ? body
         : [{ type: 'text', text: body }, ...refs.map((attachment) => ({ type: 'image', attachment }))]))
@@ -3244,8 +3363,11 @@ export function apply(ctx, config) {
         : 'pinned conversation (will appear first in /sessions after its first turn)'
     },
     conversationHistory: (channel: string, conversation: string) => conversationHistory(channel, conversation),
-    inspectMemory: async (key: string, action?: 'compact' | 'dream') => {
+    inspectMemory: async (key: string, action?: 'compact' | 'dream' | 'log') => {
       const home = await cwdFor(key)
+      if (action === 'log') {
+        return memoryTimeline(home, { channel: LOCAL_CHANNEL }).text
+      }
       const header: string[] = []
       if (action === 'compact') {
         const res = compactMemory(home, {
@@ -3312,7 +3434,7 @@ export function apply(ctx, config) {
     },
     searchRecall: async (key: string, query: string) => {
       const home = await cwdFor(key)
-      const noteHits = searchNotes(home, query, { limit: 4, userFile: cfg.userFile, factsFile: cfg.factsFile })
+      const noteHits = searchNotes(home, query, { limit: 5, userFile: cfg.userFile, factsFile: cfg.factsFile, channel: LOCAL_CHANNEL })
       const rc = createRecallContext({
         indexPath: recallIndexPath(home),
         channel: LOCAL_CHANNEL,
@@ -3326,7 +3448,9 @@ export function apply(ctx, config) {
       const out: string[] = []
       if (noteHits.length > 0) {
         out.push('[notes]')
-        for (let i = 0; i < noteHits.length; i++) out.push(`${i + 1}. [${noteHits[i].file}] ${noteHits[i].line}`)
+        for (let i = 0; i < noteHits.length; i++) {
+          out.push(`${i + 1}. [${noteHits[i].file}${noteHits[i].linked ? ' · linked' : ''}] ${noteHits[i].line}`)
+        }
       }
       if (hits.length > 0) {
         if (out.length > 0) out.push('')
@@ -3911,8 +4035,12 @@ export function apply(ctx, config) {
         if (cmd.kind === 'status') {
           const route = modelFor(key)
           const effort = shownEffort(key)
-          const modelLine = `model: \`${route.provider}/${route.model}\`${effort ? ` · think: \`${effort}\`` : ''} · session: \`${state.sessions[key] ?? 'new'}\``
           const isTenant = tenantOf(key) !== null
+          const cooldowns = !isTenant && fallbackModels.length > 0 ? fallbackTracker.activeCooldowns() : []
+          const fbNote = !isTenant && fallbackModels.length > 0
+            ? ` · fallbacks: ${fallbackModels.length}${cooldowns.length > 0 ? ` (${cooldowns.length} cooling)` : ''}`
+            : ''
+          const modelLine = `model: \`${route.provider}/${route.model}\`${effort ? ` · think: \`${effort}\`` : ''}${fbNote} · session: \`${state.sessions[key] ?? 'new'}\``
           const body = isTenant
             ? `connected: ${health.connected ? 'yes' : 'no'}\n${modelLine}`
             : `${transportHost.gatewayStatus()}\n${modelLine}`
@@ -3921,6 +4049,11 @@ export function apply(ctx, config) {
         }
         if (cmd.kind === 'memory') {
           const home = await cwdFor(key)
+          if (cmd.sub === 'log') {
+            const tl = memoryTimeline(home, { channel })
+            await transport.post({ channel, threadTs }, `**Memory log**\n${tl.text}`)
+            return
+          }
           const report = inspectMemory(home, {
             personaFile: cfg.personaFile, userFile: cfg.userFile, factsFile: cfg.factsFile,
             maxPersonaChars: cfg.maxPersonaChars, maxUserChars: cfg.maxUserChars, maxFactsChars: cfg.maxFactsChars,
@@ -3934,6 +4067,44 @@ export function apply(ctx, config) {
             ...(report.duplicateFacts > 0 ? [`- duplicate facts in \`${cfg.factsFile}\`: ${report.duplicateFacts} (run \`/compact\`)`] : []),
           ]
           await transport.post({ channel, threadTs }, lines.join('\n'))
+          return
+        }
+        if (cmd.kind === 'recall') {
+          const query = cmd.arg.trim()
+          if (query.length < 2) {
+            await transport.post({ channel, threadTs }, 'Usage: `/recall <query>` (at least 2 characters)')
+            return
+          }
+          const home = await cwdFor(key)
+          const noteHits = searchNotes(home, query, { limit: 5, userFile: cfg.userFile, factsFile: cfg.factsFile, channel })
+          const rc = createRecallContext({
+            indexPath: recallIndexPath(home),
+            channel,
+            sessionChannel: (id) => {
+              const mapped = sessionKeyOf(id)
+              return mapped === undefined ? null : mapped.split(':')[0]
+            },
+          })
+          const hits = rc.search(query, 6)
+          if (noteHits.length === 0 && hits.length === 0) {
+            await transport.post({ channel, threadTs }, `No matches for "${query.slice(0, 80)}" in notes or this channel's past sessions.`)
+            return
+          }
+          const out: string[] = []
+          if (noteHits.length > 0) {
+            out.push('**Notes**')
+            for (const h of noteHits) {
+              out.push(`- \`${h.file.replace(/\\/g, '/')}\`${h.linked ? ' _(linked)_' : ''}: ${h.line}`)
+            }
+          }
+          if (hits.length > 0) {
+            if (out.length > 0) out.push('')
+            out.push('**Past sessions**')
+            for (const h of hits) {
+              out.push(`- ${h.ts ? `\`${h.ts}\` ` : ''}${h.role}: ${h.text}`)
+            }
+          }
+          await transport.post({ channel, threadTs }, out.join('\n'))
           return
         }
         if (cmd.kind === 'compact') {
