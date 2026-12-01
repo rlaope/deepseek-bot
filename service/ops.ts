@@ -8,8 +8,9 @@ import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, 
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { compactMemory, inspectMemory } from '../core/memory.js'
 import { recallIndexPath, recallStats } from '../recallContext.js'
+import { resolvesInside } from '../safeWrite.js'
 import { createServiceController } from './os-service.js'
-import { readProfile, routeKeys, storeRefs, whereIs } from './profile-yaml.js'
+import { deepbotRow, readProfile, routeKeys, storeRefs, whereIs } from './profile-yaml.js'
 
 export type CheckLevel = 'ok' | 'warn' | 'fail'
 
@@ -340,15 +341,93 @@ export function runDoctor(
       checks.push({ name: 'memory', level: 'ok', summary: `${insp.totalChars} chars across ${insp.core.filter((f) => f.exists).length} core + ${insp.notes.length} topic note(s)` })
     }
 
-    // 9. Recall index
+    // 9. Recall index & incremental parse cache
     const rStats = recallStats(recallIndexPath(workspaceDir, dshHome))
+    let cacheEntries = 0
+    const parseCacheFile = join(dshHome, 'recall', 'parse-cache.v1.json')
+    if (existsSync(parseCacheFile)) {
+      try {
+        const st = lstatSync(parseCacheFile)
+        if (st.isFile() && st.size <= 16 * 1024 * 1024 && resolvesInside(dshHome, parseCacheFile)) {
+          const parsed = JSON.parse(readFileSync(parseCacheFile, 'utf8'))
+          if (parsed?.entries && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries)) {
+            cacheEntries = Object.keys(parsed.entries).length
+          }
+        }
+      } catch { /* ignore corrupt cache */ }
+    }
     checks.push({
       name: 'recall',
       level: 'ok',
-      summary: `${rStats.rows} passage(s)${rStats.tombstones > 0 ? ` · ${rStats.tombstones} tombstone(s)` : ''}`,
+      summary: `${rStats.rows} passage(s)${rStats.tombstones > 0 ? ` · ${rStats.tombstones} tombstone(s)` : ''}${cacheEntries > 0 ? ` · parse cache: ${cacheEntries} session(s)` : ''}`,
     })
+
+    // 9b. Unconsolidated daily notes (> 7 local days old)
+    const memDir = join(workspaceDir, 'memory')
+    if (existsSync(memDir)) {
+      try {
+        const stDir = lstatSync(memDir)
+        if (stDir.isDirectory() && resolvesInside(workspaceDir, memDir)) {
+          const nowDate = new Date(typeof io.now === 'function' ? io.now() : Date.now())
+          const cutoffMs = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 7).getTime()
+          let staleDaily = 0
+          for (const entry of readdirSync(memDir)) {
+            const m = /^(20\d{2})-(\d{2})-(\d{2})\.md$/.exec(entry)
+            if (m === null) continue
+            const full = join(memDir, entry)
+            try {
+              const st = lstatSync(full)
+              if (!st.isFile() || !resolvesInside(workspaceDir, full)) continue
+            } catch { continue }
+            const ms = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime()
+            if (Number.isFinite(ms) && ms < cutoffMs) staleDaily++
+          }
+          if (staleDaily > 0) {
+            checks.push({
+              name: 'daily-notes',
+              level: 'warn',
+              summary: `${staleDaily} daily note(s) older than 7 days — run /dream or /memory dream to consolidate`,
+            })
+          }
+        }
+      } catch { /* ignore */ }
+    }
   } else {
     checks.push({ name: 'memory', level: 'warn', summary: `agent workspace not found (${workspaceDir})` })
+  }
+
+  // 9c. Optional v0.14/v0.15 gateway UX config checks scoped strictly to the `- id: deepbot` row
+  if (profileText !== '') {
+    const profileLines = profileText.split(/\r?\n/)
+    const row = deepbotRow(profileLines)
+    if (!('error' in row)) {
+      const rowText = profileLines.slice(row.start, row.end + 1).join('\n')
+      const readRowScalar = (key: string): string | null => {
+        const m = new RegExp(`^\\s*${key}\\s*:\\s*([^#\\r\\n]+)`, 'm').exec(rowText)
+        if (m === null) return null
+        const val = m[1].trim().replace(/^['"]|['"]$/g, '').trim()
+        return val === '' || /^(?:null|~|false|undefined)$/i.test(val) ? null : val
+      }
+      const hbInterval = Number(readRowScalar('heartbeatIntervalMs') ?? 0)
+      const hasHomeChannel = readRowScalar('homeChannel') !== null
+      const whPort = Number(readRowScalar('webhookPort') ?? 0)
+      const whRef = readRowScalar('webhookSecretRef') ?? 'DEEPBOT_WEBHOOK_SECRET'
+      const uxWarns: string[] = []
+      const uxOk: string[] = []
+      if (Number.isFinite(hbInterval) && hbInterval > 0) {
+        if (!hasHomeChannel) uxWarns.push('heartbeatIntervalMs is set without homeChannel')
+        else uxOk.push(`heartbeat (${hbInterval}ms)`)
+      }
+      if (Number.isFinite(whPort) && whPort > 0) {
+        if (whereIs(whRef, heldStore, envText) === null) uxWarns.push(`webhookPort=${whPort} missing ${whRef} in store/.env`)
+        else uxOk.push(`webhook (127.0.0.1:${whPort})`)
+      }
+      if (uxWarns.length > 0) {
+        checks.push({ name: 'gateway-ux', level: 'warn', summary: uxWarns.join(' · ') })
+      } else if (uxOk.length > 0) {
+        checks.push({ name: 'gateway-ux', level: 'ok', summary: uxOk.join(' · ') })
+      }
+    }
   }
 
   // 10. Log directory disk usage across real deployment log folders (`slack-state/*.log`, `service/logs/*.log`, optional `logs/*.log`)

@@ -465,7 +465,12 @@ Every option below lives under the `deepbot` row in `cordis.patch.yml` and is sa
 
 - **Chat slash commands** (always enabled on Slack, Discord, and Telegram; no model turn spent):
   `/new`, `/model [provider/model|default]`, `/think [off|minimal|low|medium|high|xhigh|default]`,
-  `/status`, `/memory`, `/compact`, `/dream`, `/watches`, `/help`.
+  `/status`, `/memory [log]`, `/recall <query>`, `/compact`, `/dream`, `/watches`, `/help`.
+- **Model fallback chain (`fallbackModels`, `fallbackCooldownMs`, default `[]` / `60000`)**:
+  an ordered list of `{ provider, model, effort? }` routes tried automatically when the primary route fails with a
+  transient 429/quota/5xx/network error before any partial output is delivered. Failed routes cool down for
+  `fallbackCooldownMs` so subsequent turns route directly to healthy fallbacks; tenant-pinned models never fall back
+  to global routes.
 - **Inbound debouncing (`inboundDebounceMs`, default `0`)**: coalesce rapid consecutive text messages from the same
   sender into one turn (e.g. `1500` ms). Commands, approvals, attachments, and sender changes flush immediately.
 - **Proactive heartbeat (`heartbeatIntervalMs`, `heartbeatActiveHours`, `heartbeatFile`, `homeChannel`)**:
