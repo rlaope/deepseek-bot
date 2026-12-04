@@ -152,6 +152,7 @@ Define success criteria. Loop until verified.
 | `transports/` | Slack, Telegram, Discord, the terminal's local socket (`local.ts`), several at once (`composite.ts`) and attachments — the platform seam (`types/transport.ts`) |
 | `tui/` | `dsh`, the terminal client: `render/` (cells, diff, input, Markdown), the app, the panel, questions, `protocol.ts` (the socket's frames), `bridge.ts` (what the gateway reads for it) |
 | `progress.ts` | the working message, where a platform has no status of its own |
+| `desktop/` | a desktop chat window with a 2D layered companion: a package of its own (Electron, WebGL2), a screen on the same local socket as `dsh`; see `desktop/README.md` |
 | `recallContext.ts` | ranking and injecting passages from the recall index; `recallIndexPath` |
 | `recall/` | the indexer that builds the recall index from session logs, and its launchd job |
 | `notes.ts`, `usage.ts`, `injection.ts` | note hygiene, token totals, flagging instruction-like text |

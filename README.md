@@ -34,6 +34,8 @@ dsh
 
 [Messengers, the model provider and other options →](docs/setup.md)
 
+A desktop window with a companion, once the above is installed: `cd ~/.deepbot/desktop && pnpm install && pnpm start` ([more](desktop/README.md))
+
 <br>
 
 ## What you get

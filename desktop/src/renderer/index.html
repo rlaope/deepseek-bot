@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>deepseek-bot</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <main id="chat">
+      <header id="bar">
+        <span class="mark" aria-hidden="true">
+          <svg viewBox="2 3 28 28"><path class="solid" d="M3.4 19.6C3.4 14.4 7.8 10.8 13.4 10.8c5.1 0 8.1 2.6 10.3 5.6.9-1.3 1.4-2.9 1.5-4.6h1.6c-.1 3.4-.8 6.2-2.2 8.6-2 3.4-5.8 5.6-11 5.6-6.7 0-10.2-2.6-10.2-6.4Z"/><ellipse class="solid" cx="23.7" cy="10.3" rx="2.9" ry="1.35" transform="rotate(28 23.7 10.3)"/><ellipse class="solid" cx="28.3" cy="10.3" rx="2.9" ry="1.35" transform="rotate(-28 28.3 10.3)"/><path class="belly" d="M5.4 21.6c2.8 1.7 7 2.2 11 1.2"/><circle class="eye" cx="9.4" cy="17.2" r="1.2"/><circle class="cheek" cx="7.6" cy="19.4" r="1"/><path class="spout" d="M12.4 8.6c-.2-1.7-1.3-2.8-2.9-3.2M12.4 8.6c.3-1.7 1.4-2.7 3-2.9"/></svg>
+        </span>
+        <span class="ident">
+          <span id="name">deepseek-bot</span>
+          <span id="model"></span>
+        </span>
+        <span id="link" role="status" data-state="connecting">connecting…</span>
+        <span class="spring"></span>
+        <button id="fresh" class="icon" type="button" data-tip="New chat">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11.5 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5v-5"/><path d="M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L13 13.9l-3.6.9.9-3.6Z"/></svg>
+          <span class="sr">New chat</span>
+        </button>
+        <button id="show" class="icon" type="button" hidden data-tip="Show Deepseek-chan">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M15 4.5v15"/><path d="M10.5 10 8.5 12l2 2"/></svg>
+          <span class="sr">Show companion</span>
+        </button>
+      </header>
+      <div class="sheet">
+        <div id="banner" role="alert" hidden></div>
+        <div class="pane">
+          <div id="log" role="log" aria-live="polite" aria-label="Conversation"></div>
+          <div class="empty">
+            <span class="face large" aria-hidden="true"></span>
+            <p class="hello">Hi, I'm Deepseek-chan.</p>
+            <p class="sub">What are we working on today?</p>
+            <div class="starters" role="group" aria-label="Ways to start">
+              <button class="starter" type="button">Plan my day from today's notes</button>
+              <button class="starter" type="button">Explain a piece of code, step by step</button>
+              <button class="starter" type="button">Draft a friendly reply to a message</button>
+            </div>
+            <p class="hint">Pick one to edit it first, or write your own.</p>
+          </div>
+          <button id="latest" type="button" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5.5v13"/><path d="m6.5 13 5.5 5.5 5.5-5.5"/></svg>
+            <span>Jump to latest</span>
+          </button>
+        </div>
+        <form id="composer">
+          <textarea id="input" rows="1" placeholder="Message Deepseek-chan" aria-label="Message"></textarea>
+          <button id="stop" class="round" type="button" hidden data-tip="Stop this turn">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect class="solid" x="7.5" y="7.5" width="9" height="9" rx="2"/></svg>
+            <span class="sr">Stop</span>
+          </button>
+          <button id="send" class="round" type="submit" disabled data-tip="Send">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18.5v-13"/><path d="m6.5 11 5.5-5.5 5.5 5.5"/></svg>
+            <span class="sr">Send</span>
+          </button>
+          <p id="keys" aria-hidden="true">Enter sends · Shift+Enter adds a line</p>
+        </form>
+      </div>
+    </main>
+    <aside id="companion" data-phase="connecting" aria-label="Companion">
+      <div id="controls">
+        <button id="follow" class="icon toggle" type="button" aria-pressed="true" data-tip="Follow the pointer">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5 18.5 10l-5.6 1.9-2.1 5.6Z"/><path d="m13 12 5 5"/></svg>
+          <span class="sr">Follow pointer</span>
+        </button>
+        <button id="calm" class="icon toggle" type="button" aria-pressed="false" data-tip="Less motion">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 14.2A7.8 7.8 0 1 1 9.8 4.5a6.2 6.2 0 0 0 9.7 9.7Z"/></svg>
+          <span class="sr">Less motion</span>
+        </button>
+        <button id="hide" class="icon" type="button" data-tip="Hide her">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M15 4.5v15"/><path d="m8.5 10 2 2-2 2"/></svg>
+          <span class="sr">Hide</span>
+        </button>
+      </div>
+      <div id="stage">
+        <canvas id="canvas" aria-hidden="true"></canvas>
+        <p id="unavailable" hidden></p>
+        <div class="plate">
+          <p class="who">Deepseek-chan</p>
+          <p id="caption" role="status"></p>
+        </div>
+      </div>
+    </aside>
+  </div>
+  <script src="renderer.js"></script>
+</body>
+</html>
