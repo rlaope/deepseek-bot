@@ -1,0 +1,4 @@
+# Electron fetches its binary and esbuild picks its platform build when they are installed.
+allowBuilds:
+  electron: true
+  esbuild: true

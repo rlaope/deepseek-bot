@@ -1,0 +1,27 @@
+{
+  "name": "deepbot-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A small desktop chat window for deepseek-bot, with a 2D layered companion that reacts to the conversation's real state.",
+  "type": "module",
+  "license": "MIT",
+  "main": "dist/main.cjs",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node build.mjs && electron .",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node test/presence.test.ts && node test/rig.test.ts && node test/markdown.test.ts && node test/permission.test.ts",
+    "fake": "node test/fake-gateway.ts",
+    "e2e": "node build.mjs && node test/e2e.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.4",
+    "electron": "45.5.0",
+    "esbuild": "0.28.2",
+    "playwright-core": "1.63.0",
+    "typescript": "^7.0.2"
+  }
+}
