@@ -181,7 +181,8 @@ if (process.platform !== 'win32') {
     files: [{ id: 'f1', name: 'plan.txt', mimetype: 'text/plain', size: 13 }], raw: {},
   }, '100')
   check('telegram fetchAttachments writes into tenant workspace via workspaceFor',
-    manifest.text.includes('attachments/100-plan.txt') && readFileSync(join(tenantDir, 'attachments', '100-plan.txt'), 'utf8') === 'tenant-secret')
+    manifest.text.replace(/\\/g, '/').includes('attachments/100-plan.txt') && readFileSync(join(tenantDir, 'attachments', '100-plan.txt'), 'utf8') === 'tenant-secret',
+    manifest.text)
 }
 
 // 9. Discord Gateway OP 6 Resume + resume_gateway_url + tenant workspaceFor
