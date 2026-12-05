@@ -280,11 +280,11 @@ export function createSlackApi({ cfg, log, sessionCwd, signal, transcribe }: {
    * bot token. Fetching is Slack's; the writing, naming, size limit, inline excerpt
    * and framing are shared with every other transport.
    */
-  async function fetchAttachments(botToken: string, files: SlackFile[] | undefined, stamp: string) {
+  async function fetchAttachments(botToken: string, files: SlackFile[] | undefined, stamp: string, cwdOverride?: string) {
     // SlackFile is structurally an AttachmentRef plus the download urls this
     // function needs, so the shared writer accepts it unchanged.
     if (cfg.downloadAttachments !== true || !Array.isArray(files) || files.length === 0) return { text: '', images: [] }
-    const cwd = await sessionCwd()
+    const cwd = cwdOverride ?? await sessionCwd()
     const sources: AttachmentSource[] = files.map((file) => ({
       name: file.name ?? file.id,
       mimetype: file.mimetype,
@@ -435,6 +435,7 @@ export interface SlackTransportHost {
   cfg: Record<string, any>
   log: (...parts: unknown[]) => void
   sessionCwd: () => Promise<string>
+  workspaceFor?: (key: string) => Promise<string>
   /** Reads a credential by reference; the adapter never sees a raw secret until here. */
   credential: (ref: string) => Promise<string | null>
   /** Merge into the health snapshot. Increments are reported as absolutes by the transport. */
@@ -639,12 +640,30 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     backoff = Math.min(backoff * 2, 60000)
   }
 
-  /** The socket can also die without a close event; re-arm if nothing is pending. */
+  let lastInboundAt = 0
+
+  /** The socket can also die without a close event; re-arm if nothing is pending or the socket went zombie. */
   function startWatchdog() {
     if (appToken === null) return          // see scheduleReconnect
     if (watchdogTimer !== null) return
     watchdogTimer = setInterval(() => {
       if (stopped) return
+      const staleMs = Number(cfg.slackStaleMs) > 0 ? Number(cfg.slackStaleMs) : 0
+      const zombie = connected && (
+        ws === null
+        || (typeof ws.readyState === 'number' && ws.readyState !== 1)
+        || (staleMs > 0 && lastInboundAt > 0 && Date.now() - lastInboundAt > staleMs)
+      )
+      if (zombie) {
+        log('watchdog: zombie Socket Mode connection detected — forcing reconnect')
+        const dead = ws
+        ws = null
+        connected = false
+        onHealth({ connected: false, disconnectedAt: Date.now(), lastError: 'zombie socket detected' })
+        try { dead?.close() } catch { /* ignore */ }
+        scheduleReconnect(0)
+        return
+      }
       if (!connected && !connecting && reconnectTimer === null) {
         log('watchdog: not connected and nothing scheduled — re-arming')
         scheduleReconnect(0)
@@ -708,6 +727,7 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
       if (openTimer !== null) { clearTimeout(openTimer); openTimer = null }
       connecting = false
       connected = true
+      lastInboundAt = Date.now()
       backoff = 1000
       failures = 0
       if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null }
@@ -717,6 +737,7 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
 
     socket.addEventListener('message', (msg: MessageEvent) => {
       if (stopped || ws !== socket) return
+      lastInboundAt = Date.now()
       let env: SlackEnvelope
       try { env = JSON.parse(String(msg.data)) } catch { return }
       // Every envelope must be acknowledged within 3 seconds.
@@ -1403,7 +1424,9 @@ export function createSlackTransport(host: SlackTransportHost): SlackTransport {
     },
 
     async fetchAttachments(message: InboundMessage, stamp: string) {
-      return api.fetchAttachments(requireToken(), message.files as SlackFile[], stamp)
+      const key = `${message.target.channel}:${message.target.threadTs ?? ''}`
+      const cwd = await (host.workspaceFor?.(key) ?? host.sessionCwd())
+      return api.fetchAttachments(requireToken(), message.files as SlackFile[], stamp, cwd)
     },
 
     /** Diagnostic only: raw history for the attachment probe. Not part of the interface. */

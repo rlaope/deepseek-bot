@@ -9,6 +9,7 @@ export type Inline =
   | { t: 'code'; v: string }
   | { t: 'strong'; c: Inline[] }
   | { t: 'em'; c: Inline[] }
+  | { t: 'del'; c: Inline[] }
   | { t: 'link'; href: string; c: Inline[] }
 
 export type Block =
@@ -26,7 +27,7 @@ export function safeHref(raw: string): string | null {
   return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null
 }
 
-const INLINE = /(`+)([\s\S]{0,2000}?[^`])\1(?!`)|\*\*([^\s*](?:[\s\S]{0,600}?[^\s*])?)\*\*|\*([^\s*](?:[^*\n]{0,600}?[^\s*])?)\*|\[([^\]\[\n]{1,600})\]\(([^)\s\[]{1,2048})\)|(https?:\/\/[^\s<>()]{0,2048}[^\s<>().,;:!?'"])/g
+const INLINE = /(`+)([\s\S]{0,2000}?[^`])\1(?!`)|\*\*([^\s*](?:[\s\S]{0,600}?[^\s*])?)\*\*|~~([^\s~](?:[^~\n]{0,600}?[^\s~])?)~~|\*([^\s*](?:[^*\n]{0,600}?[^\s*])?)\*|(?<![A-Za-z0-9_])_([^\s_](?:[^_\n]{0,600}?[^\s_])?)_(?![A-Za-z0-9_])|\[([^\]\[\n]{1,600})\]\(((?:[^()\s\[]|\([^()\s\[]*\)){1,2048})\)|(https?:\/\/[^\s<>()]{0,2048}[^\s<>().,;:!?'"])/g
 
 export function parseInline(text: string): Inline[] {
   const out: Inline[] = []
@@ -42,16 +43,18 @@ export function parseInline(text: string): Inline[] {
     at = m.index + m[0].length
     if (m[1] !== undefined) out.push({ t: 'code', v: m[2].trim() === '' ? m[2] : m[2].replace(/^ (.*) $/s, '$1') })
     else if (m[3] !== undefined) out.push({ t: 'strong', c: parseInline(m[3]) })
-    else if (m[4] !== undefined) out.push({ t: 'em', c: parseInline(m[4]) })
-    else if (m[5] !== undefined) {
-      const href = safeHref(m[6])
+    else if (m[4] !== undefined) out.push({ t: 'del', c: parseInline(m[4]) })
+    else if (m[5] !== undefined) out.push({ t: 'em', c: parseInline(m[5]) })
+    else if (m[6] !== undefined) out.push({ t: 'em', c: parseInline(m[6]) })
+    else if (m[7] !== undefined) {
+      const href = safeHref(m[8])
       // A link that goes nowhere allowed stays as the text it was written as.
       if (href === null) push(m[0])
-      else out.push({ t: 'link', href, c: parseInline(m[5]) })
+      else out.push({ t: 'link', href, c: parseInline(m[7]) })
     } else {
-      const href = safeHref(m[7])
+      const href = safeHref(m[9])
       if (href === null) push(m[0])
-      else out.push({ t: 'link', href, c: [{ t: 'text', v: m[7] }] })
+      else out.push({ t: 'link', href, c: [{ t: 'text', v: m[9] }] })
     }
   }
   push(text.slice(at))
@@ -79,8 +82,14 @@ export function parseMarkdown(source: string): Block[] {
     if (fence !== null) {
       flush()
       const body: string[] = []
-      // A fence still open at the end is an answer still being written: what there is of it is shown as code.
-      for (i++; i < lines.length && !(lines[i].trim().startsWith(fence[1][0].repeat(3)) && lines[i].trim().replace(/[`~]/g, '') === ''); i++) body.push(lines[i])
+      const fenceChar = fence[1][0]
+      const fenceLen = fence[1].length
+      // A fence still open at the end is an answer still being written: require matching fence length so nested 3-backtick examples inside 4-backtick fences stay intact.
+      for (i++; i < lines.length; i++) {
+        const trimmed = lines[i].trim()
+        if (trimmed.length >= fenceLen && trimmed.startsWith(fenceChar.repeat(fenceLen)) && trimmed.replaceAll(fenceChar, '') === '') break
+        body.push(lines[i])
+      }
       blocks.push({ t: 'pre', lang: fence[2], v: body.join('\n') })
       continue
     }
@@ -102,7 +111,13 @@ export function parseMarkdown(source: string): Block[] {
       const items: string[] = [item[3]]
       while (i + 1 < lines.length) {
         const next = ITEM.exec(lines[i + 1])
-        if (next !== null) { items.push(next[3]); i++; continue }
+        if (next !== null) {
+          const nextOrdered = next[2] !== undefined
+          if (nextOrdered !== ordered) break
+          items.push(next[3])
+          i++
+          continue
+        }
         // An indented line under an item goes on with it.
         if (/^\s{2,}\S/.test(lines[i + 1])) { items[items.length - 1] += `\n${lines[++i].trim()}`; continue }
         break

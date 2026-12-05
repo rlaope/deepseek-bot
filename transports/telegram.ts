@@ -31,6 +31,7 @@ interface TelegramHost {
   cfg: Record<string, any>
   log: (...parts: unknown[]) => void
   sessionCwd: () => Promise<string>
+  workspaceFor?: (key: string) => Promise<string>
   credential: (ref: string) => Promise<string | null>
   onHealth: (patch: Record<string, unknown>) => void
   /** Injectable for tests. */
@@ -648,12 +649,21 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
       const chunks = numberedParts(text, MESSAGE_LIMIT)
       let first: PostedMessage | null = null
       let replace = options?.replace ?? null
+      const clearingButtons = replace !== null && Array.isArray(options?.buttons) && options.buttons.length === 0
       for (const [i, body] of chunks.entries()) {
         let sent: TelegramMessage | null = null
         if (replace !== null && first === null) {
           try {
-            sent = await rendered<TelegramMessage>('editMessageText', { chat_id: target.channel, message_id: Number(replace) }, body)
+            sent = await rendered<TelegramMessage>('editMessageText', {
+              chat_id: target.channel,
+              message_id: Number(replace),
+              ...(clearingButtons ? { reply_markup: { inline_keyboard: [] } } : {}),
+            }, body)
           } catch (e) {
+            if (clearingButtons) {
+              log(`telegram button-clear edit failed (not duplicating message): ${String((e as Error)?.message ?? e)}`)
+              return { channel: target.channel, ts: replace }
+            }
             log(`telegram edit failed, sending a new message instead: ${String((e as Error)?.message ?? e)}`)
           }
         }
@@ -668,6 +678,9 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
         }
         replace = null
         if (i === 0) first = { channel: target.channel, ts: String(sent.message_id) }
+        if (keyboardRows.length > 0 && i === chunks.length - 1 && first !== null && String(sent.message_id) !== first.ts) {
+          first = { ...first, buttonTs: String(sent.message_id) }
+        }
       }
       return first
     },
@@ -693,7 +706,8 @@ export function createTelegramTransport(host: TelegramHost): TelegramTransport {
 
     async fetchAttachments(message: InboundMessage, stamp: string): Promise<AttachmentManifest> {
       if (cfg.downloadAttachments !== true || message.files.length === 0) return { text: '', images: [] }
-      const cwd = await host.sessionCwd()
+      const key = `${message.target.channel}:${message.target.threadTs ?? ''}`
+      const cwd = await (host.workspaceFor?.(key) ?? host.sessionCwd())
       const sources: AttachmentSource[] = message.files.map((file) => ({
         name: file.name,
         mimetype: file.mimetype,

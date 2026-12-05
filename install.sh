@@ -52,10 +52,18 @@ valid_window() { [[ $1 =~ ^0*[1-9][0-9]{0,8}$ ]]; }
 # A custom endpoint's answers go into the profile's YAML: nothing that could leave a quoted value, or
 # start a new key, gets through.
 valid_endpoint() {   # valid_endpoint <baseURL> <model> <keyRef> <contextWindow>
-  local url_re='^https://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+$' model_re='^[A-Za-z0-9._:/@+-]+$' ref_re='^[A-Z][A-Z0-9_]*_KEY$'
+  local url_re='^https://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+$' model_re='^[A-Za-z0-9._:/@+-]+$' ref_re='^[A-Z][A-Z0-9_]*(_KEY|_TOKEN)$'
   # Plain http only to this machine: anywhere else the key would cross the network in clear text.
   local here_re='^http://(localhost|127\.0\.0\.1)(:[0-9]+)?(/[A-Za-z0-9._~:/?#@!$&()*+,;=%-]*)?$'
-  { [[ $1 =~ $url_re ]] || [[ $1 =~ $here_re ]]; } && [[ $2 =~ $model_re ]] && [[ $3 =~ $ref_re ]] && valid_window "$4" || return 1
+  local is_local=0; [[ $1 =~ $here_re ]] && is_local=1
+  if [ "$is_local" -eq 0 ] && ! [[ $1 =~ $url_re ]]; then return 1; fi
+  [[ $2 =~ $model_re ]] && valid_window "$4" || return 1
+  # Local loopback endpoints (Ollama/vLLM/LM Studio) may omit an API key ref; remote endpoints require *_KEY or *_TOKEN.
+  if [ -z "$3" ]; then
+    [ "$is_local" -eq 1 ] || return 1
+  else
+    [[ $3 =~ $ref_re ]] || return 1
+  fi
   # A key of its own: one the deployment reads for something else would be sent to this endpoint.
   case "$3" in DEEPSEEK_API_KEY|OG_API_KEY|SLACK_*|TELEGRAM_*|DISCORD_*) return 1 ;; esac
 }

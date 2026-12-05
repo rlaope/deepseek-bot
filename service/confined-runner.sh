@@ -480,15 +480,19 @@ if [ "${DEEPBOT_SANDBOX_BACKEND:-}" = "bwrap" ] || { [ "$(uname -s)" = "Linux" ]
     done
   fi
 
-  # 3. Mask credential files.
+  # 3. Mask credential files and user runtime socket directories (e.g. $SSH_AUTH_SOCK under $XDG_RUNTIME_DIR).
   for rel in "${credential_files[@]}"; do
     bwrap_mask "$HOME/$rel"
   done
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "${XDG_RUNTIME_DIR}" ]; then
+    bwrap_args+=(--tmpfs "${XDG_RUNTIME_DIR}")
+  fi
 
-  # 4. In workspace-write mode, bind workspace AFTER base masks, then lock existing .env files read-only.
+  # 4. In workspace-write mode, bind workspace AFTER base masks, then lock .env read-only (including blocking creation when absent).
   if [ "$mode" = "workspace-write" ] && [ -n "$workspace_root" ]; then
     bwrap_args+=(--tmpfs /tmp --bind "$workspace_root" "$workspace_root")
-    for envf in "$workspace_root"/.env "$workspace_root"/.env.*; do
+    bwrap_args+=(--ro-bind /dev/null "$workspace_root/.env")
+    for envf in "$workspace_root"/.env.*; do
       [ -e "$envf" ] && bwrap_args+=(--ro-bind /dev/null "$envf")
     done
   fi

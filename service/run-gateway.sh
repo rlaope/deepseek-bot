@@ -13,7 +13,7 @@
 # Environment:
 #   DSH_BIN          path to the `dsh` executable
 #   DEEPBOT_PROFILE  profile name to boot            (default: agent)
-#   DEEPBOT_HOME     agent home = session cwd        (default: $HOME/.deepbot)
+#   DEEPBOT_HOME     agent home = session cwd        (default: $HOME/dsh-agent)
 #   DEEPBOT_PORT     local web UI port               (default: 19500)
 # ─────────────────────────────────────────────────────────────────────────────
 set -uo pipefail
@@ -28,7 +28,7 @@ unset SSH_AUTH_SOCK
 
 DSH_BIN="${DSH_BIN:-/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh}"
 PROFILE="${DEEPBOT_PROFILE:-agent}"
-AGENT_HOME="${DEEPBOT_HOME:-$HOME/.deepbot}"
+AGENT_HOME="${DEEPBOT_HOME:-$HOME/dsh-agent}"
 PORT="${DEEPBOT_PORT:-19500}"
 
 # ── Build the TypeScript sources ────────────────────────────────────────────

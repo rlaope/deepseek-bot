@@ -338,7 +338,12 @@ function skillRootsFor(home: string, opts: DiscoverSkillsOptions): Array<{ dir: 
     if (dshHome !== '') {
       roots.push({ dir: join(dshHome, 'skills'), source: 'global', containmentRoot: join(dshHome, 'skills') })
     }
-    if (userHome !== '') {
+    // Respect DSH_AGENTS_HOME isolation (run-gateway.sh sets it so operator personal ~/.agents/skills do not leak).
+    const rawAgentsHome = process.env.DSH_AGENTS_HOME?.trim() ?? ''
+    if (rawAgentsHome !== '') {
+      const agentsHome = userHome !== '' ? expandHomePrefix(rawAgentsHome, userHome) : rawAgentsHome
+      roots.push({ dir: join(agentsHome, 'skills'), source: 'global', containmentRoot: join(agentsHome, 'skills') })
+    } else if (userHome !== '') {
       roots.push({ dir: join(userHome, '.agents', 'skills'), source: 'global', containmentRoot: join(userHome, '.agents', 'skills') })
     }
   }

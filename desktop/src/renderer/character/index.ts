@@ -62,17 +62,34 @@ export function mountCompanion(options: MountOptions): CompanionHandle {
   let pointer: { x: number; y: number } | null = null
   let width = 0
   let height = 0
+  // Cache canvas viewport geometry so the 60fps animation loop never forces synchronous layout reflows.
+  let cachedFace: { x: number; y: number; radius: number } = { x: 0, y: 0, radius: 32 }
+  let faceMeasuredAt = 0
 
-  function resize(): void {
+  function updateCachedFace(): void {
     const box = canvas.getBoundingClientRect()
     width = Math.max(1, Math.round(box.width))
     height = Math.max(1, Math.round(box.height))
+    const at = fit(box.width, box.height)
+    cachedFace = {
+      x: box.left + at.x + ART.face.centre[0] * at.scale,
+      y: box.top + at.y + ART.face.centre[1] * at.scale,
+      radius: Math.max(8, ART.face.radius * at.scale),
+    }
+    faceMeasuredAt = performance.now()
+  }
+
+  function resize(): void {
+    updateCachedFace()
     const ratio = Math.min(window.devicePixelRatio || 1, 2)
     canvas.width = Math.max(1, Math.round(width * ratio))
     canvas.height = Math.max(1, Math.round(height * ratio))
   }
 
-  const onMove = (e: PointerEvent) => { pointer = { x: e.clientX, y: e.clientY } }
+  const onMove = (e: PointerEvent) => {
+    pointer = { x: e.clientX, y: e.clientY }
+    if (performance.now() - faceMeasuredAt > 250 || cachedFace.x === 0) updateCachedFace()
+  }
   const onLeave = () => { pointer = null }
   const onOut = (e: MouseEvent) => { if (e.relatedTarget === null) pointer = null }
   window.addEventListener('pointermove', onMove, { passive: true })
@@ -92,15 +109,12 @@ export function mountCompanion(options: MountOptions): CompanionHandle {
   }
   watchRatio()
 
-  /** The face on screen at rest, in client coordinates, and its radius there: from the art's own landmarks. */
+  const onWinResize = () => { updateCachedFace(); wake() }
+  window.addEventListener('resize', onWinResize, { passive: true })
+
+  /** The face on screen at rest, in client coordinates, from the ResizeObserver cache (zero reflow in rAF). */
   function faceOnScreen(): { x: number; y: number; radius: number } {
-    const box = canvas.getBoundingClientRect()
-    const at = fit(box.width, box.height)
-    return {
-      x: box.left + at.x + ART.face.centre[0] * at.scale,
-      y: box.top + at.y + ART.face.centre[1] * at.scale,
-      radius: Math.max(8, ART.face.radius * at.scale),
-    }
+    return cachedFace
   }
 
   let frame = 0
@@ -114,8 +128,8 @@ export function mountCompanion(options: MountOptions): CompanionHandle {
     frame = 0
     if (!shouldRun()) return
     frame = requestAnimationFrame(tick)
-    // Full rate while the window is in use; slower when it is not, or when little is asked to move.
-    const interval = prefs.reduced ? 1000 / 30 : document.hasFocus() ? 0 : 1000 / 24
+    // Cap at 60fps when focused (prevents burning 120fps on ProMotion displays), 15fps when unfocused, 30fps in reduced motion.
+    const interval = prefs.reduced ? 1000 / 30 : document.hasFocus() ? 1000 / 60 : 1000 / 15
     if (now - drawnAt < interval - 1) return
     const dt = previous === 0 ? 1 / 60 : (now - previous) / 1000
     previous = now
@@ -147,7 +161,14 @@ export function mountCompanion(options: MountOptions): CompanionHandle {
   // A lost context ends her for this window: the layers would have to be loaded again, and the conversation
   // does not need her to go on.
   const onContextLost = (e: Event) => { e.preventDefault(); fail('the graphics context was lost') }
+  const onContextRestored = () => {
+    if (disposed) return
+    lost = false
+    resize()
+    wake()
+  }
   canvas.addEventListener('webglcontextlost', onContextLost)
+  canvas.addEventListener('webglcontextrestored', onContextRestored)
 
   resize()
   wake()
@@ -167,10 +188,12 @@ export function mountCompanion(options: MountOptions): CompanionHandle {
       ratioQuery?.removeEventListener('change', onRatio)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('blur', onLeave)
+      window.removeEventListener('resize', onWinResize)
       document.removeEventListener('mouseout', onOut)
       document.documentElement.removeEventListener('pointerleave', onLeave)
       document.removeEventListener('visibilitychange', onVisibility)
       canvas.removeEventListener('webglcontextlost', onContextLost)
+      canvas.removeEventListener('webglcontextrestored', onContextRestored)
       puppet.dispose()
     },
   }

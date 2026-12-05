@@ -13,7 +13,7 @@
  */
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { resolvesInside, writeInside } from '../safeWrite.js'
 import { createRecallContext } from '../recallContext.js'
 import { scanForInjection } from '../injection.js'
@@ -105,7 +105,12 @@ export async function consolidateMemory(
   const maxPromotions = Math.max(1, Math.min(50, opts.maxPromotions ?? 20))
   const factsPath = join(home, factsFile)
 
-  if (lstatSync(factsPath, { throwIfNoEntry: false })?.isSymbolicLink() === true || !resolvesInside(home, factsPath)) {
+  const factsStat = lstatSync(factsPath, { throwIfNoEntry: false })
+  const factsDir = dirname(factsPath)
+  const factsPathOk = factsStat !== undefined
+    ? (!factsStat.isSymbolicLink() && resolvesInside(home, factsPath))
+    : (lstatSync(factsDir, { throwIfNoEntry: false })?.isSymbolicLink() !== true && resolvesInside(home, factsDir))
+  if (!factsPathOk) {
     return {
       ok: false, factsPromoted: 0, factsSuperseded: 0, duplicatesRemoved: 0, expiredRemoved: 0,
       topicsSpilled: [], dailyArchived: [], beforeChars: 0, afterChars: 0,
