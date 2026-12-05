@@ -7,6 +7,56 @@ the caveat about version numbers is at the bottom.
 
 ### Added
 
+- **Security hardening, performance optimizations, Approval Escalation & Desktop Control Plane v2 (v0.20)**:
+  - **Security & confinement hardening**:
+    - Closed symlink-parent escape in `isInside()` (`core/policy.ts`) by resolving the closest existing ancestor via
+      `realpathSync.native` on `ENOENT`; fixed Windows `DEEPBOT_DENY_READ` splitting (`path.delimiter`); normalized
+      tabs/`$IFS`/`kill -SIGKILL` in `matchesDestructivePattern()` without `"confirm "` false positives; hardened
+      `evaluateDestructiveCommand()` to **fail closed** (`{ kind: 'deny' }`) when `callConversation` is absent
+      (closing subagent/heartbeat/webhook destructive bypasses).
+    - Redacted Telegram bot tokens, Discord tokens, and `sk-` API keys from `deepbot.log` (`index.ts`); honored
+      `DSH_AGENTS_HOME` in `core/skills.ts` so operator `~/.agents/skills` do not leak into the bot; masked
+      `$XDG_RUNTIME_DIR` (`--tmpfs`) and bound `/dev/null` over `$workspace_root/.env` unconditionally in
+      `service/confined-runner.sh`; fixed dangerous `DEEPBOT_HOME` fallback in `service/run-gateway.sh` (`$HOME/dsh-agent`).
+  - **Reliability, transport & cross-platform fixes**:
+    - Implemented Discord Gateway **OP 6 Resume**, `resume_gateway_url` dialing, and initial heartbeat jitter
+      (`transports/discord.ts`); fixed Telegram multi-chunk approval `buttonTs` tracking and eliminated duplicate
+      `sendMessage` on button-clear edit failures (`transports/telegram.ts`); wired tenant `workspaceFor` into
+      attachment downloads across Slack, Telegram, and Discord; added Slack zombie-socket staleness detection.
+    - Fixed resumed (turn 2+) model fallback eligibility in `index.ts`, fixed `__heartbeat__` synthetic-turn guard,
+      fixed `/dream` on fresh workspaces without `MEMORY.md` (`core/dream.ts`), fixed `valid_endpoint()` in `install.sh`
+      for `*_TOKEN` and keyless local loopback endpoints (Ollama/vLLM/LM Studio), added atomic temp+rename writes and
+      `~/.dsh/.credentials.yaml` lookup in `watch/watch.ts` and `service/health-check.ts`, and reported exact connected
+      platforms in `service/gateway.ts`.
+  - **Approval Escalation (`approvalEscalationMs`, `approvalEscalationChannel`)**:
+    - Automatically escalates unanswered local (Desktop/TUI) destructive-command approvals to a configured remote
+      channel (Slack/Telegram/Discord) after timeout and settles approval cards across both surfaces when either responds
+      (`index.ts`).
+  - **Performance optimizations**:
+    - Replaced per-message synchronous full `sessions.json` rewrites in `alreadySeen()` with an O(1) crash-safe
+      append-only `${statePath}.seen.log` journal compacted on save, and pruned expired `__webhook__:*` keys (`core/state.ts`);
+      coalesced double `saveStateNow()` at turn end (`index.ts`).
+    - Memoized settled non-resident subagents for 30 s in `tui/bridge.ts`, cached ASCII/Korean trigger regexes and added
+      O(1) token set fast path + non-mutating `recent()` sort in `recallContext.ts`, and capped `memoryIndex()` at 60 notes
+      (`core/prompt.ts`).
+    - Eliminated 60–120 Hz `getBoundingClientRect()` forced reflows in Desktop companion rAF via `ResizeObserver` +
+      throttled pointer cache, capped unfocused rAF to 15 fps, added `webglcontextrestored` recovery, lazy-loaded WebGL
+      when the companion pane is hidden (~74 MB VRAM saved), and added an incremental block-level Markdown DOM patcher.
+  - **Desktop Control Plane v2 (`desktop/`)**:
+    - Unlocked all 21 interactive gateway protocol frames across IPC (`desktop/src/ipc.ts`, `preload.ts`, `main.ts`)
+      with strict schema validation, single-instance lock, dark-mode window background, and OS desktop notifications.
+    - Added collapsible **Control Plane** sidebar (`⌘B`) with **Chats** (search, resume, pin, `+ New`), **Agents**
+      (live subagents with Interrupt, background jobs with Kill, and **Context & Prefix-Cache X-Ray** meter), and
+      **Memory** (Inspect, Compact, Dream, Watches, Recall search, Remember form).
+    - Added interactive **Model & Reasoning Effort** picker popover, Light/Dark/System theme switcher, `⌘K` Command
+      Palette, `/` slash autocomplete & local dispatcher, image attachments (up to 4 via paste/drop/picker), collapsible
+      **Reasoning** (`stream.thinking`), clickable **Tool chips with Output & Unified Diff Viewer**, HTML Markdown tables,
+      trackpad-safe auto-scroll, FIFO multi-turn streaming queue, `LOCAL_CHANNEL` approval settlement, and Deepseek-chan
+      interactive status HUD.
+    - Fixed 4-backtick code fences, mixed `ul`/`ol` list splitting, `_italic_`, `~~strikethrough~~`, and balanced
+      parentheses in Markdown links (`desktop/src/renderer/markdown.ts`).
+  - Added hermetic regression suite `test/v20-security-perf-resilience.test.ts` (24 checks) wired into `package.json`
+    and `.github/workflows/ci.yml`.
 - **Skills lifecycle, follow-up chaining, multilingual picker search & woken-turn reliability (v0.19)**:
   - Added `/skills show <name>` across chat (`core/commands.ts`, `index.ts`) and `dsh` (`tui/cli.ts`) via
     `formatSkillDetail()` (`core/skills.ts`, symlink-safe, bounded read, zero host-path leakage, tenant-safe)

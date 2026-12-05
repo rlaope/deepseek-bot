@@ -1108,8 +1108,9 @@ const textOf = (message) => (message?.content ?? []).map((block) => block?.text 
   check('the gate says what it saw', /rm -rf/.test(String(asked?.reason)), String(asked?.reason).slice(0, 80))
   check('an ordinary command is not gated', t.gate(exec('ls -la')) === 'delegated')
   check('another tool is not gated', t.gate(exec('rm -rf x', 'slack-abc', 'grep')) === 'delegated')
-  check('no conversation means no pretend question', t.gate(exec('rm -rf x', 'slack-unmapped')) === 'delegated')
-  check('the deferral is logged', t.logs.some((l) => /no conversation to ask in/.test(l)))
+  const refused = t.gate(exec('rm -rf x', 'slack-unmapped'))
+  check('no conversation fails closed (refuses destructive command)', refused?.kind === 'deny', JSON.stringify(refused))
+  check('the refusal is logged', t.logs.some((l) => /no conversation to ask in/.test(l)))
   check('asking is logged', t.logs.some((l) => /asking for approval: "rm /.test(l)), t.logs.filter((l) => /asking/.test(l)).join(' | '))
   t.done()
 }

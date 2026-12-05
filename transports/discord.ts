@@ -32,6 +32,7 @@ interface DiscordHost {
   cfg: Record<string, any>
   log: (...parts: unknown[]) => void
   sessionCwd: () => Promise<string>
+  workspaceFor?: (key: string) => Promise<string>
   credential: (ref: string) => Promise<string | null>
   onHealth: (patch: Record<string, unknown>) => void
   /** Injectable for tests. */
@@ -64,7 +65,7 @@ interface DiscordGatewayFrame {
   op: number
   t?: string
   s?: number
-  d?: Record<string, any>
+  d?: any
 }
 
 const API_BASE = 'https://discord.com/api/v10'
@@ -98,9 +99,12 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
   let failures = 0
   let connGen = 0
   let lastSeq: number | null = null
+  let sessionId: string | null = null
+  let resumeGatewayUrl: string | null = null
   let heartbeatAcked = true
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  let heartbeatJitterTimer: ReturnType<typeof setTimeout> | null = null
   let handshakeTimer: ReturnType<typeof setTimeout> | null = null
   let globalRateLimitUntil = 0
   const shutdownAbort = new AbortController()
@@ -520,12 +524,15 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
     const prev = socket
     socket = null
     if (heartbeatTimer !== null) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+    if (heartbeatJitterTimer !== null) { clearTimeout(heartbeatJitterTimer); heartbeatJitterTimer = null }
     if (handshakeTimer !== null) { clearTimeout(handshakeTimer); handshakeTimer = null }
     if (prev !== null) { try { prev.close() } catch { /* ignore */ } }
-    lastSeq = null
+    const canResume = sessionId !== null && lastSeq !== null
+    const dialUrl = canResume && resumeGatewayUrl !== null ? resumeGatewayUrl : GATEWAY_URL
+    if (!canResume) lastSeq = null
     heartbeatAcked = true
 
-    const ws = new WebSocketImpl(GATEWAY_URL)
+    const ws = new WebSocketImpl(dialUrl)
     socket = ws
     const handshakeTimeoutMs = Number(cfg.handshakeTimeoutMs) > 0 ? Number(cfg.handshakeTimeoutMs) : 20_000
     handshakeTimer = setTimeout(() => {
@@ -554,11 +561,12 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
         return
       }
       if (frame.op === 10) {
-        // Hello: start heartbeating, then identify (handshakeTimer stays active until READY/RESUMED).
+        // Hello: start heartbeating (with Discord-recommended initial jitter), then Resume or Identify.
         const interval = Number(frame.d?.heartbeat_interval ?? 41250)
         heartbeatAcked = true
-        if (heartbeatTimer !== null) clearInterval(heartbeatTimer)
-        heartbeatTimer = setInterval(() => {
+        if (heartbeatTimer !== null) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+        if (heartbeatJitterTimer !== null) { clearTimeout(heartbeatJitterTimer); heartbeatJitterTimer = null }
+        const sendBeat = () => {
           if (stopped || gen !== connGen || socket !== ws) return
           if (!heartbeatAcked) {
             log('discord heartbeat ACK missed — closing zombie socket')
@@ -572,13 +580,24 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
           }
           heartbeatAcked = false
           try { ws.send(JSON.stringify({ op: 1, d: lastSeq })) } catch { /* reconnecting */ }
-        }, interval)
+        }
+        const firstDelay = interval >= 500 ? Math.max(100, Math.floor(interval * Math.random())) : interval
+        heartbeatJitterTimer = setTimeout(() => {
+          heartbeatJitterTimer = null
+          sendBeat()
+          if (stopped || gen !== connGen || socket !== ws) return
+          heartbeatTimer = setInterval(sendBeat, interval)
+        }, firstDelay)
         try {
-          ws.send(JSON.stringify({
-            op: 2,
-            d: { token: requireToken(), intents: cfg.discordIntents ?? INTENTS, properties: { os: process.platform, browser: 'deepbot', device: 'deepbot' } },
-          }))
-        } catch (e) { log(`discord identify failed: ${String((e as Error)?.message ?? e)}`) }
+          if (canResume && sessionId !== null && lastSeq !== null) {
+            ws.send(JSON.stringify({ op: 6, d: { token: requireToken(), session_id: sessionId, seq: lastSeq } }))
+          } else {
+            ws.send(JSON.stringify({
+              op: 2,
+              d: { token: requireToken(), intents: cfg.discordIntents ?? INTENTS, properties: { os: process.platform, browser: 'deepbot', device: 'deepbot' } },
+            }))
+          }
+        } catch (e) { log(`discord identify/resume failed: ${String((e as Error)?.message ?? e)}`) }
         return
       }
       if (frame.op === 0 && frame.t === 'INTERACTION_CREATE') {
@@ -591,6 +610,13 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
         const message = parseDispatch(frame.t, frame.d ?? {})
         if (message !== null && onMessage !== null) deliver(message)
         if (frame.t === 'READY' || frame.t === 'RESUMED') {
+          if (frame.t === 'READY') {
+            if (typeof frame.d?.session_id === 'string' && frame.d.session_id !== '') sessionId = frame.d.session_id
+            if (typeof frame.d?.resume_gateway_url === 'string' && frame.d.resume_gateway_url !== '') {
+              const rawUrl = frame.d.resume_gateway_url.replace(/\/+$/, '')
+              resumeGatewayUrl = rawUrl.includes('?') ? rawUrl : `${rawUrl}/?v=10&encoding=json`
+            }
+          }
           if (handshakeTimer !== null) { clearTimeout(handshakeTimer); handshakeTimer = null }
           connected = true
           backoff = 2000
@@ -601,6 +627,11 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
         return
       }
       if (frame.op === 7 || frame.op === 9) {
+        if (frame.op === 9 && frame.d !== true) {
+          sessionId = null
+          resumeGatewayUrl = null
+          lastSeq = null
+        }
         log(`discord gateway asked to reconnect (op ${frame.op})`)
         try { ws.close() } catch { /* ignore */ }
       }
@@ -609,6 +640,7 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
     ws.addEventListener('close', () => {
       if (gen !== connGen || socket !== ws) return
       if (heartbeatTimer !== null) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+      if (heartbeatJitterTimer !== null) { clearTimeout(heartbeatJitterTimer); heartbeatJitterTimer = null }
       if (handshakeTimer !== null) { clearTimeout(handshakeTimer); handshakeTimer = null }
       socket = null
       if (stopped) return
@@ -842,7 +874,8 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
       if (cfg.downloadAttachments !== true || message.files.length === 0) return { text: '', images: [] }
       const raw = message.raw as DiscordMessage
       const byId = new Map((raw.attachments ?? []).map((attachment) => [attachment.id, attachment]))
-      const cwd = await host.sessionCwd()
+      const key = `${message.target.channel}:${message.target.threadTs ?? ''}`
+      const cwd = await (host.workspaceFor?.(key) ?? host.sessionCwd())
       const sources: AttachmentSource[] = message.files.map((file) => ({
         name: file.name,
         mimetype: file.mimetype,
@@ -875,6 +908,7 @@ export function createDiscordTransport(host: DiscordHost): DiscordTransport {
       if (handshakeTimer !== null) { clearTimeout(handshakeTimer); handshakeTimer = null }
       if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null }
       if (heartbeatTimer !== null) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+      if (heartbeatJitterTimer !== null) { clearTimeout(heartbeatJitterTimer); heartbeatJitterTimer = null }
       try { socket?.close() } catch { /* ignore */ }
       socket = null
       connected = false

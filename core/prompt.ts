@@ -20,14 +20,21 @@ export function readTextIfPresent(path: string, limit: number): string | null {
   }
 }
 
+const MAX_MEMORY_INDEX_FILES = 60
+
 /** A compact index of the agent's own notes: name and opening line, not the body. */
 export function memoryIndex(cwd: string, maxMemoryChars: number): string {
   const dir = join(cwd, 'memory')
   if (!existsSync(dir)) return ''
   const lines: string[] = []
+  let omitted = 0
   try {
-    for (const file of readdirSync(dir).sort()) {
-      if (!file.endsWith('.md') || file === 'archive-superseded.md') continue
+    const mdFiles = readdirSync(dir).filter((file) => file.endsWith('.md') && file !== 'archive-superseded.md').sort()
+    for (const file of mdFiles) {
+      if (lines.length >= MAX_MEMORY_INDEX_FILES) {
+        omitted++
+        continue
+      }
       const text = readTextIfPresent(join(dir, file), maxMemoryChars)
       if (text === null) continue
       const body = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
@@ -35,6 +42,7 @@ export function memoryIndex(cwd: string, maxMemoryChars: number): string {
       lines.push(`- memory/${file} — ${first.trim().slice(0, 100)}`)
     }
   } catch { /* a missing notes directory is normal */ }
+  if (omitted > 0) lines.push(`- … (+${omitted} more note(s) in memory/)`)
   return lines.length === 0 ? '' : `[your notes] Topic notes that already exist. Open one when it is relevant:\n${lines.join('\n')}`
 }
 

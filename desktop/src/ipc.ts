@@ -8,13 +8,15 @@ export const CHANNEL = {
   start: 'deepbot:start',
   send: 'deepbot:send',
   fresh: 'deepbot:new',
+  switch: 'deepbot:switch',
   open: 'deepbot:open',
+  notify: 'deepbot:notify',
   frame: 'deepbot:frame',
   link: 'deepbot:link',
 } as const
 
-/** The frames this window may send. Everything else the terminal can say is not offered here. */
-export type Outgoing = Extract<ClientFrame, { type: 'message' | 'cancel' | 'action' | 'answer' | 'history' }>
+/** The frames this window may send (all interactive gateway frames except raw hello). */
+export type Outgoing = Exclude<ClientFrame, { type: 'hello' }>
 
 export interface LinkStatus {
   state: 'connecting' | 'connected' | 'disconnected'
@@ -28,7 +30,9 @@ export interface Bridge {
   /** Resolves to null when the frame went out, or to why it did not. */
   send(frame: Outgoing): Promise<string | null>
   newConversation(): void
+  switchConversation(conversation: string | null): void
   openExternal(url: string): void
-  onFrame(listener: (frame: ServerFrame) => void): void
-  onLink(listener: (status: LinkStatus) => void): void
+  notify(title: string, body: string): void
+  onFrame(listener: (frame: ServerFrame) => void): () => void
+  onLink(listener: (status: LinkStatus) => void): () => void
 }

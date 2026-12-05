@@ -22,7 +22,7 @@ import { spawnSync } from 'node:child_process'
  */
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -106,7 +106,12 @@ function loadProbeState() {
   try { return JSON.parse(readFileSync(STATE_FILE, 'utf8')) } catch { return { lastAlertAt: 0, lastRestartAt: 0 } }
 }
 function saveProbeState(state) {
-  try { mkdirSync(dirname(STATE_FILE), { recursive: true }); writeFileSync(STATE_FILE, JSON.stringify(state, null, 1)) }
+  try {
+    mkdirSync(dirname(STATE_FILE), { recursive: true })
+    const tmp = `${STATE_FILE}.tmp-${process.pid}-${Date.now()}`
+    writeFileSync(tmp, JSON.stringify(state, null, 1))
+    renameSync(tmp, STATE_FILE)
+  }
   catch { /* best effort */ }
 }
 
@@ -128,8 +133,16 @@ function envCredential(key: string): string {
   if (typeof process.env[key] === 'string' && process.env[key] !== '') return process.env[key]!
   try {
     const line = readFileSync(CREDENTIALS, 'utf8').split('\n').find((l) => l.startsWith(`${key}=`))
-    return line ? line.slice(key.length + 1).trim().replace(/^["']|["']$/g, '') : ''
-  } catch { return '' }
+    if (line) return line.slice(key.length + 1).trim().replace(/^["']|["']$/g, '')
+  } catch { /* fall through to .credentials.yaml */ }
+  try {
+    const yamlPath = join(DSH_HOME, '.credentials.yaml')
+    const raw = readFileSync(yamlPath, 'utf8')
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const m = raw.match(new RegExp(`^\\s*["']?${escaped}["']?\\s*:\\s*(.+)$`, 'm'))
+    if (m) return m[1].trim().replace(/^["']|["']$/g, '')
+  } catch { /* absent */ }
+  return ''
 }
 
 function parseAlertTarget(raw: string): { platform: 'slack' | 'discord' | 'telegram' | 'webhook'; dest: string } {

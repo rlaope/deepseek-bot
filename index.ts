@@ -259,6 +259,11 @@ const DEFAULTS = {
   // workspace asks, because deletion there is irreversible and the sandbox allows it.
   approvalPatterns: ['rm ', 'rmdir ', 'sudo ', 'dd if=', 'mkfs', 'shutdown', 'reboot', 'kill -9'],
   approvalTools: ['bash', 'pwsh'],
+  // Optional escalation from local (Desktop/TUI) approvals to a messenger channel when unanswered:
+  // when approvalEscalationMs > 0 and approvalEscalationChannel is set, forwards Allow/Deny buttons
+  // to that channel so the owner can approve remotely; whichever surface answers first settles both.
+  approvalEscalationMs: 0,
+  approvalEscalationChannel: undefined,
   // Tools asked for on every call, whatever their arguments: an MCP server's that sends, books or deletes. Those pass
   // every other gate (the patterns above read a shell command). An entry ending in * names the tools that start with it.
   askTools: [],
@@ -587,6 +592,9 @@ export function apply(ctx, config) {
     const line = `${new Date().toISOString()} ${parts.map((p) => (typeof p === 'string' ? p : JSON.stringify(p))).join(' ')}`
       .replace(/xox[baprs]-[A-Za-z0-9-]+/g, '<REDACTED>')
       .replace(/xapp-[A-Za-z0-9-]+/g, '<REDACTED>')
+      .replace(/\b\d{6,}:[A-Za-z0-9_-]{30,}\b/g, '<REDACTED>')
+      .replace(/\b[MN][A-Za-z\d]{23,}\.[\w-]{6}\.[\w-]{27,}\b/g, '<REDACTED>')
+      .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '<REDACTED>')
     ctx.logger?.info?.(line) ?? console.log(`[deepbot] ${line}`)
     try { appendFileSync(LOG, line + '\n') } catch { /* never die because logging failed */ }
   }
@@ -1244,7 +1252,8 @@ export function apply(ctx, config) {
     // Dynamic natural-language skill matching (never standing, so prompt cache is preserved):
     // lets users ask naturally ("오늘 브리핑 해줘", "회의록 정리해줘") without memorizing `/s:<name>`.
     // Never fires on heartbeats, external webhooks, quiet turns, or wordless file-only prompts.
-    const isSyntheticSystemTurn = typeof sessionKey === 'string' && (sessionKey.startsWith('__heartbeat__:') || sessionKey.startsWith('__webhook__:'))
+    const isSyntheticSystemTurn = typeof sessionKey === 'string'
+      && (sessionKey === '__heartbeat__' || sessionKey.startsWith('__heartbeat__:') || sessionKey.startsWith('__webhook__:'))
     let matchedSkillSlug: string | undefined
     if (
       cfg.autoSkills === true
@@ -1880,13 +1889,21 @@ export function apply(ctx, config) {
    * that, and the caller answers for it.
    */
   function settleApprovalButtons(
-    pending: { messageTs?: string; promptText?: string; target?: Target; withButtons?: boolean },
+    pending: {
+      messageTs?: string; promptText?: string; target?: Target; withButtons?: boolean
+      escalated?: { messageTs?: string; promptText?: string; target?: Target; withButtons?: boolean }
+    },
     statusLine: string,
   ): void {
-    if (!pending.withButtons || !pending.messageTs || !pending.target || !pending.promptText) return
-    if (pending.target.channel === LOCAL_CHANNEL) return
-    void transport.post(pending.target, `${pending.promptText}\n\n${statusLine}`, { replace: pending.messageTs, buttons: [] })
-      .catch(() => {})
+    if (pending.withButtons && pending.messageTs && pending.target && pending.promptText) {
+      void transport.post(pending.target, `${pending.promptText}\n\n${statusLine}`, { replace: pending.messageTs, buttons: [] })
+        .catch(() => {})
+    }
+    const esc = pending.escalated
+    if (esc?.withButtons && esc.messageTs && esc.target && esc.promptText) {
+      void transport.post(esc.target, `${esc.promptText}\n\n${statusLine}`, { replace: esc.messageTs, buttons: [] })
+        .catch(() => {})
+    }
   }
 
   function cancelPendingApproval(key: string, owner?: TurnState): void {
@@ -2283,7 +2300,14 @@ export function apply(ctx, config) {
       return await new Promise<string>((resolve) => {
         let settled = false
         const signal: AbortSignal | undefined = request?.signal
-        const entry = {
+        let escalationTimer: ReturnType<typeof setTimeout> | null = null
+        const entry: {
+          nonce: string; askedAt: number; reason: string; user: string | undefined
+          messageTs: string; promptText: string; target: Target; withButtons: boolean
+          owner?: TurnState
+          escalated?: { messageTs?: string; promptText?: string; target?: Target; withButtons?: boolean }
+          resolve: (outcome: string) => void
+        } = {
           nonce,
           askedAt: Date.now(),
           reason,
@@ -2304,6 +2328,7 @@ export function apply(ctx, config) {
           if (settled) return
           settled = true
           clearTimeout(timer)
+          if (escalationTimer !== null) { clearTimeout(escalationTimer); escalationTimer = null }
           signal?.removeEventListener?.('abort', onAbort)
           resolve(outcome)
         }
@@ -2313,6 +2338,31 @@ export function apply(ctx, config) {
           settleApprovalButtons(entry, `⏱ ${say.timedOut}`)
           finish('cancelled')
         }, cfg.approvalTimeoutMs)
+        const escMs = Number(cfg.approvalEscalationMs)
+        const escChannel = typeof cfg.approvalEscalationChannel === 'string' ? cfg.approvalEscalationChannel.trim() : ''
+        if (target.channel === LOCAL_CHANNEL && escMs > 0 && escMs < cfg.approvalTimeoutMs && escChannel !== '') {
+          escalationTimer = setTimeout(() => {
+            escalationTimer = null
+            if (settled || stopped || pendingApprovals.get(key)?.nonce !== nonce) return
+            const escTarget: Target = { channel: escChannel, threadTs: null }
+            const escWithButtons = via(escTarget).supportsButtons === true
+            const escPrompt = `[Desktop approval escalated]\n${say.approvalNeeded(reason)}\n${escWithButtons ? say.approvalHowButtons : say.approvalHowWords}`
+            void transport.post(escTarget, escPrompt, escWithButtons
+              ? { buttons: [
+                  { id: `approval:allow:${key}#${nonce}`, label: say.allow, style: 'primary' as const },
+                  { id: `approval:deny:${key}#${nonce}`, label: say.deny, style: 'danger' as const },
+                ] }
+              : undefined)
+              .then((escAsked) => {
+                if (escAsked === null) return
+                entry.escalated = { messageTs: escAsked.buttonTs ?? escAsked.ts, promptText: escPrompt, target: escTarget, withButtons: escWithButtons }
+                if (settled) settleApprovalButtons({ escalated: entry.escalated }, `⏹ ${say.stopped}`)
+                log(`approval escalated from ${key} to ${escChannel}`)
+              })
+              .catch((err) => log(`approval escalation failed: ${String((err as Error)?.message ?? err)}`))
+          }, escMs)
+          escalationTimer.unref?.()
+        }
         signal?.addEventListener?.('abort', onAbort, { once: true })
         pendingApprovals.set(key, entry)
       })
@@ -2597,7 +2647,7 @@ export function apply(ctx, config) {
         } catch (e) {
           const transient = candidate !== undefined && candidates.length > 1 && turnState.cause === null && !stopped && isFallbackableFailure(String((e as Error)?.message ?? e))
           if (transient) fallbackTracker.markFailed(candidate)
-          if (transient && nextCandidate !== undefined && Date.now() < deadline && !(activeExisting !== undefined && attemptState.sent)) {
+          if (transient && nextCandidate !== undefined && Date.now() < deadline) {
             if (origin !== null && origin.quiet !== true && streamsTo(origin)) {
               try { via(origin).stream(origin, { kind: 'reset' }) } catch { /* best effort */ }
             }
@@ -2623,7 +2673,6 @@ export function apply(ctx, config) {
           && Date.now() < deadline
           && outcome.text.trim() === ''
           && outcome.toolsUsed.length === 0
-          && !(activeExisting !== undefined && attemptState.sent)
         ) {
           if (origin !== null && origin.quiet !== true && streamsTo(origin)) {
             try { via(origin).stream(origin, { kind: 'reset' }) } catch { /* best effort */ }
@@ -2989,6 +3038,7 @@ export function apply(ctx, config) {
       // envelope and otherwise a replay-based estimate. It comes from the
       // tokenUsage projection rather than the raw log, which carries no usage
       // events at all.
+      let stateDirty = false
       try {
         const projections = ctx.get('sessionProjections') as SessionProjectionsService | undefined
         const usage = projections?.snapshot?.(agent.session)?.values?.tokenUsage
@@ -3001,7 +3051,7 @@ export function apply(ctx, config) {
           // Keep the conversation's running total: the projection is cumulative, so the
           // tracker adds only what this turn grew.
           usageTracker.record(sessionKey ?? sessionId ?? 'unknown', sessionId ?? 'unknown', usage)
-          saveStateNow()
+          stateDirty = true
         }
       } catch (e) { log(`token readout failed: ${String(e?.message ?? e)}`) }
       const outcome = summarize(agent.session, firstSeq, endSeq)
@@ -3009,8 +3059,9 @@ export function apply(ctx, config) {
       // reason, and is not named later as having answered.
       if (sessionKey !== null && (outcome.reason?.kind === 'completed' || outcome.text !== '')) {
         state.routes = { ...(state.routes ?? {}), [sessionKey]: route }
-        saveStateNow()
+        stateDirty = true
       }
+      if (stateDirty) saveStateNow()
       // The harness records a cancelled turn with no reason of its own, so the
       // adapter — which is the party that asked for the stop — supplies it. Without
       // this a stopped turn reached the user as "the turn did not complete

@@ -238,7 +238,13 @@ async function reportConnection(io: GatewayIO, p: Paths, since: number, messenge
     io.err(`a platform connected, and another reported an error: ${later.lastError}. The log: ${tilde(io, p.log)}`)
     return 1
   }
-  io.out(`connected (pid ${health.pid ?? '?'}) — a platform did; with ${messengers} the health file does not say which, so message the one you set up`)
+  const plats = later?.platforms && typeof later.platforms === 'object' ? Object.entries(later.platforms as Record<string, { connected?: boolean }>) : []
+  const up = plats.filter(([, s]) => s?.connected === true).map(([name]) => name)
+  if (up.length > 0) {
+    io.out(`connected (pid ${health.pid ?? '?'}) — ${up.join(', ')}`)
+  } else {
+    io.out(`connected (pid ${health.pid ?? '?'}) — a platform did; with ${messengers} the health file does not say which, so message the one you set up`)
+  }
   return 0
 }
 

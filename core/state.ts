@@ -5,7 +5,7 @@
  * or a full disk (`ENOSPC`) mid-write never leaves a truncated state file behind.
  */
 import { randomUUID } from 'node:crypto'
-import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
+import { appendFileSync, closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { emptyUsageStore } from '../usage.js'
 
@@ -101,11 +101,37 @@ export function emptyState(): AdapterState {
   }
 }
 
+function seenJournalPath(statePath: string): string {
+  return `${statePath}.seen.log`
+}
+
+function replaySeenJournal(statePath: string, seen: Record<string, number>): void {
+  const journal = seenJournalPath(statePath)
+  if (!existsSync(journal)) return
+  try {
+    const raw = readFileSync(journal, 'utf8')
+    for (const line of raw.split('\n')) {
+      if (line === '') continue
+      try {
+        const parsed = JSON.parse(line)
+        if (Array.isArray(parsed) && typeof parsed[0] === 'string' && typeof parsed[1] === 'number') {
+          seen[parsed[0]] = parsed[1]
+        }
+      } catch { /* ignore truncated trailing line after power loss */ }
+    }
+  } catch { /* best effort */ }
+}
+
 export function loadStateFile(statePath: string, log?: (...parts: unknown[]) => void): AdapterState {
-  if (!existsSync(statePath)) return emptyState()
+  let state: AdapterState
+  if (!existsSync(statePath)) {
+    state = emptyState()
+    replaySeenJournal(statePath, state.seen)
+    return state
+  }
   try {
     const raw = JSON.parse(readFileSync(statePath, 'utf8'))
-    return {
+    state = {
       sessions: raw.sessions ?? {},
       seen: raw.seen ?? {},
       standing: raw.standing ?? {},
@@ -126,11 +152,15 @@ export function loadStateFile(statePath: string, log?: (...parts: unknown[]) => 
       backgroundJobs: {},
       restartLostJobs: { ...(raw.restartLostJobs ?? {}), ...(raw.backgroundJobs ?? {}) },
     }
+    replaySeenJournal(statePath, state.seen)
+    return state
   } catch (e) {
     const backup = `${statePath}.corrupt-${Date.now()}`
     try { copyFileSync(statePath, backup) } catch { /* best effort backup */ }
     log?.(`state file unreadable (${String((e as Error)?.message ?? e)}); backed up to ${backup} and starting fresh`)
-    return emptyState()
+    state = emptyState()
+    replaySeenJournal(statePath, state.seen)
+    return state
   }
 }
 
@@ -146,10 +176,21 @@ export function pruneStateData(state: AdapterState, retentionDays: number, log?:
   const conversations = (state.usage?.conversations ?? {}) as Record<string, { lastAt?: number; lastSessionId?: string }>
   let dropped = 0
   const droppedChannels = new Set<string>()
-  for (const key of new Set([...Object.keys(state.sessions), ...Object.keys(state.touched ?? {}), ...Object.keys(state.muted ?? {}), ...Object.keys(state.titles ?? {}), ...Object.keys(state.pinned ?? {})])) {
+  for (const key of new Set([
+    ...Object.keys(state.sessions),
+    ...Object.keys(state.touched ?? {}),
+    ...Object.keys(state.muted ?? {}),
+    ...Object.keys(state.titles ?? {}),
+    ...Object.keys(state.pinned ?? {}),
+    ...Object.keys(state.standing ?? {}).filter((k) => k.startsWith('__webhook__:')),
+    ...Object.keys(state.routes ?? {}).filter((k) => k.startsWith('__webhook__:')),
+    ...Object.keys(conversations).filter((k) => k.startsWith('__webhook__:')),
+  ])) {
     // Pinned conversations with an active session mapping are explicitly kept by the user and exempt from retention pruning.
     if (state.pinned && Object.hasOwn(state.pinned, key) && typeof state.pinned[key] === 'number' && Object.hasOwn(state.sessions, key)) continue
-    const touchedAt = Number(state.touched?.[key] ?? conversations[key]?.lastAt ?? state.muted?.[key] ?? state.pinned?.[key] ?? NaN)
+    const rawTouched = state.touched?.[key] ?? conversations[key]?.lastAt ?? state.muted?.[key] ?? state.pinned?.[key]
+    // Synthetic webhook keys without any timestamp are orphaned metadata and should be reclaimed once retention passes.
+    const touchedAt = rawTouched !== undefined ? Number(rawTouched) : (key.startsWith('__webhook__:') ? 0 : NaN)
     if (!Number.isFinite(touchedAt) || touchedAt >= retentionCutoff) continue
     delete state.sessions[key]
     delete state.standing[key]
@@ -220,6 +261,8 @@ export function createStateStore(options: {
     try {
       if (withPrune) prune()
       atomicWriteFileSync(options.statePath, JSON.stringify(state, null, 1), { fsync })
+      // Compact away the append-only seen journal now that all seen entries live in sessions.json.
+      try { rmSync(seenJournalPath(options.statePath), { force: true }) } catch { /* best effort */ }
     } catch (e) {
       options.log?.('state write failed', String(e))
     }
@@ -259,9 +302,16 @@ export function createStateStore(options: {
       const overflow = keys.length - target
       for (let i = 0; i < overflow; i++) delete state.seen[keys[i]]
     }
-    // Atomic rename without per-message fsyncSync or mid-turn prune: survives sudden restarts
-    // immediately without stalling the event loop on every inbound event.
-    writeNow(false, false)
+    // Append O(1) crash-safe journal line (~40 bytes) instead of synchronously serializing and renaming
+    // the entire sessions.json on every inbound event. Compacted automatically on the next saveNow().
+    try {
+      const dir = dirname(options.statePath)
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+      appendFileSync(seenJournalPath(options.statePath), JSON.stringify([eventId, state.seen[eventId]]) + '\n')
+    } catch {
+      writeNow(false, false)
+    }
+    scheduleSave(false)
     return false
   }
 

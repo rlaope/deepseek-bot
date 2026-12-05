@@ -7,7 +7,7 @@
 import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { isIP } from 'node:net'
-import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
 import { addressKind, isMetadataHost, requestHost } from '../netPolicy.js'
 
 /**
@@ -106,21 +106,38 @@ export function readRootsFor(cfg: Record<string, any>, resolvedCwd: string | nul
 /** Fold path casing on case-insensitive volumes (macOS/Windows). */
 const foldPath = (p: string): string => (process.platform === 'linux' ? p : p.toLowerCase())
 
-/** Whether `path` lies under at least one root, resolving symlinks and volume casing when the path exists. */
-export function isInside(path: string, roots: string[]): boolean {
-  let real: string
-  let exists = true
-  try { real = realpathSync.native(path) } catch { exists = false; real = resolve(path) }
+/** Resolve a path's real location even when the target does not exist yet by resolving its closest existing ancestor. */
+function resolveRealPath(path: string): { real: string; exists: boolean } {
   const lexical = resolve(path)
+  try {
+    return { real: realpathSync.native(lexical), exists: true }
+  } catch {
+    // Walk up until we find an existing ancestor so symlinked parent directories cannot escape containment.
+    const tail: string[] = []
+    let cur = lexical
+    while (true) {
+      const parent = dirname(cur)
+      if (parent === cur) return { real: lexical, exists: false }
+      tail.unshift(basename(cur))
+      cur = parent
+      try {
+        const realAncestor = realpathSync.native(cur)
+        return { real: join(realAncestor, ...tail), exists: false }
+      } catch { /* keep walking up */ }
+    }
+  }
+}
+
+/** Whether `path` lies under at least one root, resolving symlinks (including parent symlinks on non-existent targets) and volume casing. */
+export function isInside(path: string, roots: string[]): boolean {
+  const { real } = resolveRealPath(path)
   const under = (candidate: string, base: string) => {
     const c = foldPath(candidate)
     const b = foldPath(base)
     return c === b || c.startsWith(b.endsWith(sep) ? b : b + sep)
   }
-  const canonicalRoots = roots.map((root) => { try { return realpathSync.native(root) } catch { return resolve(root) } })
-  if (exists) return canonicalRoots.some((base) => under(real, base))
-  return canonicalRoots.some((base) => under(real, base) || under(lexical, base))
-    || roots.map((root) => resolve(root)).some((base) => under(lexical, base))
+  const canonicalRoots = roots.map((root) => resolveRealPath(root).real)
+  return canonicalRoots.some((base) => under(real, base))
 }
 
 /** Whether a path is a credential location or listed in `DEEPBOT_DENY_READ` (or an ancestor of one). */
@@ -133,7 +150,7 @@ export function credentialPath(path: string): boolean {
     process.env.DSH_HOME || join(home, '.dsh'),
     join(home, '.dsh'),
     ...CREDENTIAL_FILES.map((p) => join(home, ...p.split('/'))),
-    ...String(process.env.DEEPBOT_DENY_READ ?? '').split(':').filter((p) => p !== ''),
+    ...String(process.env.DEEPBOT_DENY_READ ?? '').split(delimiter).filter((p) => p !== ''),
   ]
   const bases = places.flatMap((place) => {
     const all = [resolve(place)]
@@ -354,6 +371,18 @@ export function evaluateAskTool(
   return { kind: 'ask', reason: `\`${name.replace(/`/g, '')}\`\n${fence}\n${shown}\n${fence}` }
 }
 
+/** Match a destructive command pattern while normalizing shell whitespace/IFS tricks and avoiding mid-word false positives (e.g. "confirm "). */
+export function matchesDestructivePattern(command: string, pattern: string): boolean {
+  const normCmd = command.replace(/\$\{?IFS\}?/g, ' ').replace(/[\t\r\n]+/g, ' ')
+  const normPat = pattern.replace(/[\t\r\n]+/g, ' ')
+  // Treat kill -SIGKILL / kill -KILL equivalently to kill -9.
+  if (normPat.trim() === 'kill -9' && /(?:^|[;&|(\s])kill\s+(?:-s\s*)?(?:-?9|-?(?:SIG)?KILL)\b/i.test(normCmd)) return true
+  const escaped = normPat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ +/g, '\\s+')
+  const needsBoundary = /^[A-Za-z0-9_]/.test(normPat)
+  const re = new RegExp(`${needsBoundary ? '(?:^|[;&|(\'"`\\s/])' : ''}${escaped}`)
+  return re.test(normCmd)
+}
+
 export function evaluateDestructiveCommand(
   exec: any,
   opts: { approvalPatterns: unknown; approvalTools: unknown; callConversation: (exec: any) => string | undefined; log: (...parts: unknown[]) => void },
@@ -364,12 +393,14 @@ export function evaluateDestructiveCommand(
   if (!Array.isArray(opts.approvalTools) || !opts.approvalTools.includes(name)) return null
   const command = String(exec?.arguments?.command ?? '')
   if (command === '') return null
-  const pattern = patterns.find((p: string) => command.includes(p))
+  const pattern = patterns.find((p: string) => matchesDestructivePattern(command, p))
   if (pattern === undefined) return null
   const key = opts.callConversation(exec)
   if (key === undefined) {
-    opts.log(`destructive command "${pattern}" deferred: no conversation to ask in`)
-    return null
+    // Fail closed: under the unattended profile (approval: never), returning null would allow
+    // subagents, heartbeats, and webhooks to run destructive commands without any human approval.
+    opts.log(`destructive command "${pattern}" refused: no conversation to ask in`)
+    return { kind: 'deny', reason: `destructive command matching "${pattern}" requires approval, and there is no conversation to ask in` }
   }
   opts.log(`asking for approval: "${pattern}" in ${key}`)
   // Code-wrap command so globs (`*`, `_`, `~`) are never eaten by Slack/Discord Markdown formatting.

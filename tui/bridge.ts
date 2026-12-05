@@ -120,6 +120,10 @@ export function createBridge(services: Services, log: (...parts: unknown[]) => v
     }
   }
 
+  // Cache settled (non-resident, completed) subagent projection snapshots so 400ms/3s panel refreshes
+  // do not repeatedly read and decompress finished subagent zstd logs from disk.
+  const settledAgentCache = new Map<string, { item: AgentItem; at: number }>()
+
   async function agents(root: string): Promise<AgentItem[]> {
     const subagents = services.get('subagents')
     if (typeof subagents?.listChildren !== 'function') return []
@@ -128,14 +132,20 @@ export function createBridge(services: Services, log: (...parts: unknown[]) => v
     if (!Array.isArray(children)) return []
     if (children.length > 0) firstSight('subagent catalog entry', children[0])
     const items: AgentItem[] = []
+    const now = Date.now()
     for (const child of children.slice(-MAX_CHILDREN)) {
       if (typeof child?.id !== 'string') continue
+      const resident = services.get('agents')?.get?.(child.id)
+      const cached = resident === undefined ? settledAgentCache.get(child.id) : undefined
+      if (cached !== undefined && now - cached.at < 30_000) {
+        items.push(cached.item)
+        continue
+      }
       const values = await projectionsOf(child.id)
       const timing = values.subagentTiming ?? {}
       if (values.subagentTiming !== undefined) firstSight('subagentTiming', values.subagentTiming)
-      const resident = services.get('agents')?.get?.(child.id)
       const running = resident?.status === 'running' || timing.active !== undefined
-      items.push({
+      const item: AgentItem = {
         id: child.id,
         label: typeof child.label === 'string' && child.label !== '' ? child.label : child.id.slice(0, 12),
         mode: typeof child.mode === 'string' ? child.mode : 'unknown',
@@ -143,7 +153,14 @@ export function createBridge(services: Services, log: (...parts: unknown[]) => v
         since: running && Number.isFinite(timing.active?.since) ? Number(timing.active.since) : null,
         settledMs: Number.isFinite(timing.settledMs) ? Number(timing.settledMs) : 0,
         tokens: tokensOf(values.tokenUsage),
-      })
+      }
+      if (!running && resident === undefined && item.status === 'done') {
+        if (settledAgentCache.size > 128) settledAgentCache.clear()
+        settledAgentCache.set(child.id, { item, at: now })
+      } else {
+        settledAgentCache.delete(child.id)
+      }
+      items.push(item)
     }
     return items
   }

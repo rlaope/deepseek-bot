@@ -143,6 +143,8 @@ function loadTombstonesCached(indexPath: string): Tombstone[] {
 }
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const asciiTriggerCache = new Map<string, RegExp>()
+const KO_BEFORE_RE = /(?:^|[,.!?]\s*)전에(?=$|[\s,.!?가-힣])|(?:^|[\s,.!?])(?:그|이|저|좀|방금|며칠|몇\s*일|얼마|조금|아까|한참|오래|일주일|\d+\s*(?:분|시간|일|주|달|개월|년))\s*전에(?=$|[\s,.!?가-힣])|예전에/u
 
 /**
  * Language-aware trigger matching:
@@ -155,10 +157,16 @@ const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 function matchesTrigger(lower: string, trigger: string): boolean {
   const t = trigger.toLowerCase()
   if (/^[a-z0-9_-]+$/.test(t)) {
-    return new RegExp(`(?<![a-z0-9_-])${escapeRe(t)}(?![a-z0-9_-])`, 'i').test(lower)
+    let re = asciiTriggerCache.get(t)
+    if (re === undefined) {
+      re = new RegExp(`(?<![a-z0-9_-])${escapeRe(t)}(?![a-z0-9_-])`, 'i')
+      if (asciiTriggerCache.size > 256) asciiTriggerCache.clear()
+      asciiTriggerCache.set(t, re)
+    }
+    return re.test(lower)
   }
   if (t === '전에') {
-    return /(?:^|[,.!?]\s*)전에(?=$|[\s,.!?가-힣])|(?:^|[\s,.!?])(?:그|이|저|좀|방금|며칠|몇\s*일|얼마|조금|아까|한참|오래|일주일|\d+\s*(?:분|시간|일|주|달|개월|년))\s*전에(?=$|[\s,.!?가-힣])|예전에/u.test(lower)
+    return KO_BEFORE_RE.test(lower)
   }
   return lower.includes(t)
 }
@@ -360,7 +368,7 @@ export function createRecallContext(options: RecallOptions) {
 
     /** This conversation's latest passages, newest first: what the model is asked to choose from. */
     recent(limit: number): RecallRow[] {
-      try { return candidates().sort((a, b) => b.tsMs - a.tsMs).slice(0, Math.max(0, limit)).map((e) => e.row) } catch { return [] }
+      try { return [...candidates()].sort((a, b) => b.tsMs - a.tsMs).slice(0, Math.max(0, limit)).map((e) => e.row) } catch { return [] }
     },
 
     /**
@@ -384,8 +392,9 @@ export function createRecallContext(options: RecallOptions) {
         if (rows.length === 0) return ''
         const avgLen = rows.reduce((sum, r) => sum + r.charLen, 0) / rows.length
         const nowMs = (options.now ?? Date.now)()
-        // Inverse document frequency: a word in every passage says nothing about which one is meant.
-        const df = new Map(query.map((w) => [w, rows.reduce((n, r) => n + (r.lower.includes(w) ? 1 : 0), 0)]))
+        // Inverse document frequency: check precomputed token Set first in O(1) before substring fallback.
+        const hasWord = (r: PreparedRow, w: string) => r.tokens.has(w) || r.lower.includes(w)
+        const df = new Map(query.map((w) => [w, rows.reduce((n, r) => n + (hasWord(r, w) ? 1 : 0), 0)]))
         const entityDf = new Map(queryEntities.map((e) => [e, rows.reduce((n, r) => n + (r.entities.has(e) ? 1 : 0), 0)]))
         for (const w of extra) df.set(w, rows.reduce((n, r) => n + (r.flatText.includes(w) ? 1 : 0), 0))
         const idf = (w: string) => Math.log(1 + rows.length / Math.max(1, df.get(w) ?? 0))
@@ -395,7 +404,7 @@ export function createRecallContext(options: RecallOptions) {
         const widening = extra.filter((w) => (df.get(w) ?? 0) <= rare)
         const ranked = rows
           .map((entry) => {
-            const matched = query.filter((w) => entry.lower.includes(w))
+            const matched = query.filter((w) => hasWord(entry, w))
             const here = new Set(matched)
             const isRare = (w: string) => (df.get(w) ?? 0) <= rare
             // A Chinese word is one word. Its pairs all match a passage that has it, and one rare word counted as
